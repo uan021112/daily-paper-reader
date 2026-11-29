@@ -1,0 +1,2910 @@
+1
+Proprioceptive Simultaneous Base and Terrain
+Elevation Estimation for Legged Robot Locomotion
+Michael Maravgakis1,†, Stylianos Piperakis2,† and Panos Trahanias1
+Abstract—Legged robots in visually degraded environments
+must rely exclusively on proprioceptive sensing, under which
+global position and yaw are unobservable. Vertical drift is par-
+ticularly detrimental, as it corrupts the height reference required
+by swing-leg trajectories and can destabilize the robot. We treat
+the terrain itself as a persistent proprioceptive landmark: every
+footstep provides a height measurement that anchors the vertical
+axis. We propose Simultaneous Base and Elevation Estimation
+(SBEE), a real-time open-source framework in which a Left-
+Invariant Extended Kalman Filter (LI-EKF) for floating-base
+estimation and a grid-based elevation map are coupled in a
+bidirectional loop, mirroring SLAM with terrain elevation in
+place of landmarks. Stable foot contacts insert uncertainty-aware
+height samples into the map, and previously mapped cells are fed
+back as uncertainty-weighted vertical pseudo-measurements that
+act analogously to loop closures. Unlike contact-aided invariant
+filters, the LI-EKF consumes a kinematic velocity measurement
+instead of augmenting the state with a contact model per leg, so its
+state dimension is independent of the number of legs. We evaluate
+SBEE in MuJoCo on quadrupedal and bipedal platforms and on
+the ANYmal-D GrandTour dataset over 296 m of locomotion,
+reducing the absolute trajectory error by 22.1% relative to the
+best of three state-of-the-art proprioceptive estimators.
+Index Terms—Proprioceptive state estimation, invariant ex-
+tended Kalman filtering, elevation mapping
+I. INTRODUCTION
+L
+EGGED robots have been at the cutting-edge of robotics
+research for years, and recently, they have started prov-
+ing their advanced capabilities in industrial workplaces. This
+success is attributed to their ability to navigate and operate
+alongside humans in unstructured environments. By discretiz-
+ing space through consecutive steps, legged robots can traverse
+obstacles, stairs, and other space discontinuities that traditional
+wheeled platforms are inherently incapable of navigating.
+While discrete foot-ground contacts enable this mobility,
+they also pose significant challenges for autonomous op-
+eration. Feedback controllers require continuous, high-rate
+information to maintain balance; robust locomotion therefore
+relies strictly on accurate, high-frequency state estimation. In
+visually degraded conditions or on platforms lacking extero-
+ceptive sensors, estimators must rely entirely on proprioceptive
+sensing. As the robot walks over time, relying purely on this
+relative proprioception causes the robot’s global pose to drift
+arbitrarily from reality, eventually destabilizing the locomo-
+tion controller. This drift is attributed mainly to unmodeled
+†These authors contributed equally to this work.
+1Michael Maravgakis and Panos Trahanias are with the Institute of Com-
+puter Science, Foundation for Research and Technology - Hellas (FORTH),
+Heraklion, Greece. {maravgakis,trahania}@ics.forth.gr
+2Stylianos
+Piperakis
+is
+with
+VinDynamics.
+v.stylianos@vindynamics.net
+Fig. 1. Proprioceptive elevation mapping using contact measurements concept
+illustration.
+dynamic phenomena, such as slippage, external forces and
+collision with obstacles as well as noisy sensor measurements
+and additive IMU biases that build up over time. The obvious
+solution is an external reference to correct such errors, but by
+assumption, there is none available in the very conditions that
+make proprioceptive estimation necessary.
+Available information to reduce this drift is already present,
+but it is usually discarded. Every footstep provides a height
+measurement expressed in the robot’s base frame. Once these
+measurements are retained, the already contacted terrain can
+serve as a reference point. Similarly, when lacking external
+optical references, humans construct an internal mental map
+of their surroundings using strictly proprioceptive and tac-
+tile feedback. Each step yields a noisy height measurement,
+which is subconsciously fused to calibrate a vertical state
+estimate. Upon revisiting the same location, the familiar terrain
+functions as an absolute spatial anchor. Any uncertainty in
+the internal sense of elevation is immediately bounded and
+corrected by the mismatch between the anticipated floor height
+and the physical contact.
+This paper formalizes that intuition for legged robots with
+either flat or point feet. We propose a real-time proprioceptive
+state estimation framework that jointly estimates the robot’s
+base state and a terrain elevation map using inertial, force, and
+kinematic measurements. By acting as the robotic equivalent
+of walking in the dark, this framework effectively anchors the
+unobservable vertical drift, as graphically illustrated in Fig. 1,
+facilitating real-time feedback controllers with continuous,
+smooth, and globally consistent state estimates.
+arXiv:2611.24310v1  [cs.RO]  18 Nov 2026
+
+
+2
+II. RELATED WORK
+A. Proprioceptive and Contact-Aided Base State Estimation
+Accurate and real-time base state estimation is fundamental
+for legged locomotion, as the estimated state closes the loop of
+the controller which acts on these high-rate estimates. To this
+end, legged locomotion controllers often rely on proprioceptive
+sensing, namely inertial measurements, joint encoders, and
+contact information. The most widely used approach is to fuse
+IMU measurements with leg kinematics utilizing nonlinear
+Kalman Filter (KF) variants, using stance feet as constraints on
+the robot’s motion. Bloesch et al. [1] proposed a proprioceptive
+state estimator for point-feet robots based on the fusion of leg
+kinematics and IMU measurements. This formulation was later
+extended to address estimation on unstable and slippery terrain
+by incorporating uncertainty in the contact constraints [2].
+Similar ideas were applied to humanoid robots by Rotella
+et al. [3], who extended proprioceptive state estimation to
+flat-foot contacts by including rotational constraints from the
+support feet. Moreover, versatile EKF-based architectures such
+as PRONTO [4] have generalized these proprioceptive fusion
+strategies to provide reliable legged odometry across various
+bipedal and quadrupedal platforms. Furthermore, cascade state
+estimation frameworks like SEROW [5] have expanded on
+these methods to enable estimation of 3D Center of Mass
+(CoM) and base tracking on uneven terrains. Beyond single-
+filter formulations, modular fusion stacks combine several
+estimators into a deployable pipeline. MUSE [6] cascades a
+nonlinear attitude observer with an exogenous KF for orien-
+tation, a leg odometry module that derives base velocity from
+kinematics and sensor-fusion KF that outputs the final pose
+and twist. These methods demonstrate that contact information
+can effectively constrain the floating-base state. However, in
+purely proprioceptive estimation, global position and yaw
+remain unobservable [1]. The z-axis experiences greater drift
+because even microscopic errors in canceling out the constant
+1g pull of gravity are magnified quadratically during the
+double integration of acceleration.
+B. Invariant Filtering for Legged Robot State Estimation
+Invariant filtering has recently become a prominent ap-
+proach for legged robot state estimation because it exploits
+the Lie group structure of inertial navigation and contact-
+aided dynamics. The theoretical basis of the invariant EKF
+was established by Barrau and Bonnabel [7], who proved that
+for suitable systems on Lie groups the invariant error dynamics
+can become autonomous, in the sense that the error evolves
+according to a differential equation depending only on the
+error itself and on the measured input, leading to improved
+stability compared with standard EKF linearizations. Hartley
+et al. [8] applied this theory to legged robots by deriving a
+contact-aided invariant EKF for a Cassie bipedal robot, where
+IMU propagation is corrected using forward kinematic contact
+measurements. Extending this line of research, subsequent
+work [9] presented a framework for robot state estimation,
+including contact-inertial dynamics, contact switching, bias
+estimation, and both world-centric and robot-centric formu-
+lations. Learned contact-event estimation has also been com-
+bined with invariant filtering to reduce reliance on dedicated
+contact sensors while preserving proprioceptive operation [10].
+Smoothing extends invariant filtering by optimizing over a
+window of past states rather than only the most recent one.
+Yoon et al. [11] proposed Invariant Smoother (IS), which
+extended invariant filtering into a fixed-lag MAP problem,
+retaining state-independent Jacobians for the propagation and
+kinematic-contact residuals. Marginalization keeps the window
+fixed in size, so contacts older than the lag are absorbed into
+the prior and can no longer be revisited.
+C. Elevation and Terrain Mapping
+Elevation maps are widely used for legged locomotion
+because they provide a representation of terrain geometry
+suitable for foothold selection and terrain-aware control. Most
+elevation maps are represented as 2.5-D height maps with each
+horizontal location containing one elevation value z = h(x, y).
+Most existing elevation mapping pipelines rely on exterocep-
+tive sensing such as LiDAR, stereo, or depth cameras ([12],
+[13], [14], [15]). Probabilistic elevation mapping methods,
+such as [12], have addressed the uncertainty induced by noisy
+range measurements and drifting robot localization. More
+specifically, they formulated robot-centric elevation mapping
+for mobile robots with uncertain localization, propagating pose
+uncertainty into the map representation.
+Compared with exteroceptive terrain mapping, propriocep-
+tive elevation mapping has received considerably less at-
+tention, with most existing approaches focusing on terrain
+classification. Yang et al. [16] proposed a proprioception-based
+gait-planning approach for extreme terrain traversal, where
+unexpected elevation changes are inferred through contact
+events and used to modify contact schedules and foothold
+plans online. This work demonstrates the value of proprio-
+ceptive information for responding to unknown terrain height
+variations, but the generated map is used for gait adaptation
+rather than continuous base state estimation.
+More recently, Yang et al. [17] proposed a terrain-aware
+framework that constructs a 2.5-D terrain map from IMU,
+encoder, and force information, utilizing it within a Control
+Barrier Function (CBF) Model Predictive Controller (MPC)
+to enforce global and local safety constraints. Notably, they
+couple this terrain estimate with their state estimator to im-
+prove base position tracking. However, their approach fits
+global support-plane parameters to the map and injects these
+planar constraints into a standard EKF. While effective for
+their primary objective of safety-critical control, this planar
+abstraction discards fine-grained terrain geometry.
+Sanchez-Delgado et al. [18] also proposed a proprioceptive
+terrain-mapping framework for quadruped robots operating
+in planetary permanently shadowed regions. Their method
+incrementally constructs a multi-layer 2.5-D grid map con-
+taining elevation, slippage, cost of transport, and stability-
+related terrain metrics from internal sensing. This work further
+supports the idea that proprioceptive sensing can provide
+useful terrain information in visually degraded environments.
+However, its goal is terrain characterization for exploration,
+rather than using the elevation map as a high-rate correction
+source for base state estimation.
+
+
+3
+In summary, prior contact-aided estimators provide high-
+rate proprioceptive base-state estimates but do not build an
+explicit terrain elevation memory. Our method closes the loop
+that both lines of work leave open. Prior proprioceptive terrain
+mapping approaches treat the map as a product of the state
+estimate, while the proposed approach treats it as an active
+source of correction for it. We introduce Simultaneous Base
+and Elevation Estimation concept coined as SBEE, where foot
+contact update a probabilistic local elevation map, and the map
+in turn provides uncertainty-weighted vertical measurements to
+the base-state estimator whenever the robot contacts previously
+observed terrain.
+D. Contributions
+Our estimator follows the invariant-filtering line by rep-
+resenting the base state on the Lie group SE2(3) with a
+left-invariant error formulation. Unlike classical contact-aided
+invariant filters, which augment or update the state using the
+current contact points, our method additionally maintains a
+terrain elevation map outside the filter state. Our contributions
+are threefold:
+• Simultaneous Base and Elevation Estimation (SBEE): to
+the best of our knowledge, this is the first formulation of
+proprioceptive terrain mapping as a loop-closure vertical
+correction for legged robot state estimation. Feeding
+previously observed terrain heights back to the base-state
+estimator anchors the otherwise unobservable vertical
+drift without any exteroceptive sensing, and applies to
+both point-foot and flat-foot morphologies.
+• Fixed-size invariant filter without contact-state augmen-
+tation: existing approaches augment the state with contact
+points or contact poses and model their evolution as a ran-
+dom walk [1], [3], a poor approximation for rigid ground
+contacts [19] that introduces additional parameters to
+tune. Using the map as an external, uncertainty-aware
+memory keeps the state dimension independent of the
+number of active contacts, reducing both computational
+and tuning cost, and allowing the formulation to apply
+unchanged to platforms with an arbitrary number of legs.
+The map is fused through a Schmidt–Kalman partial
+update [20] that corrects the vertical base position only,
+so an external and possibly erroneous terrain memory can
+never corrupt the observable velocity, attitude and bias
+states.
+• Real-time proprioceptive mapping: a probabilistic grid-
+based elevation map with toroidal indexing for O(1)
+index translation, allowing the map to recenter without
+shifting accumulated data in memory, combined with
+inverse-distance-weighting interpolation and neighbor-
+hood propagation for rapid convergence.
+Our framework will be released as open-source upon accep-
+tance, built on an optimized C++17 core with native Python
+bindings and ROS/ROS2 compatibility.
+The remainder of this paper is organized as follows: Sec-
+tion III formalizes the problem and establishes the nota-
+tion. Section IV presents the proprioceptive terrain elevation
+algorithm, while Section V details our formulation of the
+Left-Invariant EKF for floating-base estimation. Section VI
+then couples the two components into the complete SBEE
+framework. Section VII reports the experimental evaluation
+in simulation and on the ANYmal-D GrandTour dataset,
+and Section VIII examines the properties of the proposed
+formulation together with its limitations. Finally, Section IX
+concludes the paper.
+III. PROBLEM FORMULATION
+A. Notation and Coordinate Frames
+To
+ensure
+clarity
+throughout
+the
+remainder
+of
+this
+manuscript, we first define the mathematical notation and
+coordinate frames used in this work. The primary coordinate
+systems are: {w} the fixed inertial world frame, the moving
+robot base {b} and the foot contact frame {f} which are
+illustrated in Fig. 2. Regarding variable types, all vectors are
+denoted by bold lowercase letters (e.g. v, p) while scalars are
+denoted by non-bolded lowercase letters (e.g. h, k). Moreover,
+matrices are denoted by bold uppercase letters (e.g. R, Σ). A
+position vector apd denotes the position of point d relative
+to the origin of frame {a}, expressed in its coordinates, e.g.
+wpb = (wpx
+b , wpy
+b, wpz
+b) ∈R3 is the base position in the world
+frame and bpf the position of foot f in the base frame. A
+rotation matrix aRc ∈SO(3), the three-dimensional Special
+Orthogonal group, maps vectors from {c} to {a}, e.g. wRb
+maps vectors from the base frame into the world frame. Frame
+indices are omitted where unambiguous, in which case world
+frame quantities are implied.
+Furthermore, the hat operator (·)∧is used to map the
+higher-dimensional state perturbation to its corresponding Lie
+Algebra element in se2(3). In contrast, the skew-symmetric
+matrix operator [·]× is strictly reserved for mapping vectors
+in R3 to so(3) allowing the standard cross product to be
+computed via matrix multiplication as a × b = [a]×b. The
+notations 0n and In with n ∈N denote the n-dimensional
+zero and identity matrix respectively, while 0n×m denotes an
+n × m zero matrix.
+Finally, regarding the covariance matrices, four distinct
+symbols are utilized to represent the level of uncertainty. Low-
+ercase σ2 denotes scalar variances that are used exclusively in
+Fig. 2. Coordinate frames and notation for a G1 bipedal robot.
+
+
+4
+the terrain elevation mapping. Σ denotes sensor-level noise
+covariances associated with physical measurement devices. Q
+is reserved for filter process noise covariance and captures the
+uncertainty injected into the full filter state. Finally, N denotes
+the effective noise covariance at the update step of the filter.
+B. The Unobservability of Vertical Base Position
+In legged robot state estimation relying solely on propri-
+oceptive sensing (IMU, force sensors and joint encoders),
+the global translation (wpx
+b , wpy
+b, wpz
+b) and the yaw angle are
+fundamentally unobservable. However, the consequences of
+this property differ drastically across dimensions. Drifting
+in the horizontal plane is generally benign and acts as a
+shift in the local reference frame which modern locomotion
+controllers can accommodate. On the contrary, drifting in
+the vertical position (wpz
+b) is physically catastrophic because
+legged locomotion relies strictly on predictable foot-ground
+interactions. Recovering position from an IMU sensor requires
+double-integration, and any bias or noise in the measurement
+causes the position estimate to drift quadratically with time.
+Leg kinematics constrain the relative displacement between
+the base and a foot in contact, but without an absolute altitude
+reference the global wpz
+b remains unanchored. Over a long
+walk, the estimated height of the robot can diverge from
+reality. An upward drift of wpz
+b makes the terrain appear farther
+below the base than it actually is, causing the swing-legs to
+overextend and to produce a large unmodeled impact with the
+ground. A downward drift has the opposite effect, causing the
+touchdown to be delayed or missed. In both cases the timing
+and the location of the contact event are corrupted which can
+potentially lead to loss of balance and eventually a fall.
+C. Overview
+Fig. 3 summarizes the proposed framework, which consists
+of two tightly coupled components:
+1) Terrain Elevation Mapper (Section IV) that maintains
+a probabilistic M × M grid of terrain heights, built and
+refined incrementally from foot-contact observations.
+2) Left-Invariant Extended Kalman Filter (LI-EKF, Sec-
+tion V) whose state lives on the Lie group SE2(3)×R6,
+exploiting the group-affine structure of IMU-driven dy-
+namics to obtain a state-independent linearized error
+propagation.
+The two components interact in a bidirectional loop, num-
+bered Step 1–Step 5 in Fig. 3. At each cycle the LI-EKF
+is propagated with the IMU (Step 1) and corrected with
+the kinematic base velocity derived from the legs (Step 2).
+The predicted base state then uses the contact information to
+update the map with height measurements (Step 3), which
+is recentered and interpolated as the robot moves (Step 4).
+Finally, the accumulated terrain knowledge is fed back as a
+vertical pseudo-measurement that corrects the filter’s vertical
+drift (Step 5). When the robot transitions from unmapped
+terrain onto previously-mapped terrain, the low-variance cells
+produce corrections of the same qualitative effect as a SLAM
+loop closure.
+IV. TERRAIN ELEVATION MAP
+A. Contact State Estimation
+Determining which feet are supporting the robot’s weight
+in real-time is essential for accurate state estimation. Common
+approaches often rely on ground reaction force (GRF) thresh-
+olds or hysteresis thresholding (e.g. Schmitt trigger) due to
+implementation simplicity, low computational complexity and
+adequate performance. However, these techniques are unstable
+subject to varying payloads or unmodeled dynamic events such
+as impacts and foot slippage, and require manual tuning of
+hyperparameters that commonly depend on the walking gait.
+To address this, we utilize a continuous contact confidence
+rather than a binary switch. Similarly to [21] the confidence
+of contact for each leg is estimated by normalizing its vertical
+GRF against the instantaneous average load across all end-
+effectors:
+CCf =
+
+
+
+
+
+min
+ 
+1,
+Ff
+1
+N
+PN
+j=1 Fj
+!
+,
+PN
+j=1 Fj > 0
+0,
+otherwise
+(1)
+where CCi and Fi are the contact confidence and mea-
+sured vertical GRF of leg i respectively, clamped in [0, mg].
+This load-normalized formulation provides a dynamic cer-
+tainty score bounded between 0 and 1, ensuring that the
+state estimator adapts smoothly during dynamic maneuvers
+and variable payload distributions. Nevertheless, this simple,
+efficient formulation relies solely on vertical GRF, which
+cannot reliably capture slippage. With additional foot-mounted
+sensors (e.g., IMUs), more sophisticated contact-confidence
+or contact-probability estimators are available [22], [23], [24].
+The proposed framework is modular with respect to the contact
+confidence input, meaning that any external estimator provid-
+ing a continuous contact confidence or contact probability can
+be utilized in place of (1) without modifying the estimator.
+B. Proprioceptive Terrain Sensing
+At each control cycle, we estimate a 1D contact confidence
+CCf for every foot f. Subsequently, its world frame position
+is given by:
+wpf = wRb
+bpf + wpb
+(2)
+where bpf is the foot contact position relative to the base
+frame. For point feet, the contact point coincides with the
+leg end-effector. For flat feet, we need to determine the
+anchoring pivot, namely the point within the contact patch
+that instantaneously anchors the foot to the ground [21].
+This contact point provides a height sample z = wpz
+f. The
+measurement variance supplied to the map is the world frame
+kinematic z-variance divided by the contact confidence:
+σ2
+z = e⊤
+3
+wRb bΣf wR⊤
+b e3 + ε
+CCf
+(3)
+where e3 = (0, 0, 1)⊤is the unit vector along the world z-axis
+and ε ≪1 to ensure that σ2
+z > 0 since bΣf is positive semi-
+definite and its z-component vanishes near kinematic singu-
+larities such as a fully extended leg. More specifically, bΣf is
+the Cartesian covariance matrix of the forward kinematics for
+
+
+5
+Fig. 3. Overview of the Simultaneous Base and Elevation Estimation framework. IMU and kinematic measurements update the LI-EKF, stable contacts update
+the local elevation map, and map elevations are fed back as uncertainty-weighted vertical world pseudo-position measurements.
+foot f expressed in the base frame b , obtained by propagating
+the joint-space uncertainty into the Cartesian space via:
+bΣf = bJf Σjoints
+bJ⊤
+f
+(4)
+where bJf is the corresponding analytical leg end-effector
+Jacobian and Σjoints is the diagonal covariance matrix con-
+taining the measurement noise of all the joint encoders.
+C. Map Representation and Toroidal Indexing
+The local terrain is represented as a two-dimensional grid
+of M ×M cells centered on the robot’s current position. Each
+cell c inside the grid stores an elevation state
+c =
+ h, σ2
+(5)
+where h ∈R is the estimated terrain height and σ2 ∈R>0
+is the associated variance, computed via Kalman filtering as
+explained in Section IV-E.
+Given a spatial resolution δ > 0 (meters per cell), the map
+covers a square region of side length L = M δ. A location
+ℓ= (ℓx, ℓy)⊤is discretized into a global index ig:
+ig(ℓ) =
+
+δ−1 ℓx + 0.5
+
+,
+
+δ−1 ℓy + 0.5
+⊤
+(6)
+with sign-dependent rounding for a discretization that is sym-
+metric about the origin.
+To avoid expensive memory copies whenever the map is
+recentered, the grid is stored as a circular buffer and addressed
+through toroidal indexing, inspired by [25]. The mapping from
+a global index ig to the one-dimensional storage hash id η
+proceeds through an intermediate local index il:
+ik
+l =
+ ik
+g mod M
+
+∈
+
+−M
+2 ,
+M
+2 −1
+
+,
+k ∈{0, 1}
+(7)
+η(il) =
+ i0
+l + M
+2
+
+M +
+ i1
+l + M
+2
+
+(8)
+We specifically restrict M to be a power of two, so that
+the modulo in (7) reduces to a bitwise AND and the index
+conversion is O(1). As the robot moves, the map origin
+is shifted by updating the global-to-local offset: only the
+cells that fall outside the new boundary are reset, while all
+remaining cells retain their accumulated elevation estimates
+without any data movement.
+D. Boundary Checking and Map Re-centering
+A location ℓis inside the map if its global index satisfies
+ik
+g −ok ≤M
+2 ,
+k ∈{0, 1}
+(9)
+where o is the current map origin. When the robot’s base
+position drifts beyond dmax from the map origin in the
+horizontal plane, the map is re-centered. Let ∆o = o′ −o
+denote the shift. If |∆ok| ≥M for any k, the entire map is
+reset; otherwise, the |∆ok| cell rows or columns that now lie
+outside the boundary are cleared. All other cells, including
+terrain the robot may return to, are preserved, making it
+possible for the robot to re-encounter its own tactile history.
+With this mechanism, in order to shift the entire map, we
+avoid copying all the surveyed cells to a new memory location.
+Instead, we shift the map origin and clear the cells that now
+
+
+6
+lie outside the boundary. This is crucial for real-time and high-
+frequency execution.
+E. Cell Update via Kalman Filtering
+Each cell maintains a scalar Gaussian belief c ∼N
+ h, σ2
+inspired from [12]. Nevertheless, instead of using exterocep-
+tion to obtain a terrain elevation measurement, we use the
+proprioceptive measurement from the foot contact. When a
+foot makes contact with the terrain, it produces a height
+measurement z with variance σ2
+z, the cell is updated as:
+K =
+σ2
+σ2 + σ2z
+(10)
+h+ = h + K
+ z −h
+
+(11)
+σ2+ = (1 −K) σ2
+(12)
+with K denoting the Kalman gain. Every successive contact
+on the same cell monotonically reduces the variance σ2. A
+cell that has been touched many times, for example, a spot
+the robot has stepped on repeatedly, has very low variance
+and therefore acts as a strong anchor. This is precisely the
+mechanism that enables the loop-closure effect: when the robot
+returns to a well-converged cell after a period of walking
+on unmapped terrain, the cell’s low σ2 produces a large
+Kalman gain when used in the terrain correction of the SBEE
+framework, presented in Section VI-A, pulling the drifted wpz
+b
+back to the correct value. To address the issue of filter over-
+confidence due to the accumulated variance (σ2) reduction, we
+introduced a minimum variance value for each cell, thereby
+balancing map confidence to newly acquired information.
+F. Neighborhood Propagation
+To accelerate map convergence in cells that have not been
+directly touched, the update is propagated to a circular neigh-
+borhood of radius r cells. For a neighbor at displacement
+(∆x, ∆y):
+znb = h+ −nx
+nz
+∆x −ny
+nz
+∆y
+(13)
+σ2
+nb = σ2
+z
+ 1 + α (∆x2 + ∆y2)
+
+(14)
+where h+ is the posterior height of the contact cell, n =
+(nx, ny, nz)⊤is the estimated surface normal (defaulting to
+n = (0, 0, 1)T for point feet robots), and α > 0 is a distance-
+dependent variance inflation gain. Equation (13) projects the
+contact-cell height onto the local tangent plane, providing first-
+order slope information when the foot has a planar contact
+patch in stable contact, namely high contact confidence and
+low foot linear and angular velocities.
+Propagation extends the robot’s “sense of touch” beyond the
+immediate footprint, so that when the robot next steps near a
+previously-touched region, even cells that were not directly
+contacted can provide informative corrections.
+G. Inverse Distance Weighting Interpolation
+Between update cycles, Inverse Distance Weighting (IDW)
+interpolation fills cells within the bounding box of recent Nc
+contact points:
+ˆh(ℓ) =
+Nc
+X
+j=1
+wj h(j)
+Nc
+X
+j=1
+wj
+,
+wj =
+1
+∥ℓ−ℓ(j)∥p
+(15)
+with p the power hyperparameter. Variance is interpolated
+similarly. This extends the mapped region between the feet,
+filling map gaps and increasing the likelihood that a future
+contact will land on a cell that already carries information.
+V. LEFT-INVARIANT EXTENDED KALMAN FILTER
+For three-dimensional floating-base estimation, we employ
+a Left-Invariant Extended Kalman Filter (LI-EKF) [7]. In
+contrast to a conventional EKF, which defines the estimation
+error through direct vector subtraction, the invariant EKF
+defines the estimation error multiplicatively on the underlying
+matrix Lie group. The resulting error is invariant and is
+represented in the local robot frame.
+The choice between the left- and right-invariant error con-
+ventions is dictated by the form of the available measure-
+ment. The proposed filter consumes a kinematic base-velocity
+measurement expressed in the world frame (Section V-D),
+and world frame quantities admit the left-invariant observation
+form of [7]. Pairing such an observation with the left-invariant
+error yields a state-independent observation matrix, which the
+right-invariant convention would not provide for this measure-
+ment. The terrain elevation measurement is a scalar world
+frame height and is incorporated as a partial scalar update
+in the same error coordinates (Section VI-A).
+For the bias-free system, the process dynamics are group-
+affine. Consequently, the left-invariant estimation error evolves
+autonomously, independently of the true and estimated base
+trajectories, and its logarithm satisfies a linear differential
+equation. This is the log-linear property established for invari-
+ant filtering in [7] and applied to legged-robot state estimation
+in [9]. However, the gyroscope and accelerometer biases are
+crucial in estimation, hence the proposed estimator appends
+them as Euclidean states in Section V-E. This conventional
+bias augmentation breaks the exact group-affine structure of
+the complete system, and the resulting estimator is therefore an
+“imperfect” invariant EKF. Nevertheless, in our left invariant
+formulation, the state propagation Jacobian remains indepen-
+dent of the estimated orientation, velocity, and position and
+depends only on the bias-corrected IMU measurements.
+Unlike contact-aided invariant filters that augment the state
+with a position for every active contact [9], the proposed filter
+uses a three-dimensional base-velocity measurement obtained
+from leg kinematics, following the general idea of [26]. The
+filter state therefore has a fixed dimension, independently of
+the number of active contacts and their geometry, namely point
+or flat feet contacts. This reduces computational cost and the
+number of parameters that require manual tuning.
+
+
+7
+During ground contact, a world frame kinematic measure-
+ment wvkin
+b
+of the base linear velocity is constructed using an
+orientation estimate wRimu
+b
+obtained from the IMU attitude
+estimator [27], together with the kinematic relation between
+the base and each active foot–ground contact.
+For each active contact f, the base-frame velocity estimate
+is:
+bvkin
+b,f = −b ˙pf −ωimu × bpf
+(16)
+Here, ωimu × bpf is the tangential foot velocity induced by
+base rotation. The individual estimates are combined using the
+normalized contact confidence:
+WCCf =
+CCf
+P
+k CCk
+,
+X
+f
+WCCf = 1
+(17)
+resulting in:
+wvkin
+b
+= wRimu
+b
+X
+f
+WCCf
+ −b ˙pf −ωimu × bpf
+
+(18)
+wΣkin
+v
+=
+X
+f
+WCCf
+
+wRimu
+b
+bΣf
+wRimu⊤
+b
++ [wRimu
+b
+bpf]×
+wQω[wRimu
+b
+bpf]⊤
+×
+
+(19)
+where
+bΣf is the kinematic linear-velocity uncertainty of
+contact f, and wQω is the gyroscope noise spectral density
+expressed in the world frame. The resulting wΣkin
+v
+is treated
+as a continuous-time spectral density and is converted into a
+discrete measurement covariance at the LI-EKF update step.
+Notice, that we don’t need extra tuning parameters for the
+kinematic velocity covariance as it is directly derived from
+the contact confidence, the foot kinematics and the IMU/joint
+encoders noise.
+A. State Space and Left-Invariant Error
+The robot’s base state is represented on the extended special
+Euclidean group SE2(3):
+X =
+
+
+R
+v
+p
+01×3
+1
+0
+01×3
+0
+1
+
+∈SE2(3)
+(20)
+where R ∈SO(3) rotates vectors from the base frame to the
+world frame, while v, p ∈R3 denote the world frame base
+linear velocity and position, respectively, where we dropped
+the frame indices for conciseness. Let X denote the true state
+and ˆ
+X its estimate. The left-invariant group error is defined
+as:
+ηL = X −1 ˆ
+X
+(21)
+Expanding (21) gives:
+ηL =
+
+
+R⊤ˆR
+R⊤(ˆv −v)
+R⊤(ˆp −p)
+01×3
+1
+0
+01×3
+0
+1
+
+
+(22)
+Thus, the left-invariant orientation, velocity, and position er-
+rors are represented in the local base coordinates.
+The group error is parameterized by the Lie-algebra pertur-
+bation ξ ∈R9:
+ηL = Exp (ξ)
+and
+ξ =
+
+
+ξR
+ξv
+ξp
+
+
+(23)
+where Exp(·) denotes the exponential map of SE2(3), defined
+as Exp(ξ) ≜expm(ξ∧) with expm(·) the corresponding
+matrix exponential, and the hat operator maps ξ to its cor-
+responding Lie-algebra element:
+ξ∧=
+
+
+[ξR]×
+ξv
+ξp
+01×3
+0
+0
+01×3
+0
+0
+
+∈se2(3)
+(24)
+For the rest of this manuscript, the same symbol Exp(·) is
+used for the exponential maps of both SO(3) and SE2(3); the
+intended group follows from the dimension of its argument.
+B. Group-Affine Dynamics and Autonomous Error Evolution
+The IMU measurements are modeled as additive Gaussian
+processes:
+ωimu
+t
+= ωt + wg
+t ,
+wg
+t ∼N
+ 0, Qω
+
+(25)
+aimu
+t
+= at + wa
+t ,
+wa
+t ∼N
+ 0, Qa
+
+(26)
+and the system input is:
+ut =
+ωt
+at
+
+(27)
+The continuous-time dynamics are:
+d
+dtRt = Rt [ωimu
+t
+−wg
+t ]×
+(28)
+d
+dtvt = Rt
+ aimu
+t
+−wa
+t
+
++ g
+(29)
+d
+dtpt = vt
+(30)
+These can be rewritten compactly on SE2(3) as:
+d
+dtXt =
+
+
+Rt [ωimu
+t
+]×
+Rt aimu
+t
++ g
+vt
+01×3
+0
+0
+01×3
+0
+0
+
+
+−Xt
+
+
+[wg
+t ]×
+wa
+t
+03×1
+01×3
+0
+0
+01×3
+0
+0
+
+
+or equivalently:
+d
+dtXt = fut(Xt)−Xt w∧
+t ,
+wt =
+ wg
+t
+wa
+t
+03×1
+⊤(31)
+where fut(·) collects the deterministic group dynamics driven
+by the IMU input. Equation (31) satisfies the group-affine
+property as proved in [7]. Consequently, the left-invariant error
+is state-trajectory independent during propagation and obeys:
+d
+dtηL
+t = gL
+ut(ηL
+t ) + w∧
+t ηL
+t
+(32)
+where
+gL
+ut(ηL
+t ) = fut(ηL
+t ) −fut(I) ηL
+t
+(33)
+
+
+8
+From the log-linear property [7], the left-invariant error ηL
+t =
+Exp(ξt) satisfies:
+d
+dtξt = At ξt + wt
+(34)
+with At being the 9 × 9 state Jacobian:
+At =
+
+
+−[ωimu
+t
+]×
+03
+03
+−[aimu
+t
+]×
+−[ωimu
+t
+]×
+03
+03
+I3
+−[ωimu
+t
+]×
+
+
+(35)
+Since ηL
+t = Exp(ξt) ≈I + ξ∧
+t + O(∥ξt∥2), then:
+d
+dtηL
+t = d
+dtξ∧
+t
+(36)
+Substituting (36) into (32) yields the linearized error dynamics;
+the detailed derivation is given in the Appendix A. Note that
+At is time-varying but state-invariant since it depends only on
+the IMU input. The LI-EKF prediction step is realized as
+d
+dt
+ˆ
+Xt = fut( ˆ
+Xt)
+(37)
+d
+dtPt = At Pt + Pt A⊤
+t + Qc
+(38)
+Qc = diag
+ Qω, Qa, 03
+
+(39)
+The covariance P represents the uncertainty in the local left-
+invariant error coordinates of Eq. (22).
+C. Prediction
+1) Mean Propagation: By discretizing Eq. (28)–(30), the
+estimated mean state is propagated in the world frame as:
+ˆR−
+k = ˆR+
+k−1 Exp
+ ωimu
+k
+∆t
+
+,
+(40)
+ˆv−
+k = ˆv+
+k−1 +
+
+ˆR+
+k−1aimu
+k
++ g
+
+∆t,
+(41)
+ˆp−
+k = ˆp+
+k−1 + ˆv+
+k−1∆t + 1
+2
+
+ˆR+
+k−1aimu
+k
++ g
+
+∆t2,
+(42)
+with Exp denoting the SO(3) exponential map and k ∈N is
+the discrete time index.
+2) Covariance Propagation: The discrete transition matrix
+is approximated using a second-order truncation of the matrix
+exponential:
+Ad = I9 + At∆t + 1
+2 (At)2 ∆t2
+(43)
+The quadratic term retains the second-order coupling among
+local orientation, velocity, and position errors. In particu-
+lar, −[aimu]× transfers orientation uncertainty into velocity,
+whereas I3 transfers velocity uncertainty into position. The
+covariance is propagated as:
+P −
+k = AdP +
+k−1A⊤
+d + Qd
+(44)
+with Qd = Qc∆t, the first-order discretization of the contin-
+uous noise density Qc.
+D. Velocity Update
+Following [7], a measurement model is left-invariant if and
+only if:
+Yt = Xt b + Vt
+(45)
+Measurements expressed in the world frame of reference admit
+the left-invariant form (45). To this end, the kinematic base-
+velocity measurement of (18) can be written as:
+
+
+vkin
+t
+1
+0
+
+
+|
+{z
+}
+Yt
+=
+
+
+Rt
+vt
+pt
+01×3
+1
+0
+01×3
+0
+1
+
+
+|
+{z
+}
+Xt
+
+
+03×1
+1
+0
+
+
+|
+{z
+}
+b
++
+
+
+nv
+0
+0
+
+
+| {z }
+Vt
+(46)
+a) Realizing the left-invariant update: For a left-invariant
+observation, the corrected estimate is obtained by right multi-
+plication [8]:
+ˆ
+X +
+t = ˆ
+Xt Exp
+
+Lt
+  ˆ
+X −1
+t
+Yt −b
+
+(47)
+Substituting (45) into (47) gives
+ˆ
+X +
+t = ˆ
+Xt Exp
+
+Lt
+  ˆ
+X −1
+t
+Xt b + ˆ
+X −1
+t
+Vt −b
+
+(48)
+where Lt ∈R9×5 is a linear map that takes the innovation
+into the Lie algebra of SE2(3). Since the left-invariant error
+satisfies ηL
+t
+= X −1
+t
+ˆ
+Xt and therefore
+ ηL
+t
+−1 = ˆ
+X −1
+t
+Xt =
+Exp(−ξt), the updated error evolves as:
+ηL+
+t
+= X −1
+t
+ˆ
+X +
+t = ηL
+t Exp
+
+Lt
+  ηL
+t
+−1b −b + ˆ
+X −1
+t
+Vt
+
+(49)
+As in [8], the homogeneous innovation is reduced by the
+selector:
+Π =
+ I3
+03×2
+
+(50)
+so that,
+Lt
+  ˆ
+X −1
+t
+Yt −b
+
+= Kt Π ˆ
+X −1
+t
+Yt
+(51)
+Using the first-order approximation
+ ηL
+t
+−1 = Exp(−ξ∧
+t ) ≃
+I −ξ∧
+t and the small-angle expansion of the exponential map:
+I + ξ+∧
+t
+≃
+ I + ξ∧
+t
+
+Exp
+
+Lt
+ −ξ∧
+t b + ˆ
+X −1
+t
+Vt
+
+≃
+ I + ξ∧
+t
+
+I + Lt
+ −ξ∧
+t b + ˆ
+X −1
+t
+Vt
+∧
+(52)
+Neglecting second-order terms yields:
+ξ+∧
+t
+≃ξ∧
+t +
+
+Kt Π
+ −ξ∧
+t b + ˆ
+X −1
+t
+Vt
+∧
+(53)
+b) Velocity measurement linearization: For the world-
+velocity observation (46), b = (03×1, 1, 0)⊤extracts the
+velocity error component,
+−ξ∧
+t bv =
+
+
+−ξv
+0
+0
+
+
+(54)
+while the noise term transforms as:
+ˆ
+X −1
+t
+Vt =
+
+
+ˆR⊤
+t
+−ˆR⊤
+t ˆvt
+−ˆR⊤
+t ˆpt
+01×3
+1
+0
+01×3
+0
+1
+
+
+
+
+nv
+0
+0
+
+=
+
+
+ˆR⊤
+t nv
+0
+0
+
+
+
+
+9
+Collecting terms in vector form with the vee operation gives
+the linearized update:
+ξ+
+t = ξt −Kt
+
+Hv ξt −ˆR⊤
+t nv
+
+(55)
+with observation matrix and base-frame measurement covari-
+ance:
+Hv =
+ 03
+I3
+03
+
+,
+Nv = ˆR⊤
+t
+Σkin
+t
+∆t
+ˆRt
+(56)
+The innovation covariance and Kalman gain can be com-
+puted as:
+Sv = Nv + HvP −H⊤
+v
+(57)
+Kv = P −H⊤
+v S−1
+v
+(58)
+δξv = Kv ˆ
+R⊤
+t
+ vkin
+t
+−ˆvt
+
+(59)
+here, δξv ∈R9 denotes the correction generated by the
+velocity measurement. The Joseph-form covariance update is:
+P + = (I −KvHv)P −(I −KvHv)⊤
++ KvNvK⊤
+v
+(60)
+The velocity measurement constrains the instantaneous base
+velocity and thereby prevents base velocity errors from con-
+tinuously integrating into base position. However, it does not
+directly determine an accumulated global base position offset.
+E. Incorporating the IMU Biases
+Augmenting the filter state as (Xt, bt) ∈SE2(3)×R6, where
+bt = (bg
+t , ba
+t ) denotes the gyroscope and accelerometer biases,
+breaks the group-affine property, as no group operation on
+the augmented space satisfies it. Similarly to [7] where the
+“imperfect” right-invariant EKF is demonstrated to outperform
+standard EKFs although the theoretical properties of invariant
+EKF cannot be guaranteed. Experimentally, we’ve observed
+the same benefits for our left-invariant formulation.
+Modeling the bias state as zero-mean Gaussian processes:
+d
+dtbg
+t = wbg
+t
+wbg
+t
+∼N
+ 0, Qbg
+(61)
+d
+dtba
+t = wba
+t
+wba
+t
+∼N
+ 0, Qba
+(62)
+with the input now being:
+ωimu
+t
+= ˜ωt + bg
+t + wg
+t
+(63)
+aimu
+t
+= ˜at + ba
+t + wa
+t
+(64)
+The augmented left-invariant error is given by:
+eL
+t =
+
+X −1
+t
+ˆXt, bt −ˆbt
+
+=
+ ηL
+t , ζt
+
+=
+
+ηL
+t ,
+ζbg
+t
+ζba
+t
+
+and the continuous-time dynamics now become:
+d
+dtRt = Rt [ωimu
+t
+−bg
+t −wg
+t ]×
+(65)
+d
+dtvt = Rt
+ aimu
+t
+−ba
+t −wa
+t
+
++ g
+(66)
+d
+dtpt = vt
+(67)
+To this end, the augmented left-invariant error dynamics are:
+d
+dteL
+t =
+ d
+dtηL
+t , d
+dtζt
+
+(68)
+Linearizing (68) similarly to Appendix A, we get:
+d
+dt
+
+R⊤
+t ˆRt
+
+= −
+ ωimu
+× ξR
+t −ζbg
+t
++ wg
+t
+d
+dt
+ R⊤
+t (ˆv −v)
+
+= −
+ aimu
+× ξR
+t −
+ ωimu
+× ξv
+t −ζba
+t
++ wa
+t
+d
+dt
+ R⊤
+t (ˆp −p)
+
+= ξv
+t −
+ aimu
+× ξp
+t
+This can be written as:
+d
+dtet = Atet + wt
+(69)
+with:
+At =
+
+
+
+
+
+
+−[ωimu
+t
+]×
+03
+03
+−I3
+03
+−[aimu
+t
+]×
+−[ωimu
+t
+]×
+03
+03
+−I3
+03
+I3
+−[ωimu
+t
+]×
+03
+03
+03
+03
+03
+03
+03
+03
+03
+03
+03
+03
+
+
+
+
+
+
+(70)
+and since:
+wt =
+
+wg
+t , wa
+t , 03×1, wbg
+t , wba
+t
+
+(71)
+the noise matrix becomes:
+Qc = diag (Qω, Qa, 03, Qbg, Qba)
+(72)
+which is the model used in the prediction step in Section V-C.
+For velocity update (Section V-D) the observation matrix Hv
+becomes:
+Hv =
+ 03
+I3
+03
+03
+03
+
+(73)
+The key difference here is that each update step instead of
+computing a δξ to correct the base state estimate with, we
+compute a δe = (δξ, δζ) that corrects the base state and the
+biases state respectively.
+F. State Retraction
+After each measurement update, the estimated correction
+δξ =
+ δξ⊤
+R
+δξ⊤
+v
+δξ⊤
+p
+⊤
+(74)
+δζ =
+ δb⊤
+g
+δb⊤
+a
+⊤
+(75)
+is retracted onto the state manifold. Because the state esti-
+mation error is left-invariant, the correction is applied to the
+estimated group state from the right, this translates to:
+ˆR+ = ˆRExp (δξR)
+(76)
+ˆv+ = ˆv + ˆRδξv
+(77)
+ˆp+ = ˆp + ˆRδξp
+(78)
+The linear updates in (77)–(78) correspond to the first-order
+approximation of the full SE2(3) exponential. While the IMU
+biases are linearly updated as:
+ˆb+
+g = ˆbg + δbg
+(79)
+ˆb+
+a = ˆba + δba
+(80)
+
+
+10
+Algorithm 1 Simultaneous Base and Elevation Estimation
+(SBEE)
+Require: Prior state ( ˆ
+R, ˆv, ˆp, ˆbg, ˆba) and covariance P
+Require: IMU measurements (ωimu, aimu)
+Require: Foot kinematics and contact confidence {bpf , b ˙pf , CCf }
+Require: Terrain map M
+1: Phase 1: LI-EKF inertial prediction
+2: Bias-correct the IMU input: ωimu−ˆbg, aimu−ˆba
+3: Propagate ( ˆ
+R, ˆv, ˆp) using (40)–(42); hold (ˆbg, ˆba) constant
+4: Propagate P using (43)–(44)
+5: Phase 2: Proprioceptive velocity update
+6: Compute wvkin
+b
+and wΣkin
+v
+using (18)–(19)
+7: if P
+f CCf > 0 then
+8:
+Form Hv and Nv using (56)
+9:
+Compute δξv and P + using (57)–(60)
+10:
+Retract using (76)–(78) and (79)
+11: end if
+12: Phase 3: Terrain-map update (M ←LI-EKF)
+13: Filter the contact confidences
+14: for all f such that CCf > CCmin do
+15:
+w ˆpf ←w ˆ
+Rb
+bpf + w ˆpb // (2)
+16:
+Compute σ2
+z,f using (3)
+17:
+if robot has flat feet and contact is stable then
+18:
+Extract the surface normal nf from the foot orientation
+19:
+else if robot has point feet then
+20:
+nf ←wRb ez
+21:
+else
+22:
+nf ←∅
+// no terrain update
+23:
+end if
+24:
+ℓf ←(w ˆpx
+f , w ˆpy
+f )⊤, zf ←w ˆpz
+f
+25:
+M.UPDATE(ℓf , zf , σ2
+z,f , nf ) // (10)–(12)
+26:
+M.PROPAGATENEIGHBORHOOD(ℓf , nf ) // (13)–(14)
+27: end for
+28: Phase 4: Map maintenance
+29: if ∥ˆpxy −o∥2 > dmax then
+30:
+M.RECENTER( ˆpxy)
+31: end if
+32: M.INTERPOLATECONTACTPOINTS() // (15)
+33: Phase 5: Terrain correction (LI-EKF ←M)
+34: for all stable contacts f such that CCf ≥CCstable do
+35:
+ℓf ←(w ˆpx
+f , w ˆpy
+f )⊤// (81)
+36:
+(hf , σ2
+f ) ←M.GETELEVATION(ℓf )
+37:
+if a valid elevation is available then
+38:
+Compute the scalar innovation zh,f using (82)
+39:
+Form Hh using (83)
+40:
+Compute δeh
+f and P+ using (85)–(87)
+41:
+Retract using (76)–(78) and (79)
+42:
+end if
+43: end for
+44: return Updated state ( ˆ
+R+, ˆv+, ˆp+, ˆb+
+g , ˆb+
+a ), covariance P + and terrain map
+M
+VI. SIMULTANEOUS BASE AND ELEVATION ESTIMATION
+The terrain elevation mapper of Section IV and the LI-EKF
+floating-base estimation of Section V operate in a bidirectional
+estimation loop that constitute the proposed Simultaneous
+Base and Elevation Estimation (SBEE) framework illustrated
+in Fig. 3.
+The two components constantly exchange information with
+one another. In the forward direction, the current base state
+estimate registers each contact in the world frame and inserts
+it to the local elevation map as a height measurement weighted
+by contact uncertainty. In the backward direction, whenever a
+stable contact lands on a cell that already carries a converged
+elevation, the stored height is converted into an uncertainty-
+weighted vertical world pseudo measurement that anchors the
+current base state.
+Note that the map is deliberately not part of the filter state:
+it acts as an external, uncertainty-aware memory of the terrain
+the robot has already stepped on, and its influence on the filter
+is confined to the vertical base position. The strength of that
+influence is governed by the variance of the queried cell, so
+freshly observed cells correct the base state weakly, whereas
+repeatedly contacted areas act as a strong anchor, as detailed
+in Section VI-A below.
+A. Terrain-Elevation Update
+The terrain map provides a persistent world frame height
+reference. It does not create an external absolute-altitude
+measurement; rather, it constrains vertical drift relative to the
+initialized world frame. Since this is a scalar measurement
+update, and since the contact location is not explicitly part of
+the state, the derivation of Section V-D cannot be followed
+exactly. While one could reconstruct the three-dimensional
+base position by assuming a terrain-anchored leg contact and
+projecting the resulting update onto the vertical axis, this
+approach requires transforming world frame spatial uncertainty
+into the local base frame. Artificially inflating the world x- and
+y-uncertainties causes non-physical uncertainty leakage into
+the local frame upon rotation, whereas constraining them to the
+current filter covariance causes filter overconfidence. We over-
+come these issues by formulating a scalar update directly from
+the terrain measurement. As the correction is applied to the
+bias-augmented state of Section V-E, it is stated here directly
+in the augmented error coordinates δe = (δξ, δζ) ∈R15.
+For a contact f, the predicted world frame contact position
+w ˆpf is obtained by evaluating Eq. (2) at the current estimate
+( ˆR, ˆp). Since the map is indexed by horizontal position, the
+vertical component of w ˆpf is discarded and the remaining
+components address the cell
+ℓf =
+w ˆpx
+f
+w ˆpy
+f
+
+(81)
+whose stored elevation state (hf, σ2
+f) is retrieved through the
+indexing of Section IV-C. The scalar base-height innovation
+is
+zh,f = hf −e⊤
+3
+w ˆpf ≈e⊤
+3 ˆR ξp
+(82)
+where ξp is the position block of the estimation error. Conse-
+quently, the terrain observation matrix is
+Hh =
+ 01×3
+01×3
+e⊤
+3 ˆR
+01×3
+01×3
+
+(83)
+so that zh,f = Hh δe + nh,f, where nh,f ∼N
+
+0, σ2
+f
+
+is
+the noise of the terrain pseudo-measurement, whose variance
+is the stored variance of the queried cell retrieved alongside
+hf. A contact is considered stable, and therefore eligible to
+correct the base state, when its confidence exceeds a threshold
+CCstable ∈(0, 1] whichis deliberately stricter than the one that
+admits a contact into the map, CCmin, so that the filter is only
+anchored by footholds that are confidently loaded.
+For every stable contact satisfying CCf ≥CCstable, a
+scalar update is applied sequentially. Because the map is not
+part of the filter state and its cells may carry errors not captured
+by σ2
+f, the terrain innovation is not allowed to act on every
+state. Following the Schmidt–Kalman partial update [20], the
+gain is restricted by the selector
+Λh = blkdiag
+
+03, 03, ˆR⊤e3e⊤
+3 ˆR, 03, 03
+
+,
+(84)
+
+
+11
+which keeps only the world-vertical component of the position
+error, so that
+Kh,f =
+ΛhP−H⊤
+h
+σ2
+f + HhP−H⊤
+h
+(85)
+δeh
+f = Kh,f zh,f
+(86)
+P+ = (I −Kh,fHh) P−(I −Kh,fHh)⊤+ Kh,f σ2
+f K⊤
+h,f
+(87)
+each correction being retracted onto the state manifold before
+the next contact is processed. The correction is thus a pure
+vertical translation of the base: velocity, orientation and IMU
+biases, and every block of P not involving the position error,
+are left unchanged (Table I). Since Kh,f is no longer the
+minimum-variance gain, the Joseph form (87) is required to
+keep the covariance consistent; the scalar innovation covari-
+ance still requires no matrix inversion.
+The magnitude of the correction is governed entirely by
+the availability and the uncertainty of the queried cell. If no
+valid elevation exists at ℓf, the update is omitted and the
+estimator continues to rely on IMU propagation and kinematic
+velocity corrections alone. A cell that has received only a few
+observations retains a comparatively large σ2
+f and therefore
+yields a weak correction, which prevents the base state from
+following an uncertain map estimate. Conversely, repeated ob-
+servations drive σ2
+f toward the prescribed minimum variance,
+so that contacting a well-mapped location produces a large
+Kalman gain and strongly reduces the height inconsistency
+accumulated relative to the persistent map. This last regime
+constitutes the proposed local, touch-based loop-closure-like
+correction.
+B. Per-Cycle Execution
+At each cycle, the IMU first propagates the LI-EKF. The
+proprioceptive world frame velocity correction is then applied,
+using the weighted contact confidence kinematic measurement
+of Eqs. (18)–(19). The corrected base state is then used to in-
+sert stable contact observations into the terrain map. After the
+interpolation and maintenance of the map, a vertical pseudo-
+position measurement is provided. The map is always updated
+with the best available estimate and the terrain correction
+is always computed against a map that reflects the current
+footholds. A detailed description of this process is outlined in
+Algorithm 1.
+C. Terrain Map as External Contact Memory
+A defining property of the proposed formulation is that
+the dimension of the filter state does not depend on the
+morphology of the robot or on the number of active contacts.
+Instead of augmenting the state with a contact model per
+leg, the LI-EKF consumes the leg kinematics as a single 3-
+D world frame velocity measurement, while the terrain map
+is utilized as contact memory. The state therefore remains
+SE2(3) × R6 throughout, which means that the proposed
+framework can be utilized for a robot with an arbitrary number
+of legs without changing the formulation. Since foot geometry
+is incorporated only through the measurement, point feet
+contribute a single height sample per contact whereas flat feet
+additionally provide a surface normal that propagates over the
+local tangent plane via Eqs. (13)–(14).
+VII. RESULTS
+This section presents the experimental evaluation of the
+proposed SBEE framework. The evaluation is conducted in
+two stages. First, simulated experiments in MuJoCo [28], on
+a bipedal and a quadrupedal platform and challenging terrains
+are used to assess the contribution of the terrain-elevation
+update to estimator robustness. Second, SBEE is compared
+with three state-of-the-art proprioceptive state estimators on
+the ANYmal-D GrandTour Dataset [29]. For each experiment,
+we first showcase qualitative analysis followed by quantitative
+evaluation of the estimator performance. For consistency, we
+reproduce the evaluation protocol and the reference results
+reported in the recent benchmarking study of [30].
+A. Evaluation Metrics
+All configurations were evaluated over the time interval
+common to the ground truth with the ground truth interpo-
+lated at the estimator timestamps. The simulator ground truth
+was expressed in the estimator’s initial reference frame by
+removing the initial position and the initial yaw angle only, so
+that the inclination of the terrain remains physical along the
+vertical axis. No subsequent trajectory alignment was applied,
+since aligning each estimate independently would absorb part
+of the very drift that the ablation is intended to expose.
+For the position and linear velocity, the vector root-mean-
+square error was calculated as
+RMSEx =
+v
+u
+u
+t 1
+N
+N
+X
+i=1
+∥ˆxi −xi∥2
+2,
+x ∈{wpb, wvb} ,
+(88)
+where xi and ˆxi denote the ground truth and estimated vectors
+at the i-th timestamp, respectively, and N is the number of
+evaluated samples. Since the terrain-elevation update acts on
+the vertical axis only, the horizontal and vertical components
+of the position error are additionally reported in isolation.
+RMSExy is computed as in (88) over the horizontal com-
+ponents (wpx
+b , wpy
+b) alone. Let ei = e⊤
+3 (ˆxi −xi), with x ∈
+{wpb, wvb}, denote the vertical error at the i-th timestamp.
+We report its root-mean-square value and its mean,
+RMSEz =
+v
+u
+u
+t 1
+N
+N
+X
+i=1
+e2
+i ,
+¯ez = 1
+N
+N
+X
+i=1
+ei,
+(89)
+where ¯ez isolates the vertical offset accumulated by the esti-
+mator during the experiment. Relative improvements reported
+for ¯ez are computed on magnitudes, as the quantity is signed.
+The orientation error was calculated using the geodesic
+distance on SO(3). The relative rotation error at the i-th
+timestamp is given by
+∆Ri = (wRb,i)⊤w ˆRb,i,
+(90)
+
+
+12
+and its angular magnitude is
+θi = cos−1
+tr (∆Ri) −1
+2
+
+(91)
+The orientation RMSE, reported in degrees, is therefore
+RMSER = 180
+π
+v
+u
+u
+t 1
+N
+N
+X
+i=1
+θ2
+i
+(92)
+The metrics above are used throughout the simulated exper-
+iments. The comparative evaluation of Section VII-C instead
+follows the protocol of the reference benchmark [30], reporting
+absolute trajectory error and relative pose error computed with
+the evo package after rigid SO(3) alignment of the estimated
+trajectory. Owing to that alignment, the two sets of figures are
+not directly comparable.
+B. Simulated Experiments
+The
+simulated
+evaluation
+involved
+both
+bipedal
+and
+quadrupedal robotic platforms, specifically the Unitree G1
+and Go2. These experiments were designed to evaluate the
+estimator under diverse locomotion conditions and terrain
+geometries.
+1) Unitree Go2 MuJoCo Simulation, Rough Terrain: To
+evaluate SBEE on quadrupedal platforms in challenging envi-
+ronments and quantify the contribution of the terrain-elevation
+update to the accuracy of the estimator, we designed two
+simulation scenarios. Particular emphasis was placed on the
+drift of the estimated base position along the vertical axis.
+Locomotion commands for the Go2 were generated using the
+adaptive nonlinear centroidal MPC proposed in [31].
+In the first scenario, the Go2 traversed rough terrain without
+access to exteroceptive measurements, thereby operating under
+blind locomotion conditions. The uneven terrain induces un-
+modeled events, including foot slippage and collisions between
+the feet and terrain obstacles. The corresponding simulation
+setup is shown in Fig. 4a.
+Fig. 5 presents the qualitative comparison of the estimated
+base position against the ground truth. An ablation experiment
+was performed by comparing the complete SBEE framework,
+with the terrain-elevation update enabled, against its underly-
+ing LI-EKF formulation with the terrain update disabled.
+The effect of the terrain-elevation update is most evident
+in the vertical component of the base position. As shown in
+Fig. 5, the complete SBEE framework prevents the vertical-
+position error from accumulating, whereas the LI-EKF base-
+line accumulates substantial drift over time. The terrain-
+elevation measurement provides a continuous correction to
+(a) Rough terrain.
+(b) Sloped terrain, 10◦.
+Fig. 4. Unitree Go2 simulation setups in MuJoCo.
+Fig. 5. Base position estimates during the rough-terrain experiment.
+the vertical base position, which is unavailable when the
+terrain update is disabled. Therefore, this ablation isolates the
+contribution of the terrain update within our formulation and
+should not be read as indicative of the drift of contact-aided
+invariant filters that constrain the base relative to the stance
+foot.
+2) Unitree Go2 MuJoCo Simulation, Slope Terrain: In
+the second scenario, Go2 traversed a sloped terrain with a
+10◦incline. The simulation setup is shown in Fig. 4b. This
+scenario is complementary to the previous one, since the rough
+terrain experiment examines the ability of SBEE to bound
+drift over a nominally flat surface while the slope introduces
+a genuine change in the elevation of the base, proving that
+the terrain elevation update anchors the vertical axis without
+biasing the estimate toward a constant ground plane. Fig. 6
+presents the base position estimates. During the ascent, the
+base elevation from the ground is approximately 1.0 m. The
+LI-EKF baseline recovers only about 0.35 m of this elevation
+gain, underestimating the final base height by roughly 65%
+(0.65 m). The complete SBEE framework, in contrast, tracks
+Fig. 6. Base position estimates during the sloped-terrain experiment with Go2
+robot.
+
+
+13
+Fig. 7. Estimated elevation map for the sloped-terrain simulation.
+the vertical position with a final error of 0.02 m.
+The estimated elevation map accumulated during the tra-
+verse of the slope is depicted in Fig. 7. The inclined surface
+is recovered from the continuous grid map without any exte-
+roceptive measurements and visualized using Foxglove [32].
+In this scenario, the orientation and linear velocity between
+the two configurations are indistinguishable, and therefore
+compared only quantitatively in Table I.
+The effect of the terrain-elevation update is largest along the
+vertical axis, on which it acts directly. The vertical position
+error RMSEz is reduced by 96.4% on the Go2 slope and
+by 96.8% on the rough terrain, with comparable reductions
+of 98.3% and 96.6% in the accumulated offset ¯ez. At the
+end of the sequences, the residual vertical drift falls from
+0.649 m to 0.020 m and from 0.887 m to 0.019 m, respectively.
+The improvement in the full three-dimensional position RMSE
+is smaller, 77.7% and 79.4%, since it is dominated by the
+horizontal components. The velocity and orientation estimates
+are identical in both configurations, since the partial terrain
+update corrects the vertical base position only. The primary
+contribution of the terrain-elevation update is therefore the
+suppression of accumulated vertical drift, with the remaining
+state estimates left untouched.
+3) Unitree G1 MuJoCo Simulation, Slope Terrain: The
+third scenario evaluates SBEE on a bipedal platform with
+flat feet, namely Unitree’s G1, traversing a 10◦incline under
+the Unitree RL locomotion framework [33]. Only the terrain
+Fig. 8. Base position estimates for the Unitree G1 during the sloped-terrain
+experiment.
+(a) Base orientation.
+(b) Base linear velocity.
+Fig. 9. Qualitative comparison against the ground truth during the G1 sloped-
+terrain experiment: (a) base orientation and (b) world frame base linear
+velocity.
+measurement differs, as each stable contact of the G1 anchors
+a finite-area sole from which the surface normal is extracted
+and propagated over the local tangent plane via (13). This
+is the mechanism by which the map converges despite the
+substantially lower number of contacts available on a biped,
+where at most one foot is in stable contact during single
+support. Figure 8 presents the base position estimates. The
+true base elevation rises by approximately 0.37 m over the
+traverse, which the LI-EKF baseline overestimates with a mean
+vertical offset of +0.177 m, whereas the complete framework
+tracks the true profile to within 0.011 m. Notably, the sign
+of the uncorrected drift is opposite to that observed on the
+quadrupedal platform, which confirms that the terrain map
+anchors the vertical axis irrespective of the direction in which
+the drift accumulates. The horizontal components are tracked
+closely by both configurations. The orientation and world
+frame linear velocity are reported in Fig. 9. Roll and pitch
+exhibit the periodic oscillation characteristic of bipedal gait
+and the yaw follows the change of direction executed near the
+end of the traverse, with the two configurations again visually
+indistinguishable. The estimated lateral velocity wvy
+b shows a
+smaller oscillation amplitude than the ground truth, which is
+attributed to the contact-confidence weighting of the kinematic
+measurement averaging across the double-support transitions.
+The corresponding quantitative results are reported in Table I.
+C. Comparative Evaluation on ANYmal-D GrandTour Dataset
+To evaluate the proposed framework against representative
+state-of-the-art proprioceptive estimators, we follow the re-
+
+
+14
+TABLE I
+TERRAIN-CORRECTION ABLATION ON THE GO2 AND G1 SIMULATIONS, METRICS AS IN (88), (89) AND (92). BOLD MARKS THE BETTER OF EACH PAIR.
+THE LOWER BLOCK IS IDENTICAL WITH AND WITHOUT THE TERRAIN UPDATE AND IS THEREFORE REPORTED ONCE PER EXPERIMENT.
+Go2, slope
+Go2, rough
+G1, slope
+Terrain Update
+On
+Off
+Improvement
+On
+Off
+Improvement
+On
+Off
+Improvement
+Base position wpb
+RMSE3D (m)
+0.0810
+0.3636
+77.7%
+0.1093
+0.5295
+79.4%
+0.0396
+0.2226
+82.2%
+RMSEz (m)
+0.0129
+0.3547
+96.4%
+0.0168
+0.5184
+96.8%
+0.0253
+0.2205
+88.5%
+¯ez (m)
+0.0046
+-0.2740
+98.3%
+-0.0144
+-0.4239
+96.6%
+0.0114
+0.1769
+93.6%
+Unaffected by the terrain update
+Position RMSExy (m)
+0.0799
+0.1080
+0.0305
+Velocity RMSE3D (m/s)
+0.0225
+0.0165
+0.0640
+Velocity RMSEz (m/s)
+0.0162
+0.0110
+0.0186
+Velocity ¯ez (m/s)
+0.0092
+0.0008
+0.0132
+Orientation RMSER (◦)
+0.1313
+0.5884
+0.6576
+cently published benchmarking work in [30]. The experiments
+are conducted on the CYN-1 sequence of the GrandTour
+Dataset [29], recorded with an ANYmal-D quadruped while
+traversing the Grindelwald Canyon. The sequence contains
+over 296 m of locomotion over uneven outdoor terrain and
+lasts approximately 520 s.
+SBEE is compared against the three estimators evaluated in
+[30]: MUSE in its proprioceptive-only configuration [6], the
+contact-aided Invariant Extended Kalman Filter (IEKF) [9],
+and the fixed-lag Invariant Smoother (IS) with a window
+size of three states [11]. All methods use only proprioceptive
+measurements, namely IMU measurements, joint encoders,
+leg kinematics, and contact information. More specifically,
+the dataset provides binary contact flags for each foot that
+were utilized by the aforementioned estimators. However,
+SBEE requires a continuous contact confidence to weight the
+kinematic velocity and terrain elevation updates. Therefore,
+we have utilized the joint efforts alongside with a Generalized
+Momentum Observer (GMO) [34] to estimate the contact
+wrench and utilized the estimated forces to compute the
+contact confidence as described in Section IV-A. The contact
+confidence is then used to weight the kinematic velocity and
+terrain elevation updates. The published benchmark implemen-
+tations and preprocessing pipeline were used to reproduce the
+MUSE, IEKF, and IS results on the same sequence.
+The published ATE and RPE results for MUSE, IEKF, and
+IS were reproduced exactly using the released benchmarking
+pipeline. During the reproduction of the linear-velocity metric,
+however, we identified a timestamp-association issue in the
+publicly released evaluation script. The issue was also reported
+through the public repository of the original benchmark.
+The estimated and ground truth trajectories are evaluated
+over their common temporal interval. Following [30], we
+report the following metrics:
+• Absolute Trajectory Error (ATE): the position RMSE
+after rigid SO(3) Umeyama alignment of the estimated
+trajectory to the ground truth. ATE measures long-term
+trajectory consistency and accumulated drift.
+• Linear-velocity RMSE: the RMSE between synchro-
+nized estimated and ground truth world frame veloc-
+ity samples. The rotational component of the trajectory
+alignment is applied to the estimated velocity before
+comparison.
+• Relative Pose Error (RPE): translational and rotational
+errors evaluated using two different intervals. A spatial in-
+terval of ∆= 1 m measures local drift accumulated over
+meter-scale trajectory segments, whereas ∆= 1 frame
+measures frame-to-frame consistency and sensitivity to
+high-frequency measurement fluctuations.
+ATE and RPE are computed using the evo evaluation pack-
+age [35], using the same trajectory conversion, interpolation,
+and alignment procedure as the reference benchmark.
+1) Quantitative Results: Table II reports the quantitative
+results. The best result in each row is shown in bold, while
+the second-best result is underlined.
+SBEE achieves the lowest ATE, with an error of 1.062 m.
+This corresponds to a reduction of approximately 22.1% rela-
+tive to the strongest baseline, the IS, and reductions of 24.4%
+and 53.2% relative to the IEKF and MUSE, respectively.
+Considering that the evaluated trajectory is over 296 m long,
+the SBEE ATE corresponds to approximately 0.36% of the
+total travelled distance. The result indicates that the proposed
+estimator accumulates less long-term trajectory drift than the
+three reference estimators.
+SBEE also obtains the lowest linear-velocity RMSE,
+0.0758 m/s, representing an improvement of approximately
+TABLE II
+COMPARATIVE EVALUATION BETWEEN SBEE AND THREE
+STATE-OF-THE-ART PROPRIOCEPTIVE ESTIMATORS ON THE ANYMAL-D
+GRANDTOUR DATASET.
+RMSE metric
+MUSE [6] IEKF [9]
+IS [11]
+SBEE
+ATE [m]
+2.269461
+1.405668
+1.363114
+1.062045
+Velocity RMSE [m/s]
+0.085253
+0.081476
+0.081454
+0.075819
+RPE (∆= 1 m) [m]
+0.072223
+0.043187
+0.042526
+0.051362
+RPE (∆= 1 frame) [m]
+0.000670
+0.000544
+0.001965
+0.001071
+RPE (∆= 1 m) [◦]
+0.578469
+0.568987
+0.565644 0.556790
+RPE (∆= 1 frame) [◦]
+0.002605
+0.002611
+0.002614
+0.003722
+
+
+15
+Fig. 10.
+Comparison of the SBEE pose estimate and ground truth on the ANYmal-D CYN-1 sequence. Left: horizontal trajectory. Middle: world frame
+position components. Right: roll, pitch, and yaw angles.
+6.9% over the IS and IEKF results and 11.1% over MUSE.
+This indicates that the fixed-size LI-EKF and its contact-
+confidence-weighted kinematic velocity updates accurately
+reproduce the global velocity profile throughout the sequence.
+The relative-pose results reveal a more nuanced trade-off.
+For translational RPE at ∆= 1 m, SBEE achieves 0.0514 m.
+This is 28.9% lower than MUSE, but remains higher than
+the IEKF and IS by approximately 18.9% and 20.8%, respec-
+tively. Thus, although SBEE provides the best full-trajectory
+accuracy, the contact-state IEKF and fixed-lag smoother retain
+better translational consistency over one-meter segments.
+At the frame-to-frame scale, SBEE obtains a translational
+RPE of 0.001071 m. This is lower than the IS result but higher
+than MUSE and the IEKF. The small increase relative to the
+two filtering baselines suggests that the stronger velocity and
+terrain corrections may introduce additional high-frequency
+variation while reducing low-frequency accumulated drift.
+This interpretation is consistent with the difference between
+the long-horizon ATE and short-horizon RPE metrics: ATE
+rewards long-term consistency, whereas one-frame RPE is par-
+ticularly sensitive to estimator bandwidth, contact transitions,
+and measurement jitter.
+For rotational RPE at ∆= 1 m, SBEE achieves the best re-
+sult, 0.5568◦, improving upon the IS, IEKF, and MUSE by ap-
+proximately 1.6%, 2.1%, and 3.7%, respectively. Conversely,
+its frame-to-frame rotational RPE is 0.003722◦, approximately
+43% higher than those of the three reference estimators. The
+absolute magnitude nevertheless remains very small. The result
+again indicates that SBEE preserves accurate orientation over
+longer trajectory segments while exhibiting slightly greater
+high-frequency variation.
+Overall, the quantitative comparison shows that SBEE pro-
+vides the best long-term position accuracy, velocity accuracy,
+and meter-scale rotational consistency. The gains are not
+uniform across all metrics: the IEKF and IS remain superior
+in meter-scale translational RPE, while MUSE and the IEKF
+achieve lower frame-to-frame errors. This demonstrates that
+the principal advantage of SBEE lies in suppressing accumu-
+lated drift rather than exclusively minimizing instantaneous
+motion increments.
+2) Trajectory and Orientation Estimates: Figure 10 com-
+pares the SBEE pose estimate with the ground truth. The
+estimated horizontal trajectory remains closely aligned with
+the reference over the complete sequence, including the long
+initial traverse, the curved canyon section, and the repeated
+changes of direction near the end of the trajectory. The re-
+maining horizontal deviation is smooth and limited, consistent
+with the low ATE reported in Table II. The per-axis position
+plots further show that SBEE follows the large variations in
+wpx
+b and wpy
+b without discontinuities. Of particular interest is
+the vertical position wpz
+b, which changes by more than 30 m
+as the robot traverses the canyon. SBEE closely follows the
+complete ascent and subsequent descent and terminates close
+to the ground truth elevation. This result demonstrates that the
+terrain-assisted corrections do not force the estimate toward a
+constant ground plane and remain compatible with substantial
+genuine changes in terrain elevation.
+The estimated roll, pitch, and yaw also follow the ground
+truth over the entire experiment. The largest roll and pitch dis-
+crepancies occur during the most dynamically excited sections
+of the sequence, but the estimates remain bounded and rapidly
+return toward the reference. The yaw profile closely follows
+the ground truth relative rotation after trajectory alignment.
+This should not be interpreted as absolute yaw observability:
+global yaw remains unobservable from proprioceptive mea-
+surements alone, and its absolute offset is removed by the
+
+
+16
+Fig. 11. Comparison of the SBEE world frame linear-velocity estimate and
+ground truth on the ANYmal-D CYN-1 sequence. From top to bottom: wvx
+b ,
+wvy
+b , and wvz
+b .
+trajectory alignment.
+3) Linear-Velocity Estimates: The estimated world frame
+velocity components are presented in Fig. 11. SBEE closely
+follows the ground truth wvx
+b and wvy
+b profiles throughout the
+sequence, including rapid transitions between stationary and
+locomotion phases and repeated changes in direction. This
+close agreement is reflected in the lowest velocity RMSE
+among the evaluated estimators.
+The vertical velocity wvz
+b exhibits greater high-frequency
+variation than the horizontal components. This is expected be-
+cause vertical velocity is particularly sensitive to accelerometer
+noise, attitude uncertainty, contact transitions, and errors in the
+reconstructed foot velocity. Nevertheless, its mean evolution
+and major dynamic variations remain consistent with the
+ground truth, and no persistent velocity offset is observed.
+Preventing such an offset is important because even a small
+vertical-velocity bias would integrate into substantial base-
+height drift over the duration of the experiment.
+4) Contact-Confidence Estimation: Figure 12 compares the
+continuous contact confidence values used by SBEE against
+the binary contact flags available for the CYN-1 sequence over
+a representative locomotion interval. The estimated contact
+state closely reproduces the reference stance and swing phases
+for all four feet.
+Short fractional deviations occur primarily around contact
+transitions and during isolated dynamic events. These devi-
+ations are expected because SBEE intentionally represents
+contact as a continuous confidence rather than imposing an
+instantaneous binary switch. The probabilistic representation
+allows uncertain contacts to contribute proportionally to the
+kinematic velocity and terrain updates, reducing abrupt esti-
+mator changes caused by hard contact switching. At the same
+time, the observed short transients may partly explain the
+slightly higher one-frame RPE, since rapid changes in contact
+confidence directly affect the effective velocity measurement
+and its covariance.
+The comparison evaluates the complete SBEE pipeline and
+therefore does not, by itself, isolate the individual contribu-
+tions of the left-invariant formulation and the terrain-elevation
+Fig. 12.
+SBEE-estimated contact confidence compared with the reference
+binary contact flags for the left-front (LF), right-front (RF), left-hind (LH),
+and right-hind (RH) feet over a representative interval of the CYN-1 sequence.
+feedback. These effects are examined separately through the
+ablation experiments presented in Section VII-B.
+D. Computational Performance
+The computational cost of SBEE was measured on two
+platforms: a desktop workstation with a 12th-generation Intel
+Core i7-12700K and 32 GB of RAM, and a Raspberry Pi 5
+with 8 GB of RAM, representative of the embedded computers
+with which most legged robots are equipped. The reported
+results of Table III are produced from offline data executed
+in a single thread with terrain elevation update enabled and
+disabled to extract the impact it has on each cycle update
+time.
+Table III summarizes the results. On both platforms the
+estimator’s refresh rate is well beyond the refresh rate re-
+quired by high-rate locomotion controller. Enabling the terrain
+elevation update adds between 4% and 14% of the cycle
+time, which is attributed to the scalar covariance correction
+rather than the map itself whose constant time toroidal in-
+dexing (Section IV-C) and scalar cell updates are negligible.
+For reference, [30] reports per-iteration runtimes of 0.012 ms
+for MUSE, 0.020 ms for the IEKF and 0.110–0.583 ms for
+the invariant smoother. A direct comparison is not possible
+because the hardware utilized to produce these results is un-
+specified and our cycle additionally covers kinematics, contact
+estimation and leg odometry.
+VIII. DISCUSSION
+The advantages of SBEE follow from the interaction of its
+two components rather than from either in isolation:
+TABLE III
+COMPUTATIONAL PERFORMANCE OF SBEE
+Platform
+Terrain
+Cycle
+Refresh rate
+(ms)
+(kHz)
+Core i7-12700K
+on
+0.0614
+16.3
+off
+0.0540
+18.5
+Raspberry Pi 5
+on
+0.1617
+6.2
+off
+0.1549
+6.5
+
+
+17
+1) State-independent linearization. Because the process
+dynamics are group-affine, the propagation Jacobian (35)
+is independent of the estimated state, so estimation errors
+corrupt neither the prediction nor the velocity lineariza-
+tion, which keeps the propagated vertical covariance
+consistent. This matters for the coupling, since that
+covariance is precisely what the terrain gain is weighed
+against.
+2) Scalar, partial terrain coupling. Because the left-
+invariant error expresses the position error in the local
+base frame, the world frame height residual maps onto
+it through a single row, as in (83), and the Schmidt–
+Kalman gain (85) confines the correction to that row.
+The map elevation therefore enters as a scalar update
+that moves the base vertically and nothing else: hori-
+zontal position, attitude and IMU biases are provably
+untouched (Table I), no matrix inversion is required, and
+an erroneous map cell can at worst bias the height, never
+destabilise the attitude or bias estimates.
+3) Bounded computational cost. The map is stored as
+a fixed-size array addressed through toroidal indexing,
+so that the modulo reduces to a bitwise AND and
+recentering shifts only the map origin, leaving accu-
+mulated elevation data untouched in memory. Together
+with the fixed state dimension, this keeps the cost of
+a cycle constant in the number of legs, and confines it
+to a fraction of the control budget even on embedded
+hardware (Table III).
+A few aspects remain open for future work. The framework
+assumes static, non-deformable terrain: soft ground or obsta-
+cles displaced after being mapped inject an erroneous height
+reference, whose influence persists until repeated contacts
+revise the affected cells. The terrain feedback bounds the
+vertical axis only, as the horizontal position and the yaw
+angle remain unobservable from proprioception alone. The
+contact confidence of (1) is derived from the vertical ground
+reaction force and therefore cannot detect slippage, although
+the modular design of the estimator allows any continuous
+contact estimator to be used in its place.
+IX. CONCLUSIONS
+We have presented Simultaneous Base and Elevation Esti-
+mation (SBEE), a proprioceptive framework in which a legged
+robot builds a tactile elevation map of its environment and
+uses that map to anchor its vertical position estimate. The
+terrain elevation mapper maintains a probabilistic grid that
+is efficiently shifted through toroidal indexing, and contact
+observations are fused into it by scalar Kalman filtering with
+planar neighborhood propagation. A Left-Invariant EKF on
+SE2(3) × R6 queries this map to obtain pseudo-absolute
+altitude measurements whose strength depends on how well
+the terrain has been mapped: fresh terrain yields gentle cor-
+rections, whereas returning to well-mapped terrain produces
+sharp, loop-closure-like corrections that eliminate accumulated
+vertical drift. Because the contact memory resides in the map
+rather than in augmented contact states, the estimator retains
+a fixed state dimension and can be deployed unchanged to
+platforms with an arbitrary number of legs and to both point-
+foot and flat-foot morphologies.
+On the ANYmal-D GrandTour sequence, SBEE attains an
+absolute trajectory error of 1.062 m over 296 m of locomo-
+tion, improving upon the strongest proprioceptive baseline
+by 22.1%, at a cost of 0.162 ms per estimation cycle on a
+Raspberry Pi 5. Vertical position, otherwise unobservable from
+proprioception, is thus rendered bounded and accurate without
+any exteroceptive sensor. Our implementation will be released
+as open-source upon acceptance.
+APPENDIX A
+DERIVATION OF THE LEFT-INVARIANT ERROR DYNAMICS
+This appendix details the derivation of the linearized error
+dynamics in (34)–(35), obtained by expanding the autonomous
+left-invariant error (32) to first-order in ξt.
+Recall the left-invariant error and its first-order approxima-
+tion are:
+ηL
+t = X −1
+t
+ˆ
+Xt = Exp
+ ξt
+
+≈I + ξ∧
+t
+(93)
+From (32)–(33):
+d
+dtηL
+t = gL
+ut
+ ηL
+t
+
++ w∧
+t ηL
+t
+(94)
+with gL
+ut(ηL
+t ) = fut(ηL
+t ) −fut(I) ηL
+t .
+Substituting (93) into (94) and dropping the second-order
+terms gives:
+d
+dtξ∧
+t = gL
+ut
+ I + ξ∧
+t
+
++ w∧
+t
+ I + ξ∧
+t
+
+= fut
+ I + ξ∧
+t
+
+−fut(I)
+
+I + ξ∧
+t
+
++ w∧
+t + w∧
+t ξ∧
+t
+≃fut
+ I + ξ∧
+t
+
+−fut(I) −fut(I) ξ∧
+t + w∧
+t
+(95)
+where the last line neglects the second-order noise-error cou-
+pling term w∧
+t ξ∧
+t . The perturbed group element is:
+I + ξ∧
+t =
+
+
+I3 + [ξR
+t ]×
+ξv
+t
+ξp
+t
+01×3
+1
+0
+01×3
+0
+1
+
+
+(96)
+and, from the definition of fut(·) in (31), the three terms
+of (95) evaluate to:
+fut
+ I + ξ∧
+t
+
+=
+
+
+[ωt]× + [ξR
+t ]×[ωt]×
+at + g + [ξR
+t ]×at
+ξv
+t
+01×3
+0
+0
+01×3
+0
+0
+
+
+(97)
+fut(I) =
+
+
+[ωt]×
+at + g
+03×1
+01×3
+0
+0
+01×3
+0
+0
+
+
+(98)
+fut(I) ξ∧
+t =
+
+
+[ωt]×[ξR
+t ]×
+[ωt]×ξv
+t
+[ωt]×ξp
+t
+01×3
+0
+0
+01×3
+0
+0
+
+
+(99)
+Substituting (97)–(99) into (95), the remainder collects as:
+d
+dtξ∧
+t =
+
+
+A11
+A12
+A13
+01×3
+0
+0
+01×3
+0
+0
+
++ w∧
+t
+with
+A11 = [ξR
+t ]×[ωt]× −[ωt]×[ξR
+t ]×
+A12 = [ξR
+t ]×at −[ωt]×ξv
+t
+A13 = ξv
+t −[ωt]×ξp
+t
+(100)
+
+
+18
+Using
+the
+SO(3)
+Lie-bracket
+identity
+[ξR
+t ]×[ωt]× −
+[ωt]×[ξR
+t ]× = −[[ωt]×ξR
+t ]×, Eq. (100) can equivalently be
+written as a single wedge map applied to ξt:
+d
+dtξ∧
+t =
+
+
+
+
+−[ωt]×
+03
+03
+−[at]×
+−[ωt]×
+03
+03
+I3
+−[ωt]×
+
+ξt
+
+
+∧
++w∧
+t
+(101)
+Applying the vee operator (·)∨to (101) and substituting IMU
+measurements ωt →ωimu
+t
+and at →aimu
+t
+recovers the linear
+error dynamics of (34):
+d
+dtξt = At ξt + wt
+(102)
+with the state Jacobian At exactly as given in (35). This
+confirms that, to first order, the left-invariant error dynamics
+are independent of the true and estimated trajectories and
+depend only on the IMU input ut, which completes the
+derivation.
+REFERENCES
+[1] M. Bloesch, M. Hutter, M. A. Hoepflinger, S. Leutenegger, C. Gehring,
+C. D. Remy, and R. Siegwart, “State estimation for legged robots: Con-
+sistent fusion of leg kinematics and imu,” in Proceedings of Robotics:
+Science and Systems, Sydney, Australia, 2012.
+[2] M. Bloesch, C. Gehring, P. Fankhauser, M. Hutter, M. A. Hoepflinger,
+and R. Siegwart, “State estimation for legged robots on unstable and
+slippery terrain,” in 2013 IEEE/RSJ International Conference on Intel-
+ligent Robots and Systems, 2013, pp. 6058–6064.
+[3] N. Rotella, M. Bloesch, L. Righetti, and S. Schaal, “State estimation
+for a humanoid robot,” in 2014 IEEE/RSJ International Conference on
+Intelligent Robots and Systems, 2014, pp. 952–958.
+[4] M. Camurri, M. Ramezani, S. Nobili, and M. Fallon, “Pronto: A
+multi-sensor state estimator for legged robots in real-world scenarios,”
+Frontiers in Robotics and AI, vol. Volume 7 - 2020, 2020.
+[5] S. Piperakis, M. Koskinopoulou, and P. Trahanias, “Nonlinear state
+estimation for humanoid robot walking,” IEEE Robotics and Automation
+Letters, vol. 3, no. 4, pp. 3347–3354, 2018.
+[6] Y. Nistic`o, J. C. V. Soares, L. Amatucci, G. Fink, and C. Semini, “Muse:
+A real-time multi-sensor state estimator for quadruped robots,” IEEE
+Robotics and Automation Letters, vol. 10, no. 5, pp. 4620–4627, 2025.
+[7] A. Barrau and S. Bonnabel, “The Invariant Extended Kalman Filter as
+a Stable Observer,” IEEE Transactions on Automatic Control, vol. 62,
+no. 4, pp. 1797–1812, 2017.
+[8] R. Hartley, M. Ghaffari Jadidi, J. W. Grizzle, and R. M. Eustice,
+“Contact-aided invariant extended kalman filtering for legged robot
+state estimation,” in Proceedings of Robotics: Science and Systems,
+Pittsburgh, Pennsylvania, 2018.
+[9] R. Hartley, M. Ghaffari, R. M. Eustice, and J. W. Grizzle, “Contact-
+aided invariant extended kalman filtering for robot state estimation,” The
+International Journal of Robotics Research, vol. 39, no. 4, pp. 402–430,
+2020.
+[10] T.-Y. Lin, R. Zhang, J. Yu, and M. Ghaffari, “Legged robot state
+estimation using invariant kalman filtering and learned contact events,” in
+Proceedings of the 5th Conference on Robot Learning, ser. Proceedings
+of Machine Learning Research, vol. 164, 2022, pp. 1057–1066.
+[11] Z. Yoon, J.-H. Kim, and H.-W. Park, “Invariant smoother for legged
+robot state estimation with dynamic contact event information,” IEEE
+Transactions on Robotics, vol. 40, pp. 193–212, 2024.
+[12] P. Fankhauser, M. Bloesch, and M. Hutter, “Probabilistic Terrain Map-
+ping for Mobile Robots With Uncertain Localization,” IEEE Robotics
+and Automation Letters, vol. 3, no. 4, pp. 3019–3026, 2018.
+[13] T. Miki, L. Wellhausen, R. Grandia, F. Jenelten, T. Homberger, and
+M. Hutter, “Elevation mapping for locomotion and navigation using
+gpu,” in 2022 IEEE/RSJ International Conference on Intelligent Robots
+and Systems (IROS), 2022, pp. 2273–2280.
+[14] D. Belter, P. Łabecki, P. Fankhauser, and R. Siegwart, “RGB-D terrain
+perception and dense mapping for legged robots,” International Journal
+of Applied Mathematics and Computer Science, vol. 26, no. 1, pp. 81–
+97, 2016.
+[15] M. F. Fallon, P. Marion, R. Deits, T. Whelan, M. Antone, J. McDonald,
+and R. Tedrake, “Continuous humanoid locomotion over uneven terrain
+using stereo fusion,” in 2015 IEEE-RAS 15th International Conference
+on Humanoid Robots (Humanoids), 2015, pp. 881–888.
+[16] Y. Yang, J. Norby, J. K. Yim, and A. M. Johnson, “Proprioception
+and tail control enable extreme terrain traversal by quadruped robots,”
+in 2023 IEEE/RSJ International Conference on Intelligent Robots and
+Systems (IROS), 2023, pp. 735–742.
+[17] P. Yang, J. Ding, W. Pan, C. Semini, and C. Della Santina, “Towards
+terrain-aware safe locomotion for quadrupedal robots using propriocep-
+tive sensing,” arXiv preprint arXiv:2603.09585, 2026.
+[18] A. Sanchez-Delgado, J. C. V. Soares, V. Barasuol, and C. Semini,
+“Towards proprioceptive terrain mapping with quadruped robots for
+exploration in planetary permanently shadowed regions,” arXiv preprint
+arXiv:2510.18986, 2025.
+[19] S. Yang, Z. Zhang, J. Z. Zhang, I. S. Sow, and Z. Manchester, “Multi-
+imu sensor fusion for legged robots,” arXiv preprint arXiv:2507.11447,
+2025.
+[20] K. M. Brink, “Partial-update Schmidt–Kalman filter,” Journal of Guid-
+ance, Control, and Dynamics, vol. 40, no. 9, pp. 2214–2228, 2017.
+[21] K. Masuya and T. Sugihara, “Dead reckoning for biped robots that
+suffers less from foot contact condition based on anchoring pivot
+estimation,” Advanced Robotics, vol. 29, no. 12, pp. 785–799, 2015.
+[22] S. Piperakis, S. Timotheatos, and P. Trahanias, “Unsupervised gait
+phase estimation for humanoid robot walking,” in 2019 International
+Conference on Robotics and Automation (ICRA), 2019, pp. 270–276.
+[23] N. Rotella, S. Schaal, and L. Righetti, “Unsupervised contact learning
+for humanoid estimation and control,” in 2018 IEEE International
+Conference on Robotics and Automation (ICRA).
+IEEE, 2018, pp.
+411–417.
+[24] M. Maravgakis, D.-E. Argiropoulos, S. Piperakis, and P. Trahanias,
+“Probabilistic contact state estimation for legged robots using inertial
+information,” in 2023 IEEE International Conference on Robotics and
+Automation (ICRA), 2023, pp. 12 163–12 169.
+[25] Y. Ren, Y. Cai, F. Zhu, S. Liang, and F. Zhang, “ROG-Map: An Efficient
+Robocentric Occupancy Grid Map for Large-scene and High-resolution
+LiDAR-based Motion Planning,” in 2024 IEEE/RSJ International Con-
+ference on Intelligent Robots and Systems (IROS), 2024, pp. 8119–8125.
+[26] S. Kuindersma, R. Deits, M. Fallon, A. Valenzuela, H. Dai, F. Permenter,
+T. Koolen, P. Marion, and R. Tedrake, “Optimization-based Locomotion
+Planning, Estimation, and Control Design for the Atlas Humanoid
+Robot,” Auton. Robots, vol. 40, no. 3, p. 429–455, Mar. 2016.
+[27] R. Mahony, T. Hamel, and J.-M. Pflimlin, “Nonlinear Complementary
+Filters on the Special Orthogonal Group,” IEEE Transactions on Auto-
+matic Control, vol. 53, no. 5, pp. 1203–1218, 2008.
+[28] E. Todorov, T. Erez, and Y. Tassa, “Mujoco: A physics engine for
+model-based control,” in 2012 IEEE/RSJ International Conference on
+Intelligent Robots and Systems.
+IEEE, 2012, pp. 5026–5033.
+[29] J. Frey, T. Tuna, F. Fu, K. Patterson, T. Xu, M. Fallon, C. Ca-
+dena, and M. Hutter, “Grandtour: A legged robotics dataset in the
+wild for multi-modal perception and state estimation,” arXiv preprint
+arXiv:2602.18164, 2026.
+[30] Y. Nistic`o, J. C. V. Soares, J. Sol`a, and C. Semini, “A proprioceptive-only
+benchmark for quadruped state estimation: Ate, rpe, and runtime trade-
+offs between filters and smoothers,” arXiv preprint arXiv:2605.11674,
+2026.
+[31] M.
+Elobaid,
+G.
+Turrisi,
+L.
+Rapetti,
+G.
+Romualdi,
+S.
+Dafarra,
+T. Kawakami, T. Chaki, T. Yoshiike, C. Semini, and D. Pucci, “Adaptive
+non-linear centroidal mpc with stability guarantees for robust locomotion
+of legged robots,” IEEE Robotics and Automation Letters, vol. 10, no. 3,
+pp. 2806–2813, 2025.
+[32] Foxglove Technologies Inc., “Foxglove: Robotics visualization and
+debugging platform,” https://foxglove.dev/, 2026, accessed: November
+19, 2026.
+[33] Unitree Robotics, “Unitree RL Gym: A reinforcement learning frame-
+work for unitree robots,” https://github.com/unitreerobotics/unitree rl
+gym, 2024, accessed: 2026-09-07.
+[34] A. De Luca, A. Albu-Schaffer, S. Haddadin, and G. Hirzinger, “Collision
+detection and safe reaction with the dlr-iii lightweight manipulator arm,”
+in 2006 IEEE/RSJ International Conference on Intelligent Robots and
+Systems, 2006, pp. 1623–1630.
+[35] M. Grupp, “evo: Python package for the evaluation of odometry and
+slam,” https://github.com/MichaelGrupp/evo, 2017.

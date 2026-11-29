@@ -1,0 +1,2960 @@
+Trajectory-Calibrated Merging
+of Embodied Policies
+Wenshuo Chen1,∗, Honglei Jin1,∗†, Le Yang2,∗, Jianfei Song3, Shaofeng Liang1, Lei Wang4, Junze Zhu1,
+Kailong Wang1, Zhengxi Jin5, Haozhe Jia5, Honglin Chu3, Songning Lai1, Xiucheng Wang6, Yutao Yue1,B
+1The Hong Kong University of Science and Technology (Guangzhou)
+2Sun Yat-sen University
+3LimX Dynamics
+4Griffith University
+5Shandong University
+6Xidian University
+∗Equal contribution
+†Project leader
+BCorresponding author
+Robot foundation models are increasingly adapted into task specialists to expand their embodied
+capabilities. Yet these capabilities remain fragmented across separate policies, and existing model-
+merging methods do not reliably preserve them during closed-loop execution: parameter-space alignment
+provides only an indirect proxy for behavior, while regression may fail to preserve behavior at states not
+covered by its calibration inputs. We present Trajectory-Calibrated Regression (TCR), an execution-
+aware, gradient-free framework that consolidates robot specialists into a single policy. Across two
+complementary timescales, TCR collects calibration inputs from expert rollouts spanning different
+stages of task execution and from intermediate states within iterative action generation. To account for
+representation shifts introduced by merging, TCR recomputes each block’s input through the already
+merged blocks. It then uses each expert’s computation within the block to form module inputs and
+fits merged weights to match the experts’ linear outputs. A two-pass calibration procedure further
+refines the merged policy using separate rollout caches while retaining the frozen specialists as teachers.
+The resulting model preserves the original inference graph and requires neither expert routing nor
+additional gradient training. On LIBERO, TCR merges four π0.5 specialists and achieves 77.83%
+success across 1,200 evaluation episodes, outperforming FeatCal, RegMean, and direct weight averaging
+by 9.50, 24.17, and 33.00 percentage points, respectively. We also find that continued training from
+a merged checkpoint improves peak success: TCR reaches 97.75% versus 94.00% when training from
+the common base. These results show that calibrating model merging around execution dynamics and
+evolving internal representations provides an effective path toward preserving diverse embodied skills
+in a unified policy.
+Date: November 2026
+Project Page: https://velixjin.github.io/TCR-Merging/
+Code: https://github.com/velixjin/TCR-Merging
+1 Introduction
+General-purpose robots need policies that can perform diverse physical tasks. Vision-language-action models
+(VLAs) offer a promising foundation (Black et al., 2025a; Kim et al., 2025a), but demonstration data cover
+limited tasks and environments, making it difficult to acquire a broad skill set through a single training run.
+Training task specialists from a shared foundation model expands coverage, but leaves their capabilities in
+separate checkpoints. We seek to consolidate them into one policy.
+Model merging can do this without joint training or selecting an expert at inference. We focus on post-
+hoc consolidation of independently trained VLA specialists into one static policy, without redesigning the
+experts or adding a task router. Parameter-space methods combine weights or align task updates to reduce
+interference (Wortsman et al., 2022; Yadav et al., 2023; Stoica et al., 2025). But the mapping from weights to
+actions is nonlinear: reducing conflicts between weights does not ensure that the merged policy preserves
+expert actions or closed-loop success. Regression-based methods instead fit merged weights to expert outputs
+on calibration inputs (Jin et al., 2023; Nguyen et al., 2026). Such a fit is only as useful as the inputs it covers.
+1
+arXiv:2611.25575v1  [cs.RO]  19 Nov 2026
+
+
+TCR: Calibrating task experts at three levels
+(a) From task experts to one policy
+Expert 1
+Expert 2
+Expert 3
+Parameter
+average
+TCR
+calibration
+Cache A → Cache B
+One merged policy
+Pick
+Place
+Stack
+Expert execution data
+(b) Calibration across three levels
+1
+Task execution
+Reach
+Grasp
+Place
+Execution time (sampled requests)
+RGB observation
+Joint state
+“Put the bowl
+on the plate”
+Language instruction
+Observation · state · instruction
+Sample requests across expert rollouts
+2
+Action generation
+Iterative generator
+Noise z
+f₀
+fₖ
+fK
+Action chunk
+Recorded model-call inputs
+Noisy action chunk + flow time
+Capture intermediate generation states
+3
+Network propagation
+Merged blocks
+Current block
+Remaining blocks
+Input
+⋯
+X
+⋯
+Expert 𝑖
+within block
+Ridge
+Regression
+Recompute features through the merged prefix
+Frozen
+ℎ!
+"
+𝑋!
+Expert 𝑊!
+Merged 𝑊
+𝑋!𝑊!
+"
+𝑋!𝑊"
+Replay updated block 
+next block
+Figure 1 Overview of TCR. (a) Two-pass calibration starts from the parameter average and uses separate rollout caches
+(A/B) from the same frozen experts, yielding one fixed policy. (b) Calibration covers task execution, intermediate
+action-generation calls, and blockwise replay. Blockwise calibration recomputes merged-prefix features, forms expert-
+local module inputs for ridge regression, and replays each updated block before proceeding.
+An action error can change not only the current output but also what the policy sees next; matching a fixed
+set of expert observations may leave later inputs unconstrained and allow errors to accumulate.
+A slightly misplaced grasp, for example, can change both the camera observation and the robot state at the
+next decision. Even when the observation is held fixed, the input to an iterative action generator changes
+across calls as each intermediate prediction updates the action state passed to the next call. Calibration
+using only the final call can therefore miss states encountered earlier in generation. During merging, a further
+change occurs within the network. Updating an upstream block can alter the features passed to a downstream
+block, so a block fitted on the original expert’s features may receive different inputs in the merged policy. The
+regression fit thus depends on which states are sampled during execution and action generation, and on how
+the features used to fit each block are computed (see Figure 1).
+We introduce Trajectory-Calibrated Regression (TCR), a gradient-free framework for merging compatible
+robot experts. TCR uses frozen experts as teachers and collects two kinds of inputs: observations, robot states,
+and instructions across expert rollouts, and intermediate call states from each expert’s native action generator.
+The first covers stages reached after earlier expert actions; the second covers generator inputs, such as noisy
+actions and flow times, that an observation alone does not specify. TCR fits adapted perception, conditioning,
+and action modules to expert outputs on these inputs. Following blockwise feature replay (Nguyen et al., 2026),
+it recomputes each block’s inputs through the blocks already merged before fitting that block. Downstream
+regressions therefore use features produced by the merged prefix rather than relying only on the original
+expert features. TCR makes two passes over separate rollout caches: the first updates the parameter average,
+and the second uses that checkpoint as its prior while still matching the frozen experts. The second cache
+adds expert calls not used in the first fit, and the updated prior carries the first pass into the second. The
+result is one policy with the original inference graph, no expert router, and no gradient training.
+We evaluate TCR on LIBERO (Liu et al., 2023) using four π0.5 specialists trained for 10,000 steps each.
+Across 1,200 episodes, TCR achieves 77.83% success, the highest among the static post-hoc mergers evaluated
+in this π0.5-LIBERO setting. This is 9.50 points above FeatCal (68.33%), 24.17 above RegMean (53.67%), and
+33.00 above direct weight averaging (44.83%). The gains are strongest on Goal and Long, although FeatCal
+remains ahead on Spatial. All methods share the same experts and evaluation protocol, while retaining their
+own calibration budgets. Ablations test the calibration choices; real-robot and cross-benchmark evaluations
+test TCR beyond LIBERO. We also find that merged checkpoints are useful starts for joint training: all four
+attain higher peak success than common-base training, with TCR highest at 97.75% versus 94.00% for the
+2
+
+
+base.
+Our contributions are:
+• To our knowledge, we are the first to study calibration coverage across both task execution and iterative
+action generation in post-hoc VLA weight merging. Calibration on isolated observations can miss states
+reached later in a task, and even a recorded observation leaves unspecified the intermediate inputs used
+to generate its action.
+• We introduce Trajectory-Calibrated Regression (TCR), a gradient-free method that merges VLA
+specialists into one router-free policy. In two passes over separate rollout caches, TCR replays recorded
+action-generation inputs through already merged blocks and fits each subsequent block to frozen expert
+outputs.
+• Merging four π0.5 specialists on LIBERO, TCR achieves 77.83% success over 1,200 episodes, 9.50
+percentage points above FeatCal, the strongest of eight baselines. TCR also leads the evaluated mergers
+on LIBERO-PRO, RoboTwin 2.0, and the physical robot (30/40 successes versus 23/40 for FeatCal).
+2 Related Work
+2.1 Combining Expert Parameters
+Some merging methods combine parameter updates without explicitly matching model outputs. Model
+Soups averages fine-tuned checkpoints; Task Arithmetic scales and combines updates from a common base;
+TIES and DARE address coordinate conflicts and redundancy (Wortsman et al., 2022; Ilharco et al., 2023;
+Yadav et al., 2023; Yu et al., 2024). Breadcrumbs, DELLA, and Selective Task Arithmetic refine coordinate
+selection, while TSV, Iso-CTS, Subspace Boosting, and DC-Merge operate on singular directions or update
+geometry (Davari and Belilovsky, 2025; Deep et al., 2024; Tian et al., 2024; Gargiulo et al., 2025; Marczak
+et al., 2025; Skorobogat et al., 2025; Zhang et al., 2026). KnOTS aligns independently trained LoRA updates,
+and WUDI and its variants estimate useful input subspaces from weights (Stoica et al., 2025; Cheng et al.,
+2025; Wei et al., 2026). LoRA-specific and base-anchored methods further constrain update geometry (Lee
+et al., 2026; Ryum and Kang, 2026; Zheng et al., 2025; Shi et al., 2026), while generative weight-space models
+such as Text2Weight synthesize task-specific weights from language and support text-guided fusion (Tian
+et al., 2025).
+2.2 Calibration-Guided Functional Merging
+RegMean and RegMean++ fit merged linear weights to expert outputs, with the latter recomputing features
+through already merged layers (Jin et al., 2023; Nguyen et al., 2026). LOT Merging studies feature drift during
+model merging and introduces layer-wise task vector fusion to reduce representation mismatch (Sun et al.,
+2025). ESM uses task-induced layer-wise feature shifts to extract essential subspaces, while activation-guided
+coefficient methods optimize a more restricted merge parameterization (Li et al., 2026; Yao et al., 2025). Fisher
+merging and AdaMerging additionally use gradient information or optimization on calibration data (Matena
+and Raffel, 2022; Yang et al., 2024).
+FeatCal performs closed-form feature calibration in forward order, refreshing features after preceding layers
+are updated (Gu et al., 2026). TCR builds on regression and sequential feature replay, focusing on calibration
+inputs collected across robot task execution and action generation.
+2.3 Robot Policies and Specialist Consolidation
+OpenVLA and the π family connect pretrained visual-linguistic representations to robot actions (Kim et al.,
+2025b; Black et al., 2025b,a). Action chunking predicts several actions per policy request, while diffusion and
+flow policies, including language-conditioned humanoid controllers such as ECHO and DAJI, generate these
+chunks through repeated prediction steps (Zhao et al., 2023; Chi et al., 2023; Lipman et al., 2023; Jia et al.,
+3
+
+
+2026b,a); SmolVLA provides a smaller flow-based implementation (Shukor et al., 2025). OpenVLA-OFT
+instead decodes continuous actions in parallel (Kim et al., 2025a).
+Adapting calibration to a different policy architecture requires matching its actual inference computation.
+Combining robot skills. FLEET-MERGE studies policy merging for robot fleets by aligning separately trained
+policies under parameter permutation symmetries (Wang et al., 2024). MergeVLA explores robot skill
+consolidation by modifying expert construction with sparse masks to encourage mergeability (Fu et al., 2026).
+OSRM studies LoRA mergeability in language models through structured adapter subspaces (Zhang and
+Zhou, 2025). TCR instead starts with existing compatible experts and fits merged weight matrices using
+inputs recorded during task execution. CapVector transfers capability vectors for subsequent adaptation, while
+VLA-Pro retrieves and dynamically fuses adapter memories at inference time (Song et al., 2026; Si et al., 2026).
+RETAIN interpolates generalist and fine-tuned VLA parameters and uses the merged checkpoint to initialize
+adaptation to a subsequent robot task (Yadav et al., 2026). In language models, Mashup Learning merges
+historical checkpoints into an initialization for further fine-tuning (Vaina et al., 2026). Our continuation study
+instead jointly trains the original source tasks after merging four specialists under matched updates. ReVLA
+restores visual generalization after adaptation through representation recovery (Dey et al., 2025).
+The dependence of future inputs on current predictions is also central to imitation learning (Ross et al., 2011).
+Policy distillation further studies transferring behaviors from expert policies by matching student predictions
+to teacher outputs on expert-generated data (Rusu et al., 2016). TCR does not perform dataset-aggregation
+policy learning; instead, it also uses expert-generated inputs and fits the merged weights through fixed
+regression rather than training a student policy.
+3 Trajectory-Calibrated Regression
+TCR collects frozen expert inputs across task execution and action generation, then fits modules with merged-
+prefix replay (Figure 1). We use Θ for the full set of policy parameters and W for the weight matrix of a
+single linear module within that policy. We denote finite calibration caches by D and input distributions by µ.
+The superscript M denotes merged quantities.
+3.1 Experts, Output Policy, and Calibration Objective
+Given M experts πi ≡πΘi trained independently from the same initial model, our goal is one policy that retains
+their skills without selecting an expert at inference. Experts share an architecture, tokenizer, observation and
+action formats, and compatible normalization; the merged policy retains language conditioning.
+Matching expert outputs provides a general objective for functional merging:
+Θ⋆= arg min
+Θ
+M
+X
+i=1
+Ex∼µi L
+ fΘ(x), fΘi(x)
+
+.
+(1)
+Here µi is the matching-input distribution and L is the output discrepancy. The x in Eq. (1) denotes a generic
+matching input; below, we distinguish request-level xr from call-level ˜xr,f.
+During execution, a robot’s actions affect what it observes next, and each intermediate action prediction
+affects the input to the next generator call. The inputs encountered at deployment therefore depend on the
+policy being executed. TCR approximates the matching objective by fitting local linear outputs on a finite set
+of inputs recorded during frozen expert rollouts.
+For a given linear module, let Wi denote its weight matrix in expert i. We fit full linear weight matrices
+across adapted perception, conditioning, and action modules, including directly trained interfaces and biases.
+Identical parameters remain unchanged; other adapted tensors follow explicit fallback rules (Appendix A.1).
+3.2 Collecting Calibration Inputs
+Across task execution. To include inputs reached after earlier expert actions, we sample from complete expert
+episodes. Write xr = (or, sr, ℓ) for the visual observation, proprioceptive state, and task instruction at request
+4
+
+
+r. Let Hr contain retained policy history. Expert i’s native generator produces the action chunk ar and
+updates this history:
+(ar, Hr+1) = GΘi(xr, Hr; ξr),
+xr+1 ∼Penv
+ · | xr, Exec(ar)
+
+.
+(2)
+Here ξr denotes sampling randomness, and Exec selects the actions actually executed from the predicted chunk.
+Here xr+1 = (or+1, sr+1, ℓ), with ℓfixed within the episode; the transition notation abbreviates the underlying
+environment dynamics, not a Markov assumption about observations. We sample requests throughout each
+expert’s assigned-task episodes, retaining all inputs needed for replay.
+Within action generation. An observation alone does not specify every input used by an iterative action
+generator. A calibration record ˜xr,f = (xr, Hr, ur,f, f) contains the inputs needed to reconstruct an actual
+model call. The internal state ur,f and call index f exist only where the generator uses them. Within each
+sampled request, we retain selected calls from the expert’s native generation procedure.
+For π0.5, ur,f includes a noisy action chunk and its flow time. Other generators can have different inputs: a
+parallel action decoder has no denoising coordinate, while a video-generating policy may require additional
+visual latents and history. Appendix A.6 outlines the checks needed before extending TCR beyond the
+evaluated π0.5 model.
+Sampling and budget. Let µE
+i denote the call-input distribution induced by expert πi under the sampling rule,
+and IE
+i
+its retained request-call index pairs. For π0.5, a recorded call pairs the policy request and its history
+with the noisy action chunk and flow time at that generator step. To draw a call input from the mixture µE,
+we first choose one of the M experts uniformly and then draw a call input from that expert’s distribution µE
+i .
+µE = 1
+M
+M
+X
+i=1
+µE
+i ,
+DE
+i = {˜x(i)
+r,f : (r, f) ∈IE
+i }.
+(3)
+We divide the samples by task, episode, position within the episode, and action generation step. We do
+not keep only successful episodes. For iterative models, each stored observation remains paired with the
+intermediate states generated from it.
+The calibration budget counts feature rows ni,b,j actually used per expert and module, rather than stored
+calls, whose sequence lengths and branches may differ. We allocate row quotas across sample groups without
+duplicating scarce samples (Appendix A.3). Temporal order determines input collection, but shuffling the
+resulting input-teacher pairs leaves the regression objective unchanged.
+3.3 Fitting the Merged Policy
+Recompute features before fitting each block. Earlier merged layers can produce different features from the
+experts. Following sequential replay (Nguyen et al., 2026), we visit blocks in forward order, recomputing each
+block’s inputs through the already merged prefix. Let hM
+b (˜x) denote this input to block b for record ˜x. Within
+the current block, we still use each expert’s computations before the linear module being fitted; denote these
+computations by ϕi,b,j. Its regression inputs are
+Xi,b,j = Rows
+
+ϕi,b,j
+ hM
+b (˜x)
+
+: ˜x ∈DE
+i
+	
+.
+(4)
+We solve the block’s linear modules on these fixed features, write their merged weights, and recompute the
+block outputs before proceeding.
+When the network has several branches, a component is processed after the components that supply its
+inputs. Conditioning representations, cross-attention keys and values, and time embeddings are refreshed
+when their producers change. The evaluated π0.5 implementation covers 418 linear modules and 422 adapted
+tensors (Appendix A.4); these counts do not transfer to other architectures. Before calibration, each replay
+implementation should reproduce the original forward pass at identical weights and inputs. Stored generation
+states and execution history remain fixed during replay; neither is regenerated by the merged policy.
+5
+
+
+Match the experts’ linear outputs. For each module, P is its fixed weight in the current pass’s prior checkpoint:
+the expert mean in pass one, then the first-pass checkpoint. Suppressing block and module indices, Wi, P ∈
+Rdout×din and Xi ∈Rni×din. Let ωi be the expert loss mass, with P
+i ωi = 1; dimensions and masses are
+module-specific. We fit the correction to preserve expert outputs on Xi, while ridge regularization limits
+changes from P:
+C⋆= arg min
+C
+X
+i
+ωi
+ni
+Xi(P + C)⊤−XiW ⊤
+i
+2
+F + λ∥C∥2
+F ,
+W M = P + C⋆.
+(5)
+Define Γi = (ωi/ni)X⊤
+i Xi and Γ = P
+i Γi. Following the regression-based merging principle of RegMean (Jin
+et al., 2023) , we use the following weighted prior-centered ridge solution:
+W M =
+ X
+i
+WiΓi + λP
+!
+(Γ + λI)−1.
+(6)
+We use linear solves rather than explicitly forming the inverse. Positive ridge makes the system well-defined
+even with dependent rows. For any direction v with Xiv = 0 for every expert, C⋆v = 0: the prior is retained.
+Thus regression retains the prior in directions not covered by calibration features. The equivalent smaller
+system, bias handling, ridge scaling, and post-solve safeguard are given in Appendix A.
+Weighting the experts. In the first pass, TCR weights each expert by how closely the prior already matches
+its linear outputs:
+eprior
+i
+= ∥Xi(P −Wi)⊤∥2
+F
+nidout
+,
+ωrel
+i
+=
+1/ max(eprior
+i
+, ϵ)
+PM
+i′=1 1/ max(eprior
+i′
+, ϵ)
+.
+(7)
+These weights are computed before solving each module and remain fixed during that solve. Without the
+numerical floor, the data term is proportional to P
+i Ei(C)/Ei(0), where Ei(C) is the unnormalized squared
+residual. Under this normalization, doubling the output error of a module incurs the same increase in the
+data term for any expert, regardless of its initial error. We use this criterion in the first pass so that the fit
+accounts for the cost of degrading expert outputs that the initial weight average already matches closely. The
+second pass instead assigns uniform expert masses, ωuni
+i
+= 1/M. Uniform masses give equal weight to expert
+losses, not equal parameter averaging.
+3.4 Two Calibration Passes, One Deployed Policy
+Let S(Θ, D; rule) denote one blockwise pass with fixed checkpoint prior Θ, expert cache D, and weighting
+rule. Using separate caches DE
+A and DE
+B from the same frozen experts, TCR starts from ¯Θ = M −1 P
+i Θi and
+computes
+Θ(1) = S(¯Θ, DE
+A; rel),
+ΘTCR = S(Θ(1), DE
+B; uni).
+(8)
+Both passes match the frozen experts using forward execution and linear solves; the second fits cache B
+with Θ(1) as its prior. Only ΘTCR is deployed, retaining the original graph without expert routing or online
+recalibration. Per-pass sampling and budgets are given in Appendix A.3. Because the second pass uses Θ(1)
+as its prior, the two passes are successive proximal updates rather than one pooled fit. In a simplified model
+with fixed features, two successive updates contract the initial error more than a single pass on the pooled
+caches (Appendix C.1); empirically, further passes help mainly when they use fresh caches (Figure 4).
+4 Experiments
+We test skill retention, calibration choices, action agreement, real-robot behavior, and cross-benchmark
+performance. Supplementary controls separate execution coverage, repeated calibration, and data budget.
+4.1 Evaluation Setting
+LIBERO Spatial, Object, Goal, and Long define four ten-task specialists (Liu et al., 2023). The main LIBERO
+comparison uses the same four frozen π0.5 experts, trained from a common initialization for 10,000 steps each.
+6
+
+
+Table 1 LIBERO success rates (%) for four π0.5 specialists, each trained for 10k steps, and their merged policies. We
+report the mean ± sample standard deviation across three runs of 400 episodes each. For TCR, the three runs evaluate
+three independently constructed models with separate calibration caches; for every other method, they evaluate the
+same checkpoint three times. Blue highlights TCR. In each column, bold marks the specialist reference and the best
+merged policy. Appendix B.2 details the baseline adaptations and numerical settings.
+Method
+Spatial
+Object
+Goal
+Long
+Average ↑
+Expertsref
+92.00±1.00
+99.33±1.15
+97.33±2.52
+97.00±2.00
+96.42±0.76
+Model Soups
+68.33±3.51
+54.33±2.52
+46.33±1.15
+10.33±1.15
+44.83±1.81
+Task Arithmetic
+68.67±1.15
+56.00±2.65
+42.00±1.73
+17.33±1.53
+46.00±0.75
+TIES-Merging
+65.00±5.00
+54.33±0.58
+37.33±1.53
+20.33±2.52
+44.25±1.30
+WUDI-Merging
+67.00±1.00
+60.67±2.08
+38.00±2.00
+18.33±2.52
+46.00±0.43
+KnOTS-TIES
+69.33±3.21
+69.33±5.03
+44.67±2.52
+6.67±1.15
+47.50±2.63
+RegMean
+71.33±3.51
+81.33±0.58
+46.67±2.52
+15.33±2.08
+53.67±0.63
+RegMean++
+76.00±3.00
+86.00±1.00
+50.00±1.00
+20.67±2.08
+58.17±1.04
+FeatCal
+83.00±2.65
+89.00±1.00
+53.33±1.53
+48.00±3.61
+68.33±0.76
+TCR (ours)
+80.00±3.00
+94.00±2.65
+74.00±6.24
+63.33±3.21
+77.83±2.52
+Preprocessing, action representation, chunk execution, and serving mode are fixed across mergers within each
+evaluation setting. The main LIBERO comparisons report success as the mean ± sample standard deviation
+across three evaluations of 400 episodes each (ten per task), with shared task and initial-state assignments
+across methods. Appendix B details data splits, evaluation repeats, and generation-noise handling.
+4.2 Skill Retention after Merging
+Can one fixed policy retain several specialists’ skills? We compare average and suite-level retention against
+own-suite experts.
+Simulation. Table 1 compares eight baselines on the common expert bank and protocol; Appendix B.2 details
+their recipes and calibration budgets.
+TCR obtains 934/1200 successes (77.83±2.52%), exceeding FeatCal, the strongest baseline, by 9.50 percentage
+points (820/1200; 68.33±0.76%). The gain is concentrated in Goal and Long: TCR exceeds FeatCal by 20.67
+and 15.33 percentage points, respectively, versus 5.00 on Object and a 3.00-point deficit on Spatial. Long
+also exposes a large gain over direct averaging (63.33% versus 10.33%); the specialist reference is 97.00%.
+Section 4.3 tests observation source, generation inputs, and network features directly.
+Appendix D.4 shows matched execution examples, including a drawer-opening task where TCR succeeds and
+Soup, TIES, and FeatCal fail.
+Real robot. The hardware study uses π0.5 task specialists on a PiperX robot, trained from a common base,
+and shared calibration traces from their physical executions. Table 2 compares each merger (Model Soups,
+TIES, RegMean++, FeatCal, and TCR) against own-task specialists across 20 trials per task (40 per method).
+Each trial has a 60 s execution limit; timeouts and assisted completion do not count as autonomous success.
+Appendix B.8 gives collection and safety procedures.
+The own-task specialists succeed in 35/40 trials overall (87.5%), and TCR succeeds in 30/40 (75.0%). Compared
+with FeatCal’s 23/40 (57.5%), TCR’s advantage is larger on stacking (75% versus 45%) than plate placement
+(75% versus 70%). TCR also has the lowest expert-relative action RMSE among mergers on both tasks, but
+action agreement does not determine the success ranking: on plate placement, FeatCal succeeds more often
+than Soup (70% versus 15%) despite higher RMSE (0.1084 versus 0.0985). Errors can affect subsequent
+interactions differently; RMSE alone does not capture this distinction.
+7
+
+
+Table 2 Real-robot success (20 trials/task, 60 s/trial) and offline action RMSE. Task 1 is plate placement; Task 2
+is stacking; Avg. weights them equally. RMSE pools action elements against the corresponding expert, not task
+completion (Appendix B.8). Each expert is evaluated on its own task, so its RMSE against itself is zero. Each merged
+policy uses one checkpoint for both tasks. Bold indicates the highest success rate within each group and the lowest
+RMSE among merged policies.
+Real-robot success (%, ↑)
+Offline action RMSE (↓)
+Method
+Task 1
+Task 2
+Avg.
+Plate placement
+Stacking
+Expertsref
+85.0
+90.0
+87.5
+0.0000
+0.0000
+Model Soups
+15.0
+5.0
+10.0
+0.0985
+0.0648
+TIES
+20.0
+10.0
+15.0
+0.1063
+0.0826
+RegMean++
+45.0
+55.0
+50.0
+0.0738
+0.0563
+FeatCal
+70.0
+45.0
+57.5
+0.1084
+0.0693
+TCR
+75.0
+75.0
+75.0
+0.0471
+0.0486
+Table 3 Calibration ablations on π0.5-LIBERO. Success (%) is mean ± standard
+deviation over three 400-episode evaluations.
+Variant
+MSE ↓
+Cos. ↑
+Success ↑
+Full
+0.0488±0.0011
+0.8620±0.0017
+77.83±2.52
+No rollouts
+0.0513±0.0008
+0.8545±0.0015
+73.00±1.52
+Final call
+0.0516±0.0014
+0.8571±0.0022
+73.17±2.31
+No replay
+0.0655±0.0008
+0.8302±0.0018
+64.50±1.52
+4.3 Which Calibration Choices Matter?
+Actions shape observations, generator calls shape later inputs, and merged blocks shape downstream features.
+Table 3 replaces one calibration choice at a time, in both passes, with three 400-episode evaluations per
+variant.
+Task execution: where do observations come from? We substitute demonstration observations, proprioception,
+and instructions for rollout inputs, retaining frozen teachers, their generator, and the regression rule. Expert
+outputs are recomputed on these inputs; demonstration actions are not regression targets.
+With task
+allocations, requests, calls, and rows matched, success falls from 77.83% to 73.00%. Every repeat and suite
+average declines, by 2.33 points on Spatial to 7.33 on Long (Table 12). Rollout-derived observations thus
+improve retention across all four suites in this comparison; Appendix D.1 reports task-cluster uncertainty,
+and Appendix C.3 controls for early rollout coverage.
+Action generation: which model calls are calibrated? We keep the same expert requests but retain only the
+final generator call. For π0.5, calls differ in noisy action state and flow time even at a fixed observation.
+With per-call sampling unchanged, first-pass rows fall from 4,441,200 to 1,480,400; second-pass rows remain
+1,331,600. Success falls to 73.17 ± 2.31%, supporting intermediate-call calibration in this recipe.
+Network propagation: whose features are fitted? Replacing merged-prefix features with expert features, while
+keeping records, calls, regression, and parameter scope fixed, yields 64.50 ± 1.52%, the lowest variant. This
+supports merged-prefix replay within the tested construction; the strategy follows prior work (Nguyen et al.,
+2026).
+All variants retain first-pass relative-error weighting and second-pass uniform weighting from each arm’s
+first-pass checkpoint. Together, the replacements support these three choices within the evaluated recipe.
+Appendix B.3 details numerical controls and supplementary studies.
+Does action agreement accompany skill retention? On 400 requests from 80 held-out expert episodes, each
+policy runs its own action generator from the same observations, history, and initial noise as its expert. We
+8
+
+
+Table 4 Cross-benchmark success (%).
+Method
+LIBERO-PRO ↑
+RoboTwin 2.0 ↑
+Expertsref
+50.75
+57.78
+Model Soups
+28.81
+12.22
+TIES
+27.13
+6.11
+RegMean++
+35.38
+13.33
+FeatCal
+41.38
+0.00
+TCR (ours)
+43.19
+15.56
+compare the six normalized continuous action coordinates over the ten steps used for execution. Among the
+calibration variants, full TCR has the lowest action MSE (0.0488), the highest cosine similarity (0.8620), and
+the highest closed-loop success (77.83%). Across nine merging methods, the Spearman correlation between
+lower MSE and higher success is 0.86 over all four LIBERO suites. Holding this offline ranking fixed, the
+correlation is 0.95 for mean success on Spatial, Object, and Goal, but only 0.52 for Long.
+For example, KnOTS-TIES has lower overall MSE than TIES-Merging (0.0980 vs. 0.1169) and higher mean
+success on the first three suites (61.11% vs. 52.22%), yet succeeds less often on Long (6.67% vs. 20.33%).
+Offline MSE measures agreement at states visited by the expert. In a multistage task, a single missed grasp
+can prevent later stages from succeeding, and the offline requests do not test how the policy responds to the
+state created by its own mistake. Action agreement therefore helps diagnose skill retention, with a weaker
+correspondence to long-horizon success in this comparison.
+(a) All four suites
+0
+20
+40
+60
+80
+0.12
+0.09
+0.06
+ρ = 0.86
+(b) Without Long
+0.12
+0.09
+0.06
+ρ = 0.95
+(c) Long only
+0.12
+0.09
+0.06
+ρ = 0.52
+Closed-loop success (%)
+Offline action MSE (lower to the right)
+TCR
+KnOTS-TIES
+TIES-Merging
+FeatCal
+RegMean++
+RegMean
+Model Soups
+Task Arithmetic
+WUDI-Merging
+Figure 2 Action agreement and closed-loop success on LIBERO. All panels use the same four-suite action MSE on 400
+held-out expert requests. Success is averaged over (a) all four suites, (b) Spatial, Object, and Goal, or (c) Long alone.
+Spearman’s ρ is computed between −MSE and success across nine merging methods.
+4.4 Evaluation Across Benchmarks
+LIBERO-PRO. We evaluate frozen LIBERO checkpoints under position, object, language, and changed-goal
+perturbations, without recalibration or selection on PRO (Zhou et al., 2026). TCR obtains the highest average
+among the evaluated mergers (43.19%); the expert reference is 50.75%. Appendix D.3 reports results by
+perturbation type.
+RoboTwin 2.0. Table 4 summarizes π0.5 on LIBERO-PRO and RoboTwin 2.0. Unlike PRO’s frozen-policy
+evaluation, RoboTwin uses separately trained bimanual experts for the Coordination, Receptacle, and Precision
+task groups (Chen et al., 2025). It tests consolidation of a new expert bank on its source tasks, not zero-shot
+transfer of the LIBERO policy.
+On the separately trained RoboTwin expert bank, TCR leads the evaluated mergers at 15.56%, versus
+9
+
+
+13.33% for RegMean++; the specialist reference reaches 57.78%. Task-group results and PRO perturbation
+breakdowns appear in Appendix D.3. Appendix E.2 varies the expert set: TCR leads at two and four experts,
+whereas FeatCal is higher at three; task coverage grows with the set. Appendix D.5 accounts separately for
+calibration, fusion, and deployment costs.
+4.5 Further Training from Merged Initializations
+Can a merged checkpoint improve joint training after its immediate zero-update advantage? We train the
+common base, Model Soups, RegMean++, FeatCal, and TCR on the same source tasks with matched
+data order, optimizer, schedule, batch size, and update budget, resetting optimizer states. Table 5 reports
+fixed-update scores and peaks on a shared evaluation grid; Appendix B.4 gives the full curves (Figure 3) and
+per-suite results.
+The benefit persists during training: at 5,000 updates TCR reaches 96.75% versus 94.00% for the common
+base, and its 0–5,000-update nAUC is 92.83% versus 73.84%. All four merged initializations also surpass the
+base’s best observed success (94.00%), with peaks from 95.50% to 97.75%. TCR has the highest observed
+peak, 3.75 points above the base and 0.50 points above FeatCal. Thus, in this matched setting, merging is
+useful not only for immediate deployment but also as an initialization from which joint training attains higher
+observed success.
+Table 5 Further LIBERO training (% success; 400 episodes/checkpoint). Peak and its step use the extended grid;
+nAUC uses the 0–5,000-update window.
+Initialization m
+Sm(0)
+Sm(5,000)
+Sm(10,000)
+nAUC0:5k
+m
+Peak (step)
+Common base
+0.25
+94.00
+92.00
+73.84
+94.00 (5,000)
+Model Soups
+47.50
+95.25
+93.00
+88.36
+95.50 (6,500)
+RegMean++
+58.75
+94.75
+94.50
+88.50
+95.50 (5,500)
+FeatCal
+65.50
+95.25
+96.25
+92.09
+97.25 (8,000)
+TCR
+78.75
+96.75
+96.25
+92.83
+97.75 (6,500)
+5 Discussion and Limitations
+Execution-aware calibration improves skill retention: rollout observations, intermediate states, and merged-
+prefix replay all increase success. Embodied merging should therefore consider execution dynamics and
+internal features alongside parameter compatibility, with performance gains tied to calibration coverage.
+TCR yields a single static policy by replaying native inference states. Spanning LIBERO, LIBERO-PRO,
+RoboTwin 2.0, and a physical robot, it achieves the highest aggregate success among evaluated mergers. It
+preserves the original inference graph without deployment-time routing or training, requiring only one-time
+offline calibration.
+Limitations and Methodological Bounds. A single static set of weights has limited capacity for conflicting
+skills: when experts use shared feature directions differently, no shared linear map can match all of them
+(Appendix E.1), and retention decreases smoothly from 91.2% to 76.1% as two to four experts are merged
+(Appendix E.2); larger expert sets remain untested. TCR also requires white-box access to specialists with
+compatible architectures and observation and action interfaces, so merging across embodiments is left to
+future work.
+Systematic Future Work. These boundaries expose broader challenges for embodied consolidation, inspiring
+three research directions: (1) From Expert to Recovery-Aware Manifolds: Gradient-free merging currently
+relies on manifolds covered by routine expert rollouts. In closed-loop dynamics, minor contact deviations
+trigger cascading errors, pushing merged policies into out-of-distribution states. This is consistent with the
+weaker correlation between offline action MSE and success on Long-horizon tasks (ρ = 0.52; Sec. 4.3). Future
+research should constrain the “recovery manifold” by introducing active perturbations (e.g., DAgger-style
+sampling) or deviation states synthesized by world models into calibration, shifting from mimicking success
+10
+
+
+to calibrating recovery. (2) Black-Box and Cross-Embodiment Merging: Extending merging to API policies
+or heterogeneous robots, such as language-conditioned humanoids (Jia et al., 2026a,b), requires breaking
+dependence on homologous weights. Future frameworks could explore representation distillation, mapping
+disparate behaviors into a shared latent space or student models before trajectory-calibrated fusion, bridging
+independent architectures. (3) Continual Merging: TCR currently recalibrates with all experts whenever a
+specialist is added. Because each pass already uses the previous result as its prior, a natural extension is to
+add specialists incrementally, calibrating on the new expert and a small replay set of earlier ones; whether
+this preserves earlier skills remains to be tested.
+6 Conclusion
+Trajectory-Calibrated Regression records inputs across task execution and action generation, then fits merged
+weights using features recomputed through the partially merged policy. Its output is one policy with fixed
+weights and no additional expert router. TCR reaches 77.83% average success on LIBERO, exceeding the
+strongest baseline in the main comparison by 9.50 percentage points. The ablations support collecting expert
+execution inputs, retaining intermediate generation calls, and replaying merged features within the tested
+recipe. Continued training from TCR reaches 97.75% peak success, versus 94.00% when training from the
+common base.
+AI use statement
+Generative AI tools assisted with manuscript editing. The authors are responsible for verifying the manuscript,
+code, citations, and supporting artifacts.
+References
+Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail, Michael Robert Equi,
+Chelsea Finn, Niccolo Fusai, Manuel Y. Galliker, Dibya Ghosh, Lachy Groom, Karol Hausman, brian ichter, Szymon
+Jakubczak, Tim Jones, Liyiming Ke, Devin LeBlanc, Sergey Levine, Adrian Li-Bell, Mohith Mothukuri, Suraj
+Nair, Karl Pertsch, Allen Z. Ren, Lucy Xiaoyang Shi, Laura Smith, Jost Tobias Springenberg, Kyle Stachowicz,
+James Tanner, Quan Vuong, Homer Walke, Anna Walling, Haohuan Wang, Lili Yu, and Ury Zhilinsky. π0.5: a
+vision-language-action model with open-world generalization. In Joseph Lim, Shuran Song, and Hae-Won Park,
+editors, Proceedings of The 9th Conference on Robot Learning, volume 305 of Proceedings of Machine Learning
+Research, pages 17–40. PMLR, 27–30 Sep 2025a. URL https://proceedings.mlr.press/v305/black25a.html.
+Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Robert Equi, Chelsea Finn, Niccolo Fusai, Lachy
+Groom, Karol Hausman, Brian Ichter, Szymon Jakubczak, Tim Jones, Liyiming Ke, Sergey Levine, Adrian Li-Bell,
+Mohith Mothukuri, Suraj Nair, Karl Pertsch, Lucy Xiaoyang Shi, Laura Smith, James Tanner, Quan Vuong, Anna
+Walling, Haohuan Wang, and Ury Zhilinsky. π0: A Vision-Language-Action Flow Model for General Robot Control. In
+Proceedings of Robotics: Science and Systems, LosAngeles, CA, USA, June 2025b. doi: 10.15607/RSS.2025.XXI.010.
+Tianxing Chen, Zanxin Chen, Baijun Chen, Zijian Cai, Yibin Liu, Zixuan Li, Qiwei Liang, Xianliang Lin, Yiheng
+Ge, Zhenyu Gu, Weiliang Deng, Yubin Guo, Tian Nian, Xuanbing Xie, Qiangyu Chen, Kailun Su, Tianling Xu,
+Guodong Liu, Mengkang Hu, Huan ang Gao, Kaixuan Wang, Zhixuan Liang, Yusen Qin, Xiaokang Yang, Ping Luo,
+and Yao Mu. Robotwin 2.0: A scalable data generator and benchmark with strong domain randomization for robust
+bimanual robotic manipulation, 2025. URL https://arxiv.org/abs/2506.18088.
+Runxi Cheng, Feng Xiong, Yongxian Wei, Wanyun Zhu, and Chun Yuan. Whoever started the interference should
+end it: Guiding data-free model merging via task vectors. In Aarti Singh, Maryam Fazel, Daniel Hsu, Simon
+Lacoste-Julien, Felix Berkenkamp, Tegan Maharaj, Kiri Wagstaff, and Jerry Zhu, editors, Proceedings of the 42nd
+International Conference on Machine Learning, volume 267 of Proceedings of Machine Learning Research, pages
+10121–10143. PMLR, 13–19 Jul 2025. URL https://proceedings.mlr.press/v267/cheng25h.html.
+Cheng Chi, Siyuan Feng, Yilun Du, Zhenjia Xu, Eric Cousineau, Benjamin CM Burchfiel, and Shuran Song. Diffusion
+Policy: Visuomotor Policy Learning via Action Diffusion. In Proceedings of Robotics: Science and Systems, Daegu,
+Republic of Korea, July 2023. doi: 10.15607/RSS.2023.XIX.026.
+11
+
+
+MohammadReza Davari and Eugene Belilovsky. Model breadcrumbs: Scaling multi-task model merging with sparse
+masks. In Aleš Leonardis, Elisa Ricci, Stefan Roth, Olga Russakovsky, Torsten Sattler, and Gül Varol, editors,
+Computer Vision – ECCV 2024, pages 270–287, Cham, 2025. Springer Nature Switzerland. ISBN 978-3-031-73226-3.
+Pala Tej Deep, Rishabh Bhardwaj, and Soujanya Poria. Della-merging: Reducing interference in model merging
+through magnitude-based sampling, 2024. URL https://arxiv.org/abs/2406.11617.
+Sombit Dey, Jan-Nico Zaech, Nikolay Nikolov, Luc Van Gool, and Danda Pani Paudel. Revla: Reverting visual domain
+limitation of robotic foundation models. In 2025 IEEE International Conference on Robotics and Automation
+(ICRA), pages 8679–8686, 2025. doi: 10.1109/ICRA55743.2025.11128823.
+Yuxia Fu, Zhizhen Zhang, Yuqi Zhang, Zijian Wang, Zi Huang, and Yadan Luo. Mergevla: Cross-skill model merging
+toward a generalist vision-language-action agent. In Proceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR), pages 22335–22347, June 2026.
+Antonio Andrea Gargiulo, Donato Crisostomi, Maria Sofia Bucarelli, Simone Scardapane, Fabrizio Silvestri, and
+Emanuele Rodolà. Task singular vectors: Reducing task interference in model merging. In 2025 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), pages 18695–18705, 2025.
+doi: 10.1109/
+CVPR52734.2025.01742.
+Yanggan Gu, Shuo Cai, Zihao Wang, Wenjun Wang, Yuanyi Wang, Pengkai Wang, Sirui Huang, Su Lu, Jianmin Wu, and
+Hongxia Yang. Featcal: Feature calibration for post-merging models, 2026. URL https://arxiv.org/abs/2605.13030.
+Edward J Hu, yelong shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+LoRA: Low-rank adaptation of large language models. In International Conference on Learning Representations,
+2022. URL https://openreview.net/forum?id=nZeVKeeFYf9.
+Gabriel Ilharco, Marco Tulio Ribeiro, Mitchell Wortsman, Ludwig Schmidt, Hannaneh Hajishirzi, and Ali Farhadi.
+Editing models with task arithmetic. In The Eleventh International Conference on Learning Representations, 2023.
+URL https://openreview.net/forum?id=6t0Kwf8-jrj.
+Haozhe Jia, Honglei Jin, Yuan Zhang, Youcheng Fan, Shaofeng Liang, Lei Wang, Shuxu Jin, Kuimou Yu, Zinuo
+Zhang, Jianfei Song, Wenshuo Chen, and Yutao Yue. Before the body moves: Learning anticipatory joint intent for
+language-conditioned humanoid control, 2026a. URL https://arxiv.org/abs/2605.14417.
+Haozhe Jia, Jianfei Song, Yuan Zhang, Honglei Jin, Youcheng Fan, Wenshuo Chen, Wei Zhang, and Yutao Yue. Echo:
+Edge-cloud humanoid orchestration for language-to-motion control, 2026b. URL https://arxiv.org/abs/2603.16188.
+Xisen Jin, Xiang Ren, Daniel Preotiuc-Pietro, and Pengxiang Cheng. Dataless knowledge fusion by merging weights
+of language models. In The Eleventh International Conference on Learning Representations, 2023. URL https:
+//openreview.net/forum?id=FCnohuR6AnM.
+Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-Tuning Vision-Language-Action Models: Optimizing Speed and
+Success. In Proceedings of Robotics: Science and Systems, LosAngeles, CA, USA, June 2025a. doi: 10.15607/RSS.
+2025.XXI.017.
+Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair, Rafael Rafailov,
+Ethan P Foster, Pannag R Sanketi, Quan Vuong, Thomas Kollar, Benjamin Burchfiel, Russ Tedrake, Dorsa Sadigh,
+Sergey Levine, Percy Liang, and Chelsea Finn. Openvla: An open-source vision-language-action model. In Pulkit
+Agrawal, Oliver Kroemer, and Wolfram Burgard, editors, Proceedings of The 8th Conference on Robot Learning,
+volume 270 of Proceedings of Machine Learning Research, pages 2679–2713. PMLR, 06–09 Nov 2025b.
+URL
+https://proceedings.mlr.press/v270/kim25c.html.
+Wonyoung Lee, Wooseong Jeong, and Kuk-Jin Yoon. Label-free cross-task lora merging with null-space compression.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pages 847–859,
+June 2026.
+Longhua Li, Lei Qi, Qi Tian, and Xin Geng. Model merging in the essential subspace. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR), pages 31145–31154, June 2026.
+Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matthew Le.
+Flow matching for
+generative modeling. In The Eleventh International Conference on Learning Representations, 2023. URL https:
+//openreview.net/forum?id=PqvMRDCJT9t.
+12
+
+
+Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. Libero: Benchmarking
+knowledge transfer for lifelong robot learning. In A. Oh, T. Naumann, A. Globerson, K. Saenko, M. Hardt, and
+S. Levine, editors, Advances in Neural Information Processing Systems, volume 36, pages 44776–44791. Curran
+Associates, Inc., 2023. doi: 10.52202/075280-1939. URL https://proceedings.neurips.cc/paper_files/paper/2023/
+file/8c3c666820ea055a77726d66fc7d447f-Paper-Datasets_and_Benchmarks.pdf.
+Daniel Marczak, Simone Magistri, Sebastian Cygert, Bartłomiej Twardowski, Andrew D. Bagdanov, and Joost van de
+Weijer. No task left behind: Isotropic model merging with common and task-specific subspaces. In Forty-second
+International Conference on Machine Learning, 2025. URL https://openreview.net/forum?id=RBZpAa27ls.
+Michael S Matena and Colin Raffel. Merging models with fisher-weighted averaging. In S. Koyejo, S. Mohamed,
+A. Agarwal, D. Belgrave, K. Cho, and A. Oh, editors, Advances in Neural Information Processing Systems, volume 35,
+pages 17703–17716. Curran Associates, Inc., 2022. doi: 10.52202/068431-1287. URL https://proceedings.neurips.
+cc/paper_files/paper/2022/file/70c26937fbf3d4600b69a129031b66ec-Paper-Conference.pdf.
+The-Hai Nguyen, Dang Huu-Tien, Takeshi Suzuki, and Le-Minh Nguyen. Regmean++: Enhancing effectiveness and
+generalization of regression mean for model merging. Transactions on Machine Learning Research, 2026. ISSN
+2835-8856. URL https://openreview.net/forum?id=H5lDsSCS9i.
+Stephane Ross, Geoffrey Gordon, and Drew Bagnell. A reduction of imitation learning and structured prediction
+to no-regret online learning. In Geoffrey Gordon, David Dunson, and Miroslav Dudík, editors, Proceedings of
+the Fourteenth International Conference on Artificial Intelligence and Statistics, volume 15 of Proceedings of
+Machine Learning Research, pages 627–635, Fort Lauderdale, FL, USA, 11–13 Apr 2011. PMLR. URL https:
+//proceedings.mlr.press/v15/ross11a.html.
+Andrei A. Rusu, Sergio Gomez Colmenarejo, Çaglar Gülçehre, Guillaume Desjardins, James Kirkpatrick, Razvan
+Pascanu, Volodymyr Mnih, Koray Kavukcuoglu, and Raia Hadsell. Policy Distillation. In International Conference
+on Learning Representations, 2016. URL https://mlanthology.org/iclr/2016/rusu2016iclr-policy/.
+Keumseo Ryum and Joonhyuk Kang. Ct-merging: Consensus directions and task-level scaling for lora adapter merging,
+2026. URL https://arxiv.org/abs/2607.20561.
+Ningyuan Shi, Zhipeng Zhou, Hao Wang, Chunyan Miao, and Peilin Zhao. Pact: Preserving anchored cores in
+task-vectors for model merging, 2026. URL https://arxiv.org/abs/2606.18627.
+Mustafa Shukor, Dana Aubakirova, Francesco Capuano, Pepijn Kooijmans, Steven Palma, Adil Zouitine, Michel
+Aractingi, Caroline Pascal, Martino Russi, Andres Marafioti, Simon Alibert, Matthieu Cord, Thomas Wolf,
+and Remi Cadene. Smolvla: A vision-language-action model for affordable and efficient robotics, 2025. URL
+https://arxiv.org/abs/2506.01844.
+Shengyu Si, Yuanzhuo Lu, Ruimeng Yang, Ziyi Ye, Zuxuan Wu, and Yu-Gang Jiang. Vla-pro: Cross-task procedural
+memory transfer for vision-language-action models, 2026. URL https://arxiv.org/abs/2605.29562.
+Ronald Skorobogat, Karsten Roth, and Mariana-Iuliana Georgescu. Subspace-boosted model merging, 2025. URL
+https://arxiv.org/abs/2506.16506.
+Wenxuan Song, Han Zhao, Fuhao Li, Ziyang Zhou, Xi Wang, Jing Lyu, Pengxiang Ding, Yan Wang, Donglin Wang,
+and Haoang Li. Capvector: Learning transferable capability vectors in parametric space for vision-language-action
+models, 2026. URL https://arxiv.org/abs/2605.10903.
+George Stoica, Pratik Ramesh, Boglarka Ecsedi, Leshem Choshen, and Judy Hoffman. Model merging with svd to tie
+the knots. In International Conference on Learning Representations, volume 2025, pages 4501–4519, 2025.
+Wenju Sun, Qingyong Li, Wen Wang, Yang Liu, Yangliao Geng, and Boyang Li.
+Towards minimizing fea-
+ture drift in model merging:
+Layer-wise task vector fusion for adaptive knowledge integration.
+In D. Bel-
+grave, C. Zhang, H. Lin, R. Pascanu, P. Koniusz, M. Ghassemi, and N. Chen, editors, Advances in Neu-
+ral Information Processing Systems, volume 38, Main Conference, pages 172635–172663. Curran Associates,
+Inc., 2025.
+doi:
+10.52202/085713-5745.
+URL https://proceedings.neurips.cc/paper_files/paper/2025/file/
+fbb4f2269267de23e0240e1c01242981-Paper-Conference.pdf.
+Bowen Tian, Songning Lai, Jiemin Wu, Zhihao Shuai, Shiming Ge, and Yutao Yue. Beyond task vectors: Selective
+task arithmetic based on importance metrics, 2024. URL https://arxiv.org/abs/2411.16139.
+13
+
+
+Bowen Tian, Wenshuo Chen, Zexi Li, Songning Lai, Jiemin Wu, and Yutao Yue. Text2weight: Bridging natural
+language and neural network weight spaces. In Proceedings of the 33rd ACM International Conference on Multimedia,
+MM ’25, pages 10152–10160, New York, NY, USA, 2025. Association for Computing Machinery. ISBN 9798400720352.
+doi: 10.1145/3746027.3755441. URL https://doi.org/10.1145/3746027.3755441.
+Sofia Maria Lo Cicero Vaina, Artem Chumachenko, and Max Ryabinin. Mashup learning: Faster finetuning by remixing
+past checkpoints. arXiv preprint arXiv:2603.10156, 2026.
+Lirui Wang, Kaiqing Zhang, Allan Zhou, Max Simchowitz, and Russ Tedrake. Robot fleet learning via policy merging.
+In B. Kim, Y. Yue, S. Chaudhuri, K. Fragkiadaki, M. Khan, and Y. Sun, editors, International Conference on
+Learning Representations, volume 2024, pages 51737–51771, 2024. URL https://proceedings.iclr.cc/paper_files/
+paper/2024/file/e28b3369186459f57c94a9ec9137fac9-Paper-Conference.pdf.
+Zirui Wang, Yusen Hou, Shaofeng Liang, Bowen Tian, Yanlin Zhang, Wenshuo Chen, and Yutao Yue.
+ABLE:
+Representing and mapping LLMs via attribution-based large-model embedding. In Hung-Yi Lee, Sunipa Dev,
+Junyi Jessy Li, and Desmond Elliott, editors, Proceedings of the 2026 Conference on Empirical Methods in Natural
+Language Processing, pages 46513–46536, Budapest, Hungary, October 2026. Association for Computational
+Linguistics. ISBN 979-8-89176-459-0. doi: 10.18653/2026.emnlp-main.2040. URL https://aclanthology.org/2026.
+emnlp-main.2040/.
+Yongxian Wei, Runxi Cheng, Xingxuan Zhang, Li Shen, Chun Yuan, Peng Cui, and Dacheng Tao. Closed-form spectral
+regularization for multi-task model merging, 2026. URL https://arxiv.org/abs/2606.07289.
+Mitchell Wortsman, Gabriel Ilharco, Samir Ya Gadre, Rebecca Roelofs, Raphael Gontijo-Lopes, Ari S Morcos, Hongseok
+Namkoong, Ali Farhadi, Yair Carmon, Simon Kornblith, and Ludwig Schmidt. Model soups: averaging weights of
+multiple fine-tuned models improves accuracy without increasing inference time. In Kamalika Chaudhuri, Stefanie
+Jegelka, Le Song, Csaba Szepesvari, Gang Niu, and Sivan Sabato, editors, Proceedings of the 39th International
+Conference on Machine Learning, volume 162 of Proceedings of Machine Learning Research, pages 23965–23998.
+PMLR, 17–23 Jul 2022. URL https://proceedings.mlr.press/v162/wortsman22a.html.
+Prateek Yadav, Derek Tam, Leshem Choshen, Colin A Raffel, and Mohit Bansal. Ties-merging: Resolving interference
+when merging models. Advances in neural information processing systems, 36:7093–7115, 2023.
+Yajat Yadav, Zhiyuan Zhou, Andrew Wagenmaker, Karl Pertsch, and Sergey Levine. Robust fine-tuning of vision-
+language-action robot policies via parameter merging. In International Conference on Learning Representations,
+volume 2026, pages 56385–56417, 2026.
+Enneng Yang, Zhenyi Wang, Li Shen, Shiwei Liu, Guibing Guo, Xingwei Wang, and Dacheng Tao. Adamerging:
+Adaptive model merging for multi-task learning. In International Conference on Learning Representations, volume
+2024, pages 22743–22763, 2024.
+Yuxuan Yao, Shuqi LIU, Zehua Liu, Qintong Li, Mingyang LIU, Xiongwei Han, Zhijiang Guo, Han Wu, and Linqi
+Song. Activation-guided consensus merging for large language models. In D. Belgrave, C. Zhang, H. Lin, R. Pascanu,
+P. Koniusz, M. Ghassemi, and N. Chen, editors, Advances in Neural Information Processing Systems, volume 38,
+Main Conference, pages 124041–124069. Curran Associates, Inc., 2025. doi: 10.52202/085713-4133. URL https://
+proceedings.neurips.cc/paper_files/paper/2025/file/b395e7bd5eaf3e980386debf2e9d7f11-Paper-Conference.pdf.
+Le Yu, Bowen Yu, Haiyang Yu, Fei Huang, and Yongbin Li. Language models are super mario: absorbing abilities
+from homologous models as a free lunch. In Proceedings of the 41st International Conference on Machine Learning,
+ICML’24. JMLR.org, 2024.
+Han-Chen Zhang, Zi-Hao Zhou, Mao-Lin Luo, Shimin Di, Min-Ling Zhang, and Tong Wei. Dc-merge: Improving
+model merging with directional consistency, 2026. URL https://arxiv.org/abs/2603.06242.
+Haobo Zhang and Jiayu Zhou. Unraveling LoRA interference: Orthogonal subspaces for robust model merging. In
+Wanxiang Che, Joyce Nabende, Ekaterina Shutova, and Mohammad Taher Pilehvar, editors, Proceedings of the
+63rd Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), pages 26459–
+26472, Vienna, Austria, July 2025. Association for Computational Linguistics. ISBN 979-8-89176-251-0. doi:
+10.18653/v1/2025.acl-long.1284. URL https://aclanthology.org/2025.acl-long.1284/.
+Tony Z. Zhao, Vikash Kumar, Sergey Levine, and Chelsea Finn. Learning Fine-Grained Bimanual Manipulation with
+Low-Cost Hardware. In Proceedings of Robotics: Science and Systems, Daegu, Republic of Korea, July 2023. doi:
+10.15607/RSS.2023.XIX.016.
+14
+
+
+Shenghe Zheng, Hongzhi Wang, Chenyu Huang, Xiaohui Wang, Tao Chen, Jiayuan Fan, Shuyue Hu, and Peng Ye.
+Decouple and orthogonalize: A data-free framework for lora merging, 2025. URL https://arxiv.org/abs/2505.15875.
+Xueyang Zhou, Yangming Xu, Guiyao Tie, Yongchao Chen, Guowen Zhang, Duanfeng Chu, Pan Zhou, and Lichao
+Sun. Libero-pro: Towards robust and fair evaluation of vision-language-action models beyond memorization, 2026.
+URL https://arxiv.org/abs/2510.03827.
+A Method and Implementation Details
+Throughout, i, r, f, b, j index experts, policy requests, generation calls, blocks, and linear modules; m, t, e, k, g
+index methods, tasks, evaluation episodes, repeats, and task groups. A cache request index retains its episode
+identity. Module indices are suppressed in local regression formulas.
+A.1 Assumptions and Scope
+Experts should have homologous computation graphs and compatible input, action, tokenizer, and normaliza-
+tion conventions. Each calibration state is associated offline with the expert whose task group generated it;
+this association is not an inference-time task ID and is absent from the deployed checkpoint. Finally, the
+calibration set should cover the activation directions on which expert behavior differs: Eq. (6) deliberately
+retains the prior in unsupported directions and therefore cannot infer a missing skill from parameter geometry
+alone. With Nrows = P
+i ni, the sample-space solve uses O(N 2
+rows) kernel storage and O(N 3
+rows) factorization
+time per module, in addition to replay and weight reconstruction.
+Checkpoint materialization. TCR takes effective expert weights as input, independently of their fine-tuning
+parameterization. For an expert trained with LoRA, we materialize Wi = W0 + γiBiAi before fusion, where
+γi is its adapter scale (Hu et al., 2022). Directly trained weights and biases enter the same dense checkpoint
+without this conversion. Materialization preserves the expert’s function and is an implementation step, not a
+LoRA-specific fusion rule or a separate novelty claim. The merged correction is solved in weight space rather
+than constrained to the original adapter factors. Every adapted tensor is accounted for by either a regression
+solve or a declared fallback; full adapted-parameter coverage does not mean that every base-model tensor is
+changed.
+A.2 The Relative-Risk Identity
+The inverse-prior-error masses defined in Eq. (7) and used in Eq. (5) have an exact interpretation. Let Ei(C) =
+∥XiC⊤−Xi(Wi −P)⊤∥2
+F , equivalently the output-matching residual in Eq. (5); then Ei(0) = nidouteprior
+i
+.
+When the floor is inactive, ωrel
+i
+= (1/eprior
+i
+)/Zrel, where Zrel = PM
+i′=1 1/eprior
+i′
+, and
+X
+i
+ωrel
+i
+ni
+Ei(C) =
+X
+i
+Ei(C)
+Zrel nieprior
+i
+= dout
+Zrel
+X
+i
+Ei(C)
+Ei(0) .
+(9)
+The objective thus minimizes a sum of fractional errors relative to the common prior, rather than raw residual
+energy, which one high-energy expert could otherwise dominate. The floor clips this interpretation only for
+numerically negligible prior errors.
+A.3 Numerical and Implementation Choices
+When there are fewer input rows than feature dimensions, the regression can be solved using a smaller matrix.
+Stack e
+Xi =
+p
+ωi/niXi and eYi =
+p
+ωi/niXi(Wi −P)⊤by rows; then
+C⋆= eY ⊤( e
+X e
+X⊤+ λI)−1 e
+X.
+(10)
+This is equivalent to Eq. (6); it changes how the system is solved, not its objective.
+15
+
+
+The first pass sets λ = 0.05 max(∥e
+X∥2
+F /din, 10−12). The second pass reuses the recorded numerical ridge value
+for each module from its first-pass reference rather than recomputing it from the second cache. For a biased
+module we augment X with a constant column and append the bias vector bbias to W, applying the same
+ridge penalty to the augmented correction; din then denotes the augmented width. A radial safeguard limits
+extrapolation from finite calibration data: with Rcap = 3 max(M −1 P
+i ∥Wi −P∥F , 10−12),
+ρ = min
+
+1,
+Rcap
+max(∥C⋆∥F , 10−12)
+
+,
+W M = P + ρ C⋆.
+(11)
+This is a numerical safeguard applied after ridge regression, not the exact solution of a trust-constrained
+problem.
+Whether it activates is checked per module and recorded in each checkpoint’s construction
+manifest. Equation (6) follows from the normal equation for Z = C⊤together with the push-through identity
+( e
+X⊤e
+X + λI)−1 e
+X⊤= e
+X⊤( e
+X e
+X⊤+ λI)−1, after transposing; positive ridge makes the system positive definite
+even when sampled activation rows are linearly dependent. Retaining an immutable prior within a pass
+prevents the ridge center from depending on incidental module-update order.
+Sampling and weighting. The main π0.5 recipe uses two expert caches with different row-allocation rules.
+Cache A supplies the first pass with 4,441,200 rows, using a cap of ten rows per stored call and view in its
+replay path. Cache B uses ten tasks, one episode per task, five requests per episode, and three of ten flow
+steps, giving 150 cached call states per expert. Its second-pass replay shares a cap of sixteen rows per request
+and module across selected stages, for 1,331,600 rows in total. The cumulative budget is 5,772,800 rows; a
+cap value alone is not a comparable budget across these replay paths. All retained flow states belonging to a
+sampled request are kept together, preserving the association between a robot observation and its denoising
+path. Because each state contributes sampled token rows, equal state counts need not imply equal regression
+budgets when sequence lengths or module shapes differ, so we record the realized row count for every expert
+and module. Within each expert, sample-source weights scale rows before regression. With unit source
+weights, sampled rows contribute equally, while the separate ωi/ni factor gives each expert its prescribed total
+objective mass. The main comparison holds the expert bank and evaluation protocol fixed while retaining
+each method’s calibration recipe and reporting its budget. Component-removal studies report the rows lost
+with removed inputs.
+A.4 π0.5 Replay Structure
+Table 6 gives the per-stage breakdown of the 422 modified tensors. Language replay refreshes the prefix keys
+and values consumed by the action expert; the two time projections are solved sequentially through their
+intervening activation; and the action output projection is solved once the final action hidden state is available.
+Replaying a block is validated against the native forward pass under matched weights and inputs. Comparing
+representations generated by different policies is a distribution diagnostic rather than an equivalence test, and
+we do not use it as one. Each artifact records expert and prior identities, replay manifests, per-module row
+counts, solver configuration, and checkpoint hashes.
+Table 6 π0.5 replay structure and adapted linear modules. The output interface is solved after the action blocks.
+Identical common-base parameters outside this scope are retained.
+Stage
+Blocks
+Linear
+Updated boundary
+Vision
+27
+162
+Visual tokens
+Language
+18
+126
+Prefix states, K/V
+Action/time input
+–
+3
+Action tokens, time
+Action expert
+18
+126
+Action hidden states
+Action output
+–
+1
+Predicted velocity
+Total
+63
+418
+422 tensors with bias
+16
+
+
+A.5 Fusion Procedure
+Preparation materializes every LoRA update into its dense expert weight, loads directly adapted interfaces,
+and verifies architecture, tokenizer, normalizers, and action conventions. The first pass fixes the dense expert
+mean as its prior; the second fixes the first-pass checkpoint as its prior. Each pass visits all adapted blocks in
+computation order using its designated expert cache and weighting rule. For each block, the boundary is
+generated with the current merged prefix; each candidate block is run on its associated calibration states; linear
+inputs are captured; the prior-centered regression is solved; all solutions are written; and the completed block
+is replayed once to produce the next boundary. Deployment checks tensor scope, finite values, configuration,
+and artifact hashes, then exports the merged weights with the original policy preprocessing. We preserve
+normalizers, tokenizer settings, action-chunk length, and task text across every evaluated method. The final
+static model needs no calibration source or task ID, although the natural-language instruction remains an
+ordinary policy input.
+A.6 Implementation Scope
+The evaluated implementation uses π0.5 observations, proprioception, instructions, noisy action chunks, and
+flow times. Its replay covers the vision and language prefixes, action conditioning, and action blocks. We
+verify replay against the native forward pass at matched weights and inputs before merging.
+Extending TCR to another architecture would require a separate recording and replay adapter for the inputs
+and computation used at inference. In particular, a WAM evaluation would have to specify whether video
+generation is part of the executed policy and validate the corresponding replay. We do not report such a
+comparison here.
+B Experimental Protocols
+This appendix details the evaluation and comparison protocols.
+B.1 Main LIBERO Evaluation Protocol
+The unified comparison uses four experts adapted for 10,000 steps from one local π0.5 base. Every evaluated
+method shares the normalizers, tokenizer, ten-step flow sampler, ten executed actions per policy request,
+action-chunk length, and task text of the source experts, and is scored by the same evaluator on ten episodes
+for each of ten tasks per suite, i.e. 400 episodes per checkpoint. Calibration inputs and development states
+are distinct from the formal procedural reset selections. The procedural reset bank was fixed for the reported
+comparisons but had been inspected during development; reset identities and random-number settings are
+recorded in the artifacts. Each method is evaluated three times, with 400 episodes per run; we report mean and
+sample standard deviation, using paired tasks and initial conditions across methods. Registered random seeds
+do not guarantee identical generation-noise streams throughout diverging rollouts. The primary main-table
+contrasts compare TCR with Model Soups and the strongest external baseline selected on development
+data. The uniform first-pass weighting control is a separate mechanism contrast for error weighting. The
+comparisons are conditional on the evaluated expert bank; they do not estimate variation across independently
+trained expert sets. Calibration resampling, repeated policy evaluation, and independent expert training
+are recorded as separate experimental factors. Let T be the task set, Et the episode count for task t, and
+yt,e(π) ∈{0, 1} the benchmark-defined success of policy π in episode e. We report task-macro success
+Succ(π) = |T |−1 P
+t∈T E−1
+t
+PEt
+e=1 yt,e(π), expressed as a percentage, together with per-suite success. The
+method configuration is fixed before evaluation, and no repeat is selected by its success rate.
+B.2 Baseline Configurations
+This section documents the baseline configurations; method citations appear in the main text. The main
+table’s RegMean++ uses sequential merged-block replay and the original off-diagonal Gram scaling with fixed
+α = 0.3, plus explicitly added spectral smoothing. Calibration uses 200 static demonstration observations with
+17
+
+
+initial Gaussian action noise at flow time τflow = 1, without demonstration action labels or later generation
+states. For a Gram eigenvalue σ, the inverse filter is σ/(σ2 + τ 2
+spec) on the correction around the arithmetic
+expert mean, with τspec = din ϵFP32bσmax fixed by input width and estimated spectral scale before evaluation.
+This is a regularized extension, not an algebraically equivalent implementation of the unmodified solver; it uses
+neither an additive ridge penalty nor a correction-norm cap, and biases use the expert mean. RegMean++
+yields 698 successes in 1,200 episodes (58.17 ± 1.04%). The ordinary RegMean row uses each expert’s own
+prefix and the same static observation pool, scope, and disclosed spectral smoothing rule as RegMean++. It
+fixes α = 0.3 to align their Gram scaling; the remaining prefix propagation distinguishes the two methods.
+RegMean yields 644 successes in 1,200 episodes (53.67 ± 0.63%). The WUDI entry retains the original
+WUDI objective on 414 materialized task-vector matrices, followed by per-tensor RMS rescaling; the eight
+directly adapted action/time heads use dense averaging. It applies 300 Adam updates per optimized matrix:
+409 nonzero matrices are optimized, while five zero-delta matrices and the eight heads receive no gradient
+updates. These are construction updates, not end-to-end policy-training steps. Model Soups uses uniform
+averaging (Wortsman et al., 2022): ¯Θ = M −1 PM
+i=1 Θi, where each Θi is a materialized expert checkpoint. It
+uses neither greedy soup selection nor averaging of separate LoRA factors.
+Tables use the standard method names; the VLA adaptations and numerical settings are specified in this
+section. Demonstration observations can supply native generator inputs without using demonstration actions
+as regression labels.
+Method-specific construction details for real-robot evaluation, cross-benchmark comparisons, scaling, and
+further-training initializations are given in their respective protocols. The main method comparison fixes
+the expert bank and evaluation settings, retaining and documenting each method’s construction recipe.
+Matched-row controls are reported separately. The hardware comparison shares physical expert traces, as
+specified in Appendix B.8.
+KnOTS-TIES applies KnOTS alignment before TIES (Stoica et al., 2025; Yadav et al., 2023). It operates on
+the materialized LoRA updates; directly adapted interface tensors use a predeclared fallback whose parameter
+coverage is reported.
+FeatCal. The FeatCal row uses a VLA adaptation of the published feature-calibration objective and forward-
+order procedure, initialized from Model Soups (Gu et al., 2026). For the displayed result, FeatCal starts
+from the average of the 10,000-step experts; the base model remains available for its anchor construction. It
+uses 200 demonstration observations with three independent Gaussian action latents per observation, all at
+flow time τflow = 1, giving 4,441,200 actual regression rows. Demonstration action values are not used; the
+three noise replicas are not three distinct generation stages. TCR uses the same expert bank but two expert
+execution caches and 5,772,800 cumulative rows; its second-pass prior is its own first-pass checkpoint. FeatCal
+pairs features from experts and the model being calibrated using the same records and row indices within its
+own solve. It retains target interpolation, the merged/base anchor, inverse feature-statistic scale weights, and
+its own regularization rule. These are not replaced by TCR’s expert targets or relative-error weights. The
+reported configuration fixes interpolation αFC = 0.3, anchor coefficient ρFC = 2, and regularization λFC = 0.05
+before formal evaluation, without retuning on these outcomes. The port calibrates 418 linear weights across
+47 forward stages using FP64 solves; biases, LayerNorm parameters, and other uncalibrated tensors retain
+their Model Soups values. This adapted parameter scope and initial-noise input convention are not an official
+released π0.5 configuration. Construction accounting includes the initial average, feature collection, calibration,
+and validation search; sharing cached inputs does not erase their collection cost. This comparison evaluates
+complete recipes with a shared expert bank and different calibration budgets. Ablations with a fixed solver
+are still required to isolate execution coverage.
+Ablation implementation and attribution. TCR ablations share a fixed expert bank and prior-centered solver;
+the intervention determines which inputs or calibrated modules may change. We solve ridge regression on
+sampled rows with bias augmentation and a declared regularization schedule. A post-solve safeguard limits
+the weight correction. The replay adapter follows multimodal dependencies, including conditioning keys and
+values and time projections (Appendix A). These choices define our implementation. TCR builds on regression
+and depth replay by sampling across interaction requests and native generation calls, using relative-error
+masses in the first pass and uniform masses in the second.
+18
+
+
+Configurations and grids. We select one global configuration per tunable method on the fixed development
+bank. Task Arithmetic and TIES screen 21 and 69 candidates, respectively, on 40 development episodes
+per candidate. WUDI screens two candidates on 40 episodes each; KnOTS-TIES validates one recipe on
+400, RegMean and RegMean++ use 40 each, and FeatCal runs one fixed 40-episode development gate. For
+KnOTS-TIES, RegMean, and RegMean++, the evaluated scale, rank, pruning, and regularization settings
+are recorded where applicable. Each search grid and interface fallback is fixed before final evaluation. The
+methods have different hyperparameters and search sizes. We therefore disclose available validation budgets
+and fixed-default results; selection budgets are not equal. We use descriptive names for local finite-row,
+prior-centered ports and do not label a control as a distinct RegMean++ baseline when its calibration set,
+replay, weighting, and solver are identical to TCR.
+Relation to MergeVLA. The released MergeVLA system trains Qwen2.5-0.5B experts with sparse task masks
+and cross-attention-only action blocks, then selects a stored task mask and action head with a test-time
+router (Fu et al., 2026). Its published Task Arithmetic, TIES, TSV, KnOTS, WUDI, and EMR numbers
+therefore measure merging experts constructed for that system, not post-hoc fusion of our fixed π0.5 experts.
+Its expert construction could complement TCR, but empirical compatibility requires a separate audit of
+masks, heads, and native inference. We do not treat its published system scores as algorithm comparisons on
+our expert bank.
+B.3 Shared Protocol for Calibration Controls
+The component study in Table 3 and the supplementary studies ask different questions. The former replaces
+observation source, generation inputs, or the prefix used to compute features. The cache, budget, and recipe
+studies in Tables 8–11 explain choices within the final two-pass construction. All use the same four 10k-step
+experts, Soup initialization, native inference settings, and full adapted scope unless scope is the named
+intervention.
+References and repetition units. The three component contrasts use the same expert bank, calibration pools,
+and 400-episode repeat selections as the displayed Full recipe. Each configuration has three independently
+constructed models. The full recipe uses 4,441,200 first-pass and 1,331,600 second-pass rows. Removing
+intermediate calls reduces the variant’s first-pass rows to 1,480,400; the remaining per-call sampling rule is
+unchanged.
+For the supplementary cache, budget, and recipe matrices, A→B is one shared reference built at the main
+method’s budgets. The supplementary A/B/C caches are newly collected execution episodes, not the original
+caches used to construct the three main-table TCR models; the expert weights and collection protocol are
+unchanged. The A parent and A→B child are reused wherever specified, instead of fitting or selecting a new
+reference for each row. In particular, A→A, A→B, and A→C branch from the identical A checkpoint, so their
+second-pass cache comparisons do not change the first-pass model. These supplementary comparisons use
+one construction per configuration and a fixed evaluation seed on the same 400 episodes, reporting success
+without a cross-seed standard deviation; their references are not the main-table three-repeat mean. Calibration
+episodes, held-out requests, and evaluation resets are separated by their recorded state identities.
+Inputs and numerical controls. Caches have the same task allocation and request-sampling rule; fresh caches
+use different episodes, not only different generation noise. Requests are selected without conditioning on
+success. The demonstration replacement changes observations, proprioception, and instructions, but still uses
+the frozen experts’ native generation. It does not substitute demonstration actions for intermediate states or
+regression targets. Generation and prefix controls share the raw requests with Full. An early-request control
+retains the request count; episodes with insufficient distinct requests are not padded with duplicates.
+Every variant records per-module and per-expert row counts. The named intervention determines whether
+rows, requests, or scope can change; other quotas remain fixed. Matched-budget studies do not duplicate
+rows to meet a quota. The reference’s numerical ridge map is reused for each paired intervention rather
+than recomputed from a changed Gram scale. The first-pass relative-error rule is unchanged except in the
+uniform-weight control; its realized masses can nevertheless change with inputs. Second and later passes
+use uniform masses and the designated parent’s weights as their fixed prior. Precision, module order, bias
+19
+
+
+treatment, and the correction safeguard are held fixed. Changes to scope reduce total work and are not
+interpreted as equal-compute comparisons.
+Measurements. Closed-loop evaluation uses the same tasks and reset selection within each contrast. Matching
+seeds does not imply identical generation-noise streams after policies visit different states. We report per-suite
+and aggregate success, paired episode wins and losses, and task-cluster uncertainty where available. Action
+metrics use the common held-out bank defined below, not training residuals. Construction records include
+actual rows and, where available, collection and solving time and peak memory. No cache or configuration is
+selected by its final evaluation score.
+Held-out action agreement. These measurements reuse the checkpoints from each comparison; they are not an
+additional model-selection experiment. Every checkpoint is measured on the same held-out request bank,
+and construction-level scores are aggregated only within their declared comparison. These request-level
+measurements are separate from the 1,200 closed-loop episodes and do not require rerunning Full’s success
+evaluations. The common bank contains two expert episodes per task and five requests at fixed trajectory-time
+quantiles per episode, giving 400 requests over 40 tasks. Initial-state content hashes are checked against
+the calibration and success-evaluation banks; selection does not condition on success or model disagreement.
+Episode, request, input, and actual initial-noise identities are retained for each measurement. Each merged
+policy and the corresponding task expert receives the same request and exact initial generation noise, but
+generates its own intermediate states using the native sampler and execution horizon. We compare only the
+action slots that would actually be executed, not unused future predictions, padded coordinates, or actions at
+the same time index of independently diverging rollouts.
+Let a(m)
+t,r
+and aE
+t,r be the continuous action vectors for method m and task t’s assigned expert πi(t) on request
+r. Use the same fixed coordinate scaling Sa for all arms, derived from the expert bank’s training-data action
+statistics, never estimated separately from each evaluated model. The physical-to-normalized coordinate
+mapping, scale floor, action mask, and gripper indices are frozen in the measurement manifest. With Dt,r
+valid continuous coordinates and Nt held-out requests for task t ∈T , report the task-macro average
+MSE(m) =
+1
+|T |
+X
+t∈T
+1
+Nt
+Nt
+X
+r=1
+∥Sa(a(m)
+t,r −aE
+t,r)∥2
+2
+Dt,r
+.
+(12)
+Discrete gripper outputs are excluded from this continuous-action metric. Cosine similarity uses the same
+scaled continuous action vectors, with no model-specific recentering. Pairs with either norm below a fixed
+threshold are excluded from cosine only; report their count and coverage for every arm rather than assigning
+artificial agreement.
+All requests remain in MSE, including near-zero actions.
+For the completed π0.5
+measurements, normalization files are identical across teachers and candidates. We use normalized outputs
+with Sa = I, the first ten actions, six continuous coordinates, and a cosine norm threshold of 10−12. The
+three final-call checkpoints yield action MSE 0.0516 ± 0.0014 and cosine similarity 0.8571 ± 0.0022; the three
+expert-prefix checkpoints yield 0.0655 ± 0.0008 and 0.8302 ± 0.0018, respectively. All 400 requests have valid
+cosine norms for each of these six checkpoints, so no requests are excluded. The reported standard deviations
+are across the three checkpoint-level task-macro scores, not across individual requests. Each future checkpoint
+should pass the same normalization and native-generation checks before joining that comparison.
+Reduced action MSE does not guarantee improved closed-loop success.
+B.4 Continued-Training Protocol
+This section details the protocol for Table 5. The common base, Model Soups, RegMean++, FeatCal, and
+TCR receive the same joint training data, task-sampling ratios, data order, optimizer, learning rate, schedule,
+and batch size. Optimizer states are reset and checkpoints are evaluated on a shared grid B that includes
+zero and B. We rerun all initializations in a common training environment and evaluate them on a shared
+fixed checkpoint grid. We report fixed-update scores and, separately, the best observed checkpoint on this
+prespecified grid as a convergence diagnostic. The common base is the shared initialization after 200 LIBERO
+adaptation steps, not an untouched official pretrained checkpoint. All initializations use one checkpoint fixed
+before continued training. Each initialization is reevaluated at step zero under the continued-training protocol
+20
+
+
+Table 7 Per-suite change after source multi-task training with π0.5. For initialization m and suite g, each cell reports
+Sm,g(0) →Sm,g(B) and the signed change in percentage points, where Sm,g(u) is suite success after u updates.
+Negative changes indicate forgetting; positive changes indicate improvement. All arms share budget B.
+Initialization
+Spatial
+Object
+Goal
+Long
+Common base
+0 →92 (+92)
+1 →100 (+99)
+0 →93 (+93)
+0 →91 (+91)
+Model Soups
+70 →91 (+21)
+60 →100 (+40)
+49 →94 (+45)
+11 →96 (+85)
+RegMean++
+76 →94 (+18)
+85 →100 (+15)
+52 →94 (+42)
+22 →91 (+69)
+FeatCal
+80 →94 (+14)
+88 →99 (+11)
+55 →96 (+41)
+39 →92 (+53)
+TCR
+88 →97 (+9)
+96 →99 (+3)
+72 →97 (+25)
+59 →94 (+35)
+0
+2000
+4000
+6000
+8000
+10000
+Training updates
+0
+25
+50
+75
+100
+Success (%)
+3000
+5000
+7500
+10000
+88
+92
+96
+99
+Base
+Soup
+RegMean++
+FeatCal
+TCR
+Figure 3 Further training from different initializations on the same LIBERO source tasks, through 10,000 updates.
+Each point averages success across four suites over 400 episodes; the inset enlarges the 3,000–10,000-update phase.
+rather than copying its historical main-table score. The original comparison uses evaluation seed 274001,
+B = 5,000 optimizer updates, and the grid of zero through 5,000 in 500-update increments, with 400 episodes
+per checkpoint. Continued training was extended to 10,000 updates, with the same 400-episode evaluation
+size at each additional checkpoint; Table 5 includes the 10,000-update score and best observed intermediate
+checkpoint as convergence diagnostics. It uses rank-64 LoRA with scale parameter 64 and directly trains the
+action/time interfaces, with an initial learning rate of 3 × 10−4, 500 warmup updates, and final learning rate
+2.5 × 10−6. The training configuration specifies a global batch size of 128.
+For initialization m, let Sm(u) be success in percent after u training updates. The learning-curve summary is
+nAUCm = 1
+B
+Z B
+0
+Sm(u) du.
+(13)
+The integral uses the trapezoidal rule on the common evaluation grid, with success expressed in percent;
+nAUC is therefore also in percent. We compute the reported nAUC over the original 0–5,000-update window
+directly from the recorded checkpoint scores, without selecting the best intermediate checkpoint. Table 7
+reports initial and 5,000-update success per suite to expose recovery and forgetting over the original window.
+This measures practical utility as an initialization, not optimization difficulty after controlling for initial
+quality or end-to-end training cost.
+B.5 Cross-Benchmark Protocol
+The reported benchmark comparisons use π0.5 on LIBERO-PRO and RoboTwin 2.0. The PRO policies
+use the same four 10k-step LIBERO experts or their frozen mergers; archived 15k expert results are not
+substituted. No model is trained, recalibrated, or selected on PRO. The retained PRO comparison includes
+21
+
+
+Model Soups, TIES, RegMean++, and FeatCal. All four mergers, TCR, and the preassigned expert reference
+have complete matched 10k first-repeat evaluations. These benchmarks differ in expert count, embodiment,
+and task difficulty; their scores do not isolate any one of those factors.
+Our RoboTwin 2.0 evaluation uses a 30-task subset of its official 50-task list on Aloha-AgileX, partitioned
+into three ten-task expert groups. Demonstration counts, evaluation conditions, trial counts, and simulator
+and adapter revisions are fixed before the benchmark runs. Each main-table column refers to one specified
+evaluation setting. The expert reference executes the preassigned specialist on each task, rather than choosing
+an expert by test success. Image decoding, RGB ordering, and both arms’ state/action dimensions are checked
+against the native evaluator. Training demonstrations, calibration traces, development states, and final resets
+have separate roles. Public generalist checkpoints do not substitute for independently trained task-group
+experts.
+B.6 LIBERO-PRO Aggregation
+Our PRO evaluation covers position, object, language, and changed-goal perturbations. For each condition,
+success is macro-averaged over the 40 evaluated tasks. The PRO Average weights all four conditions equally,
+including Task and excluding clean LIBERO, using the same task manifest and denominators for all methods.
+We report the fixed first-repeat score without a cross-repeat standard deviation, as specified in Appendix D.3.
+Per-condition results remain visible because changed-goal performance differs from same-task robustness.
+B.7 Benchmark-Specific Expert Groups and Evaluation Stages
+The benchmark study tests frozen-policy robustness on LIBERO-PRO and skill retention after merging a
+separately trained RoboTwin expert bank. RoboTwin adds bimanual manipulation. Neither extension requires
+an unseen-task or composition claim. Expert partitions, source tasks, and evaluation conditions are fixed
+before training, without using comparative merger success. Negative results remain part of the evaluation.
+Continued training is studied on LIBERO. The evaluated task lists and expert assignments are recorded
+separately for each benchmark.
+LIBEROandLIBERO-PRO. The four LIBERO suites define four experts of ten tasks each. PRO reuses their frozen
+merged checkpoints and normalization/configuration without additional training, merging, trace collection for
+calibration, or hyperparameter selection (Zhou et al., 2026). We record checkpoint hashes for the retained
+mergers. Our π0.5 study reports position, object, language, and changed-goal perturbations individually
+and as an equally weighted four-condition average. This aggregate includes changed-goal performance, not
+only same-task robustness; clean LIBERO results are excluded and remain in Table 1. Independent runtime
+isolation prevents PRO’s task registrations from modifying the clean LIBERO evaluator.
+RoboTwin groups. RoboTwin does not supply LIBERO-style expert suites. Our study uses the selected
+Coordination, Receptacle, and Precision groups, with task assignments recorded in the expert-bank manifest.
+This subset is not a full 50-task benchmark result. All merging methods receive the same source experts and
+use the same task list and evaluation conditions. Equal task and demonstration counts do not imply equal
+frame counts, difficulty, or training compute; these quantities are recorded for each expert group.
+B.8 Real-Robot Protocol Details
+The hardware study evaluates π0.5 on a PiperX robot, using specialists fine-tuned on their respective tasks
+from the same base checkpoint. All newly introduced interfaces share their initialization before fine-tuning;
+camera processing, action representation, control rate, and normalization conventions remain compatible
+across specialists. Each merged checkpoint is evaluated under task instructions, without an expert router or
+post-merge training. This experiment measures source-task retention without post-merge training.
+The comparison includes each task’s corresponding specialist as an empirical reference, Model Soups, TIES,
+RegMean++, FeatCal, and TCR (Table 2). Every merger receives the same frozen expert bank. TIES supplies
+a sign-resolved, sparsified parameter-space baseline on the same materialized expert deltas (Yadav et al.,
+2023). Its retained density and task-vector scale are fixed using development data, with the selection budget
+22
+
+
+disclosed and no tuning on final hardware trials. This is a TIES merger under the common-expert protocol,
+not a reproduction of the native MergeVLA system with its distinct expert construction and deployment
+setting (Fu et al., 2026). Calibration inputs for the hardware study are collected from physical executions of
+the frozen specialists. These real-robot expert rollouts, rather than demonstration observations or simulator
+trajectories, are the calibration source for RegMean++, FeatCal, and TCR. Regression methods share the
+recorded observation source and native input-generation convention; method-specific pass counts and realized
+row budgets are recorded separately. RegMean++ uses the explicitly documented stabilized VLA adaptation,
+with one sequential pass and equal expert masses; it is not the two-pass uniform-weight TCR ablation or
+a claim of an unmodified original solver. FeatCal starts from the uniform expert mean and computes its
+own forward-order feature statistics and calibration updates; it is not implemented by relabeling TCR or
+reusing TCR-specific weighting. Solver, regularization, and replay differences are documented, so the hardware
+comparison is not interpreted as a pure weighting effect. Calibration collection and development resets are
+separate from final evaluation resets. Task 1 is plate placement and Task 2 is stacking, as identified in Table 2.
+Offline action agreement. Table 2 additionally reports overall action RMSE against the corresponding frozen
+specialist on recorded observations for stacking and plate placement. The merged policy and reference expert
+receive identical observations and initial generation noise. For each task, let Nreq denote the number of
+recorded requests, H = 16 the predicted action horizon, and Da = 7 the action dimension (six joint coordinates
+and one gripper coordinate). The scalars ˆar,h,p and aE
+r,h,p denote merged and expert predictions at request r,
+horizon step h, and coordinate p. We pool squared errors over requests, future steps, and action coordinates
+before taking the square root:
+RMSEexpert =
+v
+u
+u
+t
+1
+NreqHDa
+Nreq
+X
+r=1
+H
+X
+h=1
+Da
+X
+p=1
+
+ˆar,h,p −aE
+r,h,p
+2
+.
+(14)
+This is not the mean of per-request RMSE values, and it covers the predicted action chunk rather than only
+the executed portion. The reference is the expert’s prediction, not an action label from the training dataset;
+errors against recorded training labels measure a different quantity and are not included in this table. Lower
+action RMSE indicates closer numerical agreement on the recorded inputs, not a guarantee of successful
+closed-loop execution. Unlike the simulation diagnostic, this hardware metric includes the gripper and all 16
+predicted steps; the simulation metric uses normalized MSE on six continuous coordinates over ten executed
+steps. Their numerical magnitudes are not directly comparable.
+Trial budget. The reported comparison contains 20 trials per method per task, for 40 trials per method. Each
+task attempt has a maximum execution time of 60 s for every method, including the expert reference; failure to
+complete the task within this limit counts as a failed trial. The five merged policies and the expert reference
+account for 240 reported trials in total. The expert-reference row evaluates only the corresponding specialist
+on each task, for 20 trials per specialist and 40 reference trials in total; specialists are not evaluated on the
+other task.
+Reporting. We report per-task success percentages from 20 trials and their equally weighted average. These
+trials are not independent training or merging repeats. The main table reports full-task autonomous success;
+any partial-progress scores are reported separately under a predefined rubric. Timeouts, human interventions,
+and safety stops are logged; intervention-assisted completion is not counted as autonomous success. Policy-
+induced timeouts, interventions, and safety stops count as failures, not technical-invalid exclusions.
+C Calibration Analysis
+These studies address calibration passes and cache reuse, row budgets, and other choices in the final two-pass
+recipe.
+C.1 Calibration Passes and Fresh Expert Data
+Does a second pass help because it repeats regression, or because it uses another set of expert execution
+inputs? We separate these questions from the three component replacements in the main text. Let A, B, and
+23
+
+
+Table 8 Calibration passes and cache reuse. A, B, and C are distinct expert execution caches; each arrow is one pass.
+All rows use the same 400 evaluation episodes. A→B is the shared reference for the supplementary recipe and budget
+studies.
+Calibration
+Purpose
+Success (%) ↑
+A
+One pass
+64.75
+A→A
+Repeat the first cache
+72.75
+A→B
+Two-pass reference with fresh data
+75.50
+A→C
+Check a second fresh cache
+78.50
+A→B→B
+Third pass, reuse B
+72.00
+A→B→C
+Third pass, fresh C
+79.25
+C denote expert execution caches from different episodes, collected with the same task allocation and sampling
+procedure. An arrow denotes one calibration pass, not an environment rollout. The two-pass reference is
+A→B, using the main recipe’s first-pass budget R1 = 4,441,200 and second-pass budget R2 = 1,331,600.
+Reference model. The main TCR model also uses two-pass A→B calibration; the letters denote the roles of
+the caches, not identical data across studies. For these supplementary controls, we collect fresh A, B, and C
+caches from the same frozen expert bank and rebuild a shared first-pass A checkpoint and its A→B reference.
+This reference achieves 75.50% (302/400) and is reused in Tables 8–11. The main result, 77.83 ± 2.52%,
+instead summarizes three main-experiment evaluation runs. The matching and repetition protocol is detailed
+in Appendix B.3.
+Table 8 groups the comparisons by question. A, A→A, A→B, and A→C share the same first-pass checkpoint.
+A→B→B and A→B→C share the same two-pass checkpoint. All second and third passes use uniform
+expert masses, the same row quotas, and the numerical ridge map fixed by their first-pass reference. They
+recompute activations through their own merged prefixes; reusing a raw cache does not mean reusing unchanged
+activations. These comparisons use the shared evaluation selection and repetition protocol in Appendix B.3.
+The comparisons distinguish three effects. First, A→A improves over A from 259/400 (64.75%) to 291/400
+(72.75%): fresh episodes are not required for all of the second-pass gain. This refinement also changes the
+prior, recomputed features, and weighting relative to the first pass, so it is not simply solving an unchanged
+regression twice. Second, replacing the second-pass cache with B or C reaches 302/400 (75.50%) and 314/400
+(78.50%), 2.75 and 5.75 points above A→A from the same parent checkpoint. Fresh execution inputs thus
+add a benefit beyond refinement on reused observations in these comparisons. Third, more passes are not
+monotonically better: A→B→B drops to 288/400 (72.00%), whereas A→B→C reaches 317/400 (79.25%).
+This pattern is consistent with repeated fitting becoming too specific to a finite cache, but does not establish
+overfitting as the cause; cache difficulty and representation changes remain possible explanations. These fixed
+single-seed comparisons support separating cache coverage from pass count rather than treating an extra pass
+as an automatic improvement.
+Number of calibration passes. To examine the pass count beyond the two-pass recipe, we run a separate
+calibration chain with fresh caches A–E collected from the same frozen experts and evaluate every checkpoint
+on 1,200 episodes (40 tasks × 30 initial states). Figure 4 summarizes the chain. With a fresh cache in every
+pass, success rises from 793/1,200 (66.08%) after one pass to 906/1,200 (75.50%) after two and 964/1,200
+(80.33%) after three, and then remains at 80.25% and 80.42% after four and five passes. Reusing cache B in
+passes 3–5 instead gives 74.92%, 73.83%, and 74.00%, although the in-sample regression error on B keeps
+decreasing (from 0.240 to 0.144). A single pass on the pooled cache A∪B with the same total rows reaches
+73.50%, compared with 75.50% for sequential A→B. The regression error of the pass-k model on the next
+fresh cache, normalized to pass 1, decreases from 1.000 to 0.578, 0.522, and 0.514. Because this chain uses
+different caches and a larger evaluation set than Table 8, we compare only trends across the two studies. Both
+show that later passes help mainly when they add new input coverage; in this chain, the gain saturates after
+the third pass. The main recipe keeps two passes as a trade-off between success and construction cost.
+Sequential prior updates. In one dimension, a pass moves a weight from its prior toward the experts’ target
+and leaves a fraction λ/(a + λ) of the prior’s error, where a measures how strongly the cache constrains that
+24
+
+
+1
+2
+3
+4
+5
+Calibration pass
+65
+70
+75
+80
+Success (%)
+66.08
+73.50
+75.50
+80.33
+80.42
+74.00
+(a) Closed-loop success
+Fresh cache each pass
+Reuse cache B (passes 3–5)
+One pass on A∪B
+1
+2
+3
+4
+Calibration pass
+0.4
+0.6
+0.8
+1.0
+Normalized regression error
+1.000
+0.578
+0.522
+0.514
+(b) Fresh caches: held-out
+Model, ̄q = 0.46
+Measured
+2
+3
+4
+5
+Calibration pass
+0.10
+0.15
+0.20
+0.25
+0.240
+0.181
+0.157
+0.144
+(c) Reused cache B: in-sample
+Model, r = 0.77
+Measured
+Figure 4 Calibration-pass ablation on a separate calibration chain (1,200 episodes per point; 40 tasks × 30 initial
+states). (a) Success when every pass uses a fresh expert cache, when passes 3–5 reuse cache B, and for a single pass on
+the pooled cache A∪B. (b) Regression error of the pass-k model on the next fresh cache, normalized to pass 1, with the
+contraction model derived in this subsection (¯q fixed from consecutive-update cosines). (c) In-sample regression error
+on cache B when it is reused, with the deterministic contraction model (r fixed from weight-update norms). Both error
+series share the same normalization. The chain is independent of Table 8; only trends are compared.
+direction; the matrix form below applies this along each eigendirection. For one module, pass k of Eq. (6) is a
+prior-centered (proximal) update,
+Wk = (Bk + λWk−1)(Γk + λI)−1,
+Bk =
+X
+i
+WiΓi,k,
+(15)
+where Γi,k and Γk = P
+i Γi,k are computed from the cache and merged-prefix activations of pass k. For this
+ridge update, before the post-solve safeguard of Eq. (11), and any fixed reference W∗, the error Ek = Wk −W∗
+satisfies exactly
+Ek = Ek−1Qk + Rk,
+Qk = λ(Γk + λI)−1,
+Rk = (Bk −W∗Γk)(Γk + λI)−1.
+(16)
+Qk contracts the error inherited from the prior, and Rk is the residual of fitting the experts on the current
+cache. Consider a simplified model with fixed features, a common target satisfying Bk = W∗Γk (so Rk = 0),
+simultaneously diagonalizable ΓA and ΓB, and the same λ in both settings. A single pass on the pooled caches
+uses ΓA + ΓB and multiplies the initial error by λ(ΓA + ΓB + λI)−1, whereas two sequential passes multiply
+it by QAQB. Along a shared eigendirection with eigenvalues a, b > 0, the contraction factors are
+qjoint =
+λ
+a + b + λ,
+qseq =
+λ2
+(a + λ)(b + λ).
+(17)
+Since (a + λ)(b + λ) = λ(a + b + λ) + ab > λ(a + b + λ), we have qseq < qjoint: sequentially updating the prior
+removes more of the initial error than one pooled pass on the same examples. The model omits merged-prefix
+recomputation, the change of weighting between passes, and the residuals Rk caused by conflicting experts, so
+it explains the direction of the pooled-versus-sequential comparison rather than its magnitude.
+Multiple passes. Unrolling Eq. (16) over K passes gives
+EK = E0
+K
+Y
+k=1
+Qk +
+K
+X
+j=1
+Rj
+K
+Y
+k=j+1
+Qk.
+(18)
+In the simplified model, pooling K caches into one pass multiplies the initial error by λ/(λ + P
+k ak) along
+a shared eigendirection, whereas K sequential passes multiply it by Q
+k λ/(λ + ak). Since Q
+k(1 + ak/λ) >
+1 + P
+k ak/λ for K ≥2, sequential passes contract the initial error more for any number of caches. The
+residual term separates the two chains in Figure 4. With a fresh cache in every pass, Rj changes from cache
+25
+
+
+Table 9 Row-budget comparisons. R1 = 4,441,200 and R2 = 1,331,600 are the reference pass budgets. Fractions denote
+target allocations; actual per-module counts are recorded. A→B reuses the reference from Table 8, not a separate
+evaluation. All rows use the same 400 evaluation episodes. A dash indicates that the second pass does not apply.
+Configuration
+First-pass rows
+Second-pass rows
+Success (%) ↑
+A→B, fewer rows
+R1
+0.5R2
+69.00
+A→B, reference
+R1
+R2
+75.50
+A→B, more rows
+R1
+1.5R2
+77.75
+One pass on A∪B
+R1 + R2
+—
+74.25
+One pass on A∪B∪C
+R1 + 2R2
+—
+75.00
+to cache. Treating it as a fixed bias plus zero-mean cache noise and summarizing the contraction by one
+effective rate ¯q, the error follows a first-order autoregression: the inherited error decays as ¯q k, the cache
+noise keeps a nonzero floor, and the expected held-out error approximately takes the form b + c ¯q 2(k−1). The
+same model predicts a stationary cosine of −(1 −¯q)/2 between consecutive updates; the measured cosines
+between consecutive action updates, −0.28 and −0.26, give ¯q ≈0.46. With ¯q fixed at this value and only b
+and c fitted, the model reproduces the held-out errors to within 0.023 (Figure 4b), comparable to the 2%
+difference observed when one model is evaluated on different fresh caches. When cache B is reused, only the
+merged-prefix features change between passes, and consecutive weight updates stay aligned (cosine 0.74–0.89),
+so we treat Qk and Rk as fixed. The iterates then converge to the solution of WΓB = BB, the unregularized
+least-squares fit of cache B: each further pass weakens the pull toward the prior in the directions that B covers.
+The in-sample error decays at the rate of the weight updates, which shrink by a factor of about r = 0.77 per
+pass; with r fixed, the model reproduces the in-sample errors to within 0.007 (Figure 4c), while success does
+not improve. Both rates summarize a multi-directional contraction by a single number, and each curve has
+two fitted parameters, so the agreement shows that the measurements are consistent with this account rather
+than testing it.
+C.2 Calibration Budget
+How many regression rows are needed, and is the two-pass recipe preferable to using its row budget in one
+pass? We use the same A→B reference as the cache study, rather than constructing another reference for each
+question. Table 9 varies the second-pass row budget while holding its parent checkpoint, cache B, request
+coverage, expert masses, and numerical ridge fixed. The smaller and larger settings use nested row subsets
+with target budgets of 0.5R2 and 1.5R2; integer rounding and small-module capacity are recorded per module.
+Additional requests and duplicated rows are not used to meet a target.
+The completed union control uses A and B in a single pass from Soup, with total row budget R1 + R2. It
+retains the single-pass relative-error weighting rule. This compares the full methods, not just the number
+of passes: the two-pass version also changes its prior, the features used by later blocks, and the weighting
+rule. Equal row totals do not imply equal computation; we have not measured the time needed to build
+these controls.
+The smaller and larger second-pass budgets achieve 276/400 (69.00%) and 311/400 (77.75%),
+respectively, compared with 302/400 (75.50%) for the reference budget. Increasing the budget by 0.5R2 gains
+6.50 points below the reference budget and 2.25 above it, suggesting diminishing returns over the tested
+range rather than a linear benefit from more rows. The one-pass A∪B recipe reaches 297/400 (74.25%), 1.25
+percentage points below the two-pass reference with the same nominal row budget in this fixed single-seed
+comparison. A further control pools A, B, and C for a single pass from Soup with R1 + 2R2 = 7,104,400 rows,
+matching the cumulative budget of A→B→C. It retains the union control’s relative-error weighting and fixed
+numerical ridge and achieves 300/400 (75.00%) on the same evaluation episodes, compared with 317/400
+(79.25%) for the three-pass recipe. This 4.25-point difference favors sequential calibration over pooling at
+matched row budgets; it does not isolate pass count from changes in the prior, prefix features, or weighting
+rule.
+Generation-stage coverage at matched row budgets. The component ablation removes intermediate generator
+calls while also reducing the number of regression rows. To separate generation-stage coverage from row count,
+26
+
+
+Table 10 Generation-stage calibration at matched regression-row budgets on LIBERO. Budgets count effective rows
+across both passes. Success is reported as mean ± sample standard deviation over three independently calibrated
+builds, each evaluated on 1,200 episodes. Gain is the difference in mean success, in percentage points.
+Total rows
+Multi-call (%)
+Final-call-only (%)
+Gain (pp)
+2.66M
+77.44 ± 1.50
+74.11 ± 1.77
++3.33
+5.77M
+79.11 ± 2.37
+74.75 ± 0.74
++4.36
+Table 11 Supplementary choices within the two-pass TCR recipe. All rows use the matching A→B reference from
+Table 8 and the same 400 episodes. Each variant changes its named rule; scope restrictions reduce the total regression
+budget.
+Configuration
+Change from reference
+Success (%) ↑
+Full
+None; shared A→B reference
+75.50
+Early requests only
+Earliest requests, unchanged request count
+68.00
+Uniform first-pass weights
+Equal expert masses also in pass one
+72.25
+Action modules only
+Other adapted parameters remain at Soup
+52.25
+Conditioning + action
+Other adapted parameters remain at Soup
+69.25
+we compare multi-call and final-call-only calibration at two matched budgets: 2.66M and 5.77M effective
+regression rows across two passes. Within each budget, the two variants use the same expert execution
+requests and total row count, while changing how calibration inputs are sampled from the action-generation
+process.
+This separate study uses three independently calibrated builds per configuration, with different calibration
+seeds. Each build is evaluated on 1,200 episodes from an independent LIBERO reset bank (40 tasks with 30
+resets per task). Within each budget, the two variants are paired by calibration seed and share the expert
+execution requests. At the full budget, final-call-only calibration uses three independent initial-noise samples
+per fixed expert request to match the row count, without collecting additional execution states or retaining
+intermediate calls in either pass.
+Table 10 shows that multi-call calibration improves mean success by 3.33 and 4.36 percentage points at the
+two budgets. All six paired build comparisons favor multi-call calibration, with gains ranging from 2.83 to
+6.08 percentage points. These results support the value of allocating calibration samples across generation
+stages even when the execution requests and regression-row budget are held fixed.
+C.3 Other Choices in the Final Recipe
+Table 11 tests four choices around the same two-pass reference: coverage of execution time, first-pass expert
+weighting, and two restrictions of the calibrated parameter scope. Each row changes only its named rule in the
+construction procedure. The early-request variant keeps the request count but uses the earliest eligible requests
+in each episode. The uniform variant changes only the first pass, since the second pass is already uniform.
+Both scope variants leave uncalibrated adapted parameters at the expert mean and replay through their own
+partially calibrated policy. They retain Full’s row quotas and numerical ridge for the modules that remain in
+scope; total rows and cost therefore decrease with scope. All comparisons use the same evaluation episodes
+as their matching reference, following Appendix B.3. The one-pass control is A in Table 8, not a duplicate
+experiment here.
+Restricting observations to early requests reduces success from the matching Full’s 75.50%
+to 272/400 (68.00%), despite preserving the request count. This complements the main observation-source
+comparison: using rollout data alone is not sufficient if sampling neglects later execution states. Uniform
+first-pass weights yield 289/400 (72.25%), a 3.25-point decrease, supporting the weighting choice within this
+supplementary reference rather than identifying it as the source of the main method’s gain. Restricting
+calibration to action modules yields 209/400 (52.25%); adding conditioning recovers 17.00 points to 277/400
+(69.25%), with Full a further 6.25 points higher. The tested action-only correction therefore leaves substantial
+skill loss that broader calibration can recover. Because broader scope also increases total regression rows
+and computation, these are recipe comparisons, not equal-budget causal attributions to individual parameter
+27
+
+
+Table 12 Per-suite success (%, mean ± sample standard deviation) for the three component ablations in Table 3, over
+three evaluations of 100 episodes per suite. Bold marks the largest displayed mean in each column.
+Configuration
+Spatial
+Object
+Goal
+Long
+Average
+Full
+80.00±3.00 94.00±2.65 74.00±6.24 63.33±3.21 77.83±2.52
+w/o rollout obs.
+77.67±0.58
+90.00±0.00
+68.33±3.21
+56.00±4.58
+73.00±1.52
+w/o intermediate calls
+79.33±2.08
+91.67±2.52
+70.67±8.02
+51.00±5.29
+73.17±2.31
+w/o merged replay
+81.33±1.53
+85.00±4.36
+58.00±3.61
+33.67±4.73
+64.50±1.52
+Table 13 LIBERO-PRO evaluation of frozen π0.5 LIBERO checkpoints under four perturbation types: position (Pos.),
+object (Obj.), language (Lang.), and changed task goals (Task). Success is reported in %. Average weights the four
+perturbation types equally and excludes clean LIBERO results. No PRO-driven recalibration or selection is permitted.
+Method
+Pos.
+Obj.
+Lang.
+Task
+Average
+Expertsref
+18.00
+75.75
+91.25
+18.00
+50.75
+Model Soups
+17.00
+37.50
+43.25
+17.50
+28.81
+TIES
+20.75
+30.50
+41.25
+16.00
+27.13
+RegMean++
+23.00
+49.00
+58.00
+11.50
+35.38
+FeatCal
+30.50
+56.75
+63.50
+14.75
+41.38
+TCR (ours)
+30.50
+56.50
+75.50
+10.25
+43.19
+groups.
+D Additional Results
+This appendix reports detailed success results, action agreement, cross-benchmark results by task group,
+qualitative executions, and construction and deployment cost.
+D.1 Detailed Success Results
+Table 12 expands all three component comparisons by suite; the matching and construction protocols are
+specified in Appendix B.3. For the observation-source comparison, the main-table Full and the demonstration
+replacement succeed in 934 and 876 of 1,200 episodes, respectively. Full wins 124 paired episodes and loses 66;
+a descriptive task bootstrap (20,000 resamples, seed 274921) gives a 95% interval of [−0.75, 11.00] percentage
+points. The aggregate advantage is therefore not a statistically resolved benefit across the sampled tasks.
+This interval conditions on the constructed checkpoints, rather than estimating variation across independently
+trained expert banks. The generation-input and prefix rows reuse their completed matched evaluations.
+Table 13 separates PRO perturbations; benchmark task groups are reported in Appendix D.3. These are
+breakdowns of the main experiments, not additional method-selection sets.
+D.2 Action Agreement
+Does better task retention accompany closer agreement with the source experts? We measure normalized
+action MSE and cosine on 400 shared held-out expert requests, without rerunning the closed-loop success
+evaluations. Each policy generates its own complete action sequence from the same observation and initial
+noise. Table 14 compares the main methods; Table 3 reports the corresponding action metrics for the
+component study. The measurement definitions and pairing rules are in Appendix B.3. Lower action error is
+a diagnostic, not a guarantee of higher task success.
+Across RegMean, RegMean++, FeatCal, and TCR,
+MSE decreases from 0.0881 to 0.0488 while success increases from 53.67% to 77.83%; cosine follows the same
+ordering. This association is descriptive across the evaluated constructions, not an independently controlled
+effect of action error. It is not a strict ranking rule even within simulation: Soup has lower MSE than Task
+28
+
+
+Table 14 Action agreement for the main LIBERO methods on 400 shared held-out expert requests. Success is copied
+from Table 1; no additional success evaluation is used here. Action metrics use the same request bank.
+Method
+Action MSE ↓
+Action cos ↑
+Success (%) ↑
+Model Soups
+0.1094
+0.7547
+44.83
+Task Arithmetic
+0.1196
+0.7516
+46.00
+TIES-Merging
+0.1169
+0.7452
+44.25
+WUDI-Merging
+0.1218
+0.7427
+46.00
+KnOTS-TIES
+0.0980
+0.7661
+47.50
+RegMean
+0.0881
+0.7899
+53.67
+RegMean++
+0.0773
+0.8080
+58.17
+FeatCal
+0.0678
+0.8285
+68.33
+TCR
+0.0488±0.0011
+0.8620±0.0017
+77.83
+The RegMean row uses the same frozen α = 0.3 checkpoint for action agreement and the success rate copied from Table 1.
+Table 15 Compromise toward the other experts on LIBERO. The index t (Eq. 19) is averaged over 400 owner-expert
+execution states with shared generation noise; t = 0 follows the owner expert and t = 0.75 is the four-expert average.
+All three TCR builds give t = 0.34. Wrong-target selections are counted per 100 closed-loop Goal-suite episodes,
+pooled over three builds. The expert row resamples the owner expert’s generation noise.
+Method
+Compromise index t ↓
+Wrong targets per 100 episodes ↓
+Owner expert
+0.01
+0.0
+Model Soups
+0.60
+15.7
+RegMean++
+0.47
+12.7
+FeatCal
+0.37
+5.3
+TCR
+0.34
+0.3
+Arithmetic (0.1094 versus 0.1196), but lower success (44.83% versus 46.00%). The physical plate-placement
+reversal in Section 4.2 provides another counterexample; hardware RMSE and simulation MSE use different
+action representations and should not be compared numerically across domains. These observations motivate
+reporting functional fidelity alongside, rather than instead of, closed-loop success.
+Compromise toward other experts. Action error does not show whether a merged action drifts toward the
+behavior of the other experts. We therefore project the deviation of the merged action from the owner expert,
+the specialist for the current task, onto the direction of the other experts’ mean action:
+t = (amerge −aowner)⊤(¯aother −aowner)
+∥¯aother −aowner∥2
+2
+,
+¯aother = 1
+3
+X
+j̸=owner
+aj.
+(19)
+Here t = 0 indicates no shift toward the other experts, and t = 0.75 corresponds to the equally weighted
+average of the four expert actions. We evaluate t on 400 states drawn from the owner experts’ own executions,
+100 per suite, with the same generation noise for all policies. Table 15 reports t together with wrong-target
+selections in closed-loop Goal-suite evaluation (100 episodes for each of the five policies and three builds,
+1,500 episodes in total); an episode counts as a wrong-target selection when it completes another Goal task or
+moves only objects not named in the instruction. On the 308 steps where the owner expert and the other
+experts command opposite gripper directions, TCR produces no intermediate gripper value. The remaining
+TCR failures on the Goal suite involve the instructed object and arise from execution.
+Task-resolved action fidelity. Figure 5 expands the held-out comparison across all nine merging methods and
+all 40 tasks. Each cell or point averages the same ten requests for one task; the visualization uses the first
+evaluated policy for each method. The shared color scale exposes task-specific differences that an overall
+average can hide. For example, the Goal-suite MSE is 0.1969 for Model Soups, 0.1031 for FeatCal, 0.1123 for
+RegMean++, and 0.0618 for TCR. The ordering is not uniform: FeatCal has slightly lower Spatial-suite MSE
+29
+
+
+Table 16 Group-level cross-benchmark success with π0.5 (%). LIBERO-PRO groups tasks by their source LIBERO
+suite; RoboTwin uses three preassigned expert groups. The overall score weights source tasks equally.
+(a) LIBERO-PRO
+Method
+Spatial
+Object
+Goal
+Long
+Average ↑
+Expertsref
+54.75
+56.75
+46.75
+44.75
+50.75
+Model Soups
+45.75
+35.25
+30.25
+4.00
+28.81
+TIES
+46.25
+34.50
+19.50
+8.25
+27.13
+RegMean++
+45.00
+52.50
+36.50
+7.50
+35.38
+FeatCal
+56.25
+58.25
+34.00
+17.00
+41.38
+TCR
+55.25
+56.25
+40.00
+21.25
+43.19
+(b) RoboTwin 2.0
+Method
+Coordination
+Receptacle
+Precision
+Average ↑
+Expertsref
+60.00
+56.67
+56.67
+57.78
+Model Soups
+3.33
+20.00
+13.33
+12.22
+TIES
+3.33
+10.00
+5.00
+6.11
+RegMean++
+3.33
+25.00
+11.67
+13.33
+FeatCal
+0.00
+0.00
+0.00
+0.00
+TCR
+5.00
+33.33
+8.33
+15.56
+than TCR (0.0563 versus 0.0569). These observations describe output agreement on expert observations, not
+neuron activation or causal explanations of closed-loop success.
+D.3 Cross-Benchmark Results by Task Group
+The main table reports one task-averaged score per benchmark and method. Table 16 gives the group
+breakdowns, and Table 13 separates PRO perturbation types. Task IDs, group membership, demonstration
+counts, expert assignments, and evaluation conditions accompany the final task list.
+Let sm,k,t be method m’s success percentage on task t in evaluation repeat k. For disjoint task groups Tg
+with T = S
+g Tg, we compute
+Sm,k,g =
+1
+|Tg|
+X
+t∈Tg
+sm,k,t,
+Sm,k =
+1
+|T |
+X
+g
+|Tg|Sm,k,g.
+(20)
+The expert reference substitutes the score of task t’s preassigned specialist for sm,k,t. It is an empirical
+reference, not an upper bound or a single generalist policy. All other method columns use one merged
+checkpoint per repeat across the complete task set.
+The main cross-benchmark tables report one fixed evaluation repeat (the first) for every method, without
+selecting the best-scoring repeat. A supplementary three-run evaluation of the specialists, RegMean++, and
+TCR on RoboTwin is reported below.
+LIBERO-PRO uses evaluation seed 274001 and its frozen perturbation/reset selections: ten episodes on each
+of 40 tasks under each of four perturbation types, totaling 1,600 episodes per method. RoboTwin uses the
+first repeat’s task-specific seed/reset manifests: six episodes on each of 30 tasks, totaling 180 episodes per
+method; a single repeat does not mean using one identical environment seed for all episodes. The expert bank,
+hyperparameters, and corresponding first-repeat checkpoints remain fixed, and methods use paired task resets
+and evaluation seeds. Group and overall scores are computed from this complete repeat only; these results do
+not estimate variation across repeats or expert-training runs.
+30
+
+
+Table 17 Repeated RoboTwin evaluation. Each run evaluates 30 tasks with six episodes per task, for 180 episodes per
+run and 540 per method. All entries are success rates in percent; the final column reports mean ± sample standard
+deviation across the three runs.
+Method
+Run 1
+Run 2
+Run 3
+Mean ± SD
+Specialists
+57.78
+56.11
+56.67
+56.85 ± 0.85
+RegMean++
+13.33
+11.11
+11.67
+12.04 ± 1.16
+TCR
+15.56
+20.56
+16.67
+17.59 ± 2.63
+FeatCal on RoboTwin. The evaluated FeatCal adaptation uses static observations with three noise replicas, all
+at τflow = 1. Its two time-MLP input caches consequently have rank one: the 450 calibration rows repeat
+the same 1024-dimensional time input. The FeatCal update in the unobserved complement is governed
+by its anchor rather than by feature matches at later flow times. Relative to the initial Model Soup, the
+time-conditioning vector changes by 3.28% at τflow = 1 but 90.35% at τflow = 0.6. In the 180 paired RoboTwin
+episodes, FeatCal has a systematic first-action offset relative to Soup and RegMean++, and several failed
+trajectories show absent or delayed task-relevant gripper closure; this behavior is not universal across failures.
+To probe the time path, we restored only the two time-MLP weights from Soup in memory, leaving the
+other 811 state tensors unchanged, and ran native action generation on nine fixed calibration observations
+spanning the three task groups. The mean L2 distance of the first normalized action to its expert fell from
+0.1765 to 0.1052; executed arm-target and gripper-command errors also decreased. This single-factor offline
+intervention shows that time-path drift contributes to action error. The nine observations are not held out,
+and no closed-loop evaluation of this diagnostic variant is used here; neither the intervention nor the trajectory
+inspection establishes that this drift alone caused FeatCal’s 0/180 success.
+Absolute success on LIBERO-PRO. Under the evaluated distribution shifts, the specialists themselves achieve
+50.75% success. TCR achieves 43.19%, retaining approximately 85.1% of specialist performance, the highest
+among the evaluated merging methods.
+Repeated evaluation on RoboTwin. We additionally evaluate the specialists, RegMean++, and TCR in three
+runs each. Each run contains 180 episodes across 30 tasks, giving 540 episodes per method, with task and
+reset assignments matched across methods within each run. Table 17 reports the individual runs and their
+mean and sample standard deviation. These are evaluation repeats, not independent expert-training runs.
+TCR outperforms RegMean++ in all three runs, with a mean gain of 5.56 percentage points computed
+from the unrounded success rates. The lower bound of the task-cluster interval for this difference is zero.
+Although the ordering is consistent across runs, TCR’s mean success of 17.59% remains substantially below
+the specialists’ 56.85%, indicating that substantial skill degradation remains on this benchmark.
+Failure modes on RoboTwin. We further replay 1,246 stored trajectories and classify failures using their physical
+states. In this diagnostic set, TCR has 92 more grasp failures and 79 more contact/precision failures than the
+specialists, compared with 18 more placement failures. Among these categories, the largest increases occur in
+grasping and contact execution, identifying concrete manipulation skills that remain vulnerable after merging.
+Comparing benchmarks. The benchmarks use different task partitions and expert counts. These comparisons
+also change data, embodiment, and difficulty, so they do not establish scaling with expert count.
+Inference latency, memory, and checkpoint size use the shared hardware protocol in Appendix D.5.
+D.4 Qualitative Execution Sequences
+Figures 6 and 7 show selected drawer-opening and basket-placement episodes, comparing TCR, Model Soups,
+TIES, and FeatCal. Within each example, task identity and the initial simulator state are matched across
+methods. Frames are sampled at common recorded-frame indices without aligning task milestones or rescaling
+each policy’s trajectory duration. The examples illustrate differences in execution; the aggregate comparison
+remains Table 1.
+31
+
+
+D.5 Construction and Deployment Cost
+Table 18 reports construction time and sampled peak GPU memory for the reported checkpoints. Expert
+training and validation screening are excluded from merge times; data collection is included where applicable.
+TCR uses 4,441,200 first-pass and 1,331,600 second-pass regression rows, totaling 5,772,800.
+Table 18 π0.5 construction accounting for the main comparison. States counts request-flow inputs; Demo. counts
+supervised states.
+Method
+States
+Rows
+Demo.
+Grad. steps
+Merge (h)
+Peak GiB
+Model Soups
+0
+0
+0
+0
+0.04
+< 0.1
+Task Arithmetic (val.)
+0
+0
+0
+0
+0.09
+0
+TIES-Merging (val.)
+0
+0
+0
+0
+0.25
+0
+WUDI-Merging
+0
+0
+0
+300†
+0.30
+2.4
+KnOTS-TIES
+0
+0
+0
+0
+0.03
+0.9
+RegMean
+200
+2.37M
+0
+0
+0.36
+21.3
+RegMean++
+200
+2.37M
+0
+0
+0.35
+21.3
+FeatCal
+600
+4.44M
+0
+0
+1.55
+20.5
+TCR (ours)
+1,200
+5.77M
+0
+0
+1.03
+32.8
+†WUDI steps are per optimized matrix. TCR timing and peak-memory scope are detailed below.
+Task Arithmetic and TIES construction times profile only their selected checkpoints after screening. Both
+materialize on CPU with CUDA hidden, so peak GPU usage is zero. Model Soups was re-materialized to the
+reported checkpoint in 155.74 seconds, with 5 MiB sampled whole-device usage on an otherwise empty A100.
+RegMean and RegMean++ each select 50 single-flow inputs per expert; FeatCal uses 50 observations with
+three noise replicas per expert, all at flow time t = 1. The regression times cover four source captures and
+solve/export; FeatCal additionally includes input preparation and parallel source capture. Row totals are
+rounded from the construction records.
+TCR’s merge time sums compatible historical stages rather than timing a full build. Its 32.8 GiB peak is
+the process peak of the two-pass build, observed consistently in two independent measurements, one on an
+exclusive GPU and one with per-process sampling on a shared GPU. FeatCal’s peak is measured per process
+and is reached when two source captures run concurrently. TCR’s two-pass build uses more memory than
+FeatCal; its advantage lies in construction time. Other GPU peaks use one-second whole-device sampling.
+Scaling with the number of experts. To measure how construction cost grows with the number of experts, we
+profile a single first pass (pass A) on banks in which experts beyond the four are replicas; this study measures
+cost only and does not evaluate success (Figure 8). The build streams the merged-prefix K/V from host
+memory one layer at a time, since each block reads only its own layer, and solves Eq. (6) in its din × din form,
+whose system size does not grow with the number of rows. Rows grow exactly linearly in the number of
+experts (4.44M to 22.21M for M = 4 to 20). On an exclusive A100-80GB, peak allocated memory follows
+P(M) ≈9.7+2.11M GiB, about 2.11 GiB per additional expert, and a least-squares fit of the build time gives
+T(M) ≈343 + 71.3M s, about 1.2 minutes per additional expert, from 692 s at M = 4 to 1,788 s at M = 20;
+individual increments are not uniform because weight loading and I/O vary between runs. In a separately
+profiled four-expert build of 711 s, the 418 module solves take 178 s, feature capture and merged-prefix replay
+184 s, and loading weights, validating replay references, and writing the 9.35 GB checkpoint about 349 s.
+Deployment. TCR deploys one checkpoint covering all four skill families, whereas the expert bank stores four
+checkpoints of the same architecture. The fused policy retains the expert architecture and native inference
+procedure, without an additional router or ensemble execution. Thus, checkpoint storage is reduced to
+approximately one quarter of the full expert bank; per-request inference cost remains comparable to running
+one expert, with no claimed structural speedup.
+32
+
+
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+Task ID within each suite
+Soup
+Task Arithmetic
+TIES
+WUDI
+KnOTS
+RegMean
+RegMean++
+FeatCal
+TCR
+Spatial
+Object
+Goal
+Long
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+Normalized-action MSE ↓
+Soup
+Task Arithmetic
+TIES
+WUDI
+KnOTS
+RegMean
+RegMean++
+FeatCal
+TCR
+0.00
+0.03
+0.06
+0.09
+0.12
+Normalized-action MSE ↓
+Spatial
+Soup
+Task Arithmetic
+TIES
+WUDI
+KnOTS
+RegMean
+RegMean++
+FeatCal
+TCR
+0.00
+0.02
+0.04
+0.06
+0.08
+Object
+Soup
+Task Arithmetic
+TIES
+WUDI
+KnOTS
+RegMean
+RegMean++
+FeatCal
+TCR
+0.00
+0.15
+0.30
+0.45
+Normalized-action MSE ↓
+Goal
+Soup
+Task Arithmetic
+TIES
+WUDI
+KnOTS
+RegMean
+RegMean++
+FeatCal
+TCR
+0.00
+0.05
+0.10
+0.15
+0.20
+Long
+Figure 5 Task-resolved normalized-action error for nine π0.5 merging methods on the common held-out request bank.
+Top: all 40 task means with one shared color scale (lower is better). Bottom: the ten task means within each suite, with
+suite-specific vertical-axis ranges starting at zero; points retain every task, while boxes summarize their distribution,
+not uncertainty across seeds. Predictions are compared with the assigned expert on identical observations and initial
+noise. Expert self-error is identically zero and is omitted.
+33
+
+
+Frame 0
+Frame 60
+Frame 120
+Frame 210
+Frame 299
+Model Soups
+TIES
+FeatCal
+TCR (ours)
+Figure 6 Skill retention during execution. Four merged policies attempt to open the middle drawer from the same initial
+state. Columns show shared recorded-frame indices 0, 60, 120, 210, and 299. TCR succeeds at its final recorded
+frame 140; that terminal image is held in the 210 and 299 columns, both marked with green checks. Red crosses
+mark FeatCal’s visible wrong-drawer state at 210 and 299 and the terminal failures of Model Soups and TIES at 299.
+Circular insets show both the gripper and drawer handles, preserving their spatial relationship in the same frames.
+These marks identify sampled outcomes, not exact failure-onset times. This selected example illustrates behavior, not
+aggregate success.
+34
+
+
+Frame 0
+Frame 100
+Frame 200
+Frame 300
+Frame 519
+Model Soups
+TIES
+FeatCal
+TCR (ours)
+Figure 7 Place soup and tomato sauce in the basket from a matched initial simulator state. Columns show recorded
+frame indices, not seconds. TCR and FeatCal succeed; Model Soups and TIES fail. Checks mark held terminal frames
+of successful rollouts; crosses mark visible errors at sampled frames, enlarged in circular insets. These selected examples
+illustrate behavior rather than estimate success rates.
+4
+8
+12
+20
+Number of experts M
+0
+500
+1000
+1500
+2000
+Build time (s)
+692
+824
+1,207
+1,788
+(a) Construction time
+Linear fit 343 + 71.3M
+Measured
+4
+8
+12
+20
+Number of experts M
+0
+15
+30
+45
+60
+Peak allocated memory (GiB)
+18.62
+26.12
+34.80
+52.18
+(b) Peak GPU memory
+Linear fit 9.7 + 2.11M
+Measured
+Figure 8 One-pass construction cost versus the number of experts on one A100-80GB. Banks with M > 4 replicate the
+four experts (cost only; success is not evaluated). (a) Build time. (b) Peak allocated GPU memory. Dashed lines are
+least-squares linear fits.
+35
+
+
+E Limits of Embodied Policy Mergeability
+This appendix asks when independently fine-tuned embodied policies can be merged into one set of weights
+without routing while retaining their closed-loop skills. Section E.1 gives a conditional bound for a shared
+linear module, Section E.2 measures retention as the expert set grows, and Section E.3 relates pre- and
+post-merge measurements to retention. All LIBERO results in this appendix use the four π0.5 suite specialists,
+the procedural reset bank of the main evaluation, and three evaluation repeats per model and suite. Retention
+is the merged model’s success count divided by the specialist’s on the same suite and repeat.
+E.1 A Conditional Conflict Bound
+Consider one linear module whose input features are held fixed. Expert i ∈{1, . . . , M} has weights Wi and
+input matrix Xi with ni rows, and Σi = X⊤
+i Xi/ni. A shared weight matrix W has average output-matching
+error
+EM(W) = 1
+M
+M
+X
+i=1
+1
+ni
+Xi(W −Wi)⊤2
+F = 1
+M
+M
+X
+i=1
+tr
+ (W −Wi)Σi(W −Wi)⊤
+.
+Proposition 1 (fixed-feature conflict bound). Suppose there is a positive semidefinite matrix Q and constants
+γ, δ > 0 such that Σi ⪰γQ for every i and ∥(Wi −Wj)Q1/2∥2
+F ≥δ2 for every i̸ = j. Then, for every W,
+EM(W) ≥γδ2
+2
+
+1 −1
+M
+
+.
+(21)
+Proof. Let Zi = WiQ1/2, Y = WQ1/2, and ¯Z =
+1
+M
+P
+i Zi. Since Σi ⪰γQ, each term satisfies tr((W −
+Wi)Σi(W −Wi)⊤) ≥γ∥Y −Zi∥2
+F . The mean minimizes the sum of squared distances, and P
+i ∥Zi −¯Z∥2
+F =
+1
+M
+P
+i<j ∥Zi −Zj∥2
+F . Hence
+EM(W) ≥γ
+M
+X
+i
+∥Y −Zi∥2
+F ≥γ
+M
+X
+i
+∥¯Z −Zi∥2
+F =
+γ
+M 2
+X
+i<j
+∥Zi −Zj∥2
+F ≥
+γ
+M 2 · M(M −1)
+2
+δ2,
+which equals the right-hand side of Eq. (21). □
+Corollary 1 (number of experts within a tolerance). Under the assumptions of Proposition 1, if a shared module
+must satisfy EM(W) ≤ε2 and γδ2 > 2ε2, then M ≤
+
+γδ2/(γδ2 −2ε2)
+
+. This follows by solving Eq. (21) for
+M.
+Remarks. With expert weights ωi ≥0, P
+i ωi = 1, as in Eq. (5), the same argument applied to P
+i ωi tr((W −
+Wi)Σi(W −Wi)⊤) gives the bound γδ2
+2 (1 −P
+i ω2
+i ), which reduces to Eq. (21) for uniform weights. The ridge
+term of the TCR objective is nonnegative, so the bound also applies to the matching part of TCR’s solution.
+The result is conditional: it concerns module-level matching with fixed features, we do not verify that the
+assumed common component Q exists in the trained modules, and it does not bound closed-loop success. It
+states that when experts use commonly activated feature directions differently, no single shared linear map
+can match all of them on those directions.
+E.2 Number of Merged Experts
+We build TCR and Model Soups on all 11 subsets of the four specialists: six pairs, four triples, and the full
+set. All TCR subset builds use the two-pass recipe of the main method with the same settings; the number of
+calibration rows per expert is fixed, so the total grows linearly with the number of experts. Each merged
+model is evaluated on every suite it contains, with 10 tasks × 10 episodes per suite and three repeats, i.e., 300
+episodes per model and suite. For each suite, we average retention over all subsets that contain it, so that the
+result does not depend on one particular ordering of experts.
+Retention decreases by about 7.5 percentage points per added expert, with no abrupt collapse in the tested
+range (Figure 9). The margin over Model Soups grows from 20.1 percentage points with two experts to 29.9
+36
+
+
+2
+3
+4
+Number of merged experts M
+30
+50
+70
+90
+Average retention (%)
+91.2
+83.3
+76.1
+71.1
+53.5
+46.8
+TCR
+Soup
+Figure 9 Average retention over the four LIBERO suites as the number of merged experts grows. Each point averages,
+per suite, all subsets of the four specialists that contain that suite. Per-suite values are in Table 19.
+Table 19 Retention (%) by suite and number of merged experts M, averaged over all subsets containing the suite.
+TCR
+Model Soups
+Suite
+M = 2
+M = 3
+M = 4
+M = 2
+M = 3
+M = 4
+Spatial
+92.0
+86.5
+81.5
+77.8
+72.9
+74.3
+Object
+99.3
+93.3
+89.9
+90.8
+76.0
+54.7
+Goal
+94.6
+80.9
+68.8
+69.2
+45.9
+47.6
+Long
+78.8
+72.6
+64.3
+46.6
+19.0
+10.7
+Average
+91.2
+83.3
+76.1
+71.1
+53.5
+46.8
+and 29.3 with three and four. Difficulty depends mainly on the suite: Object retains 89.9% with four experts,
+whereas Goal and Long drop to 68.8% and 64.3%. On the fixed Spatial→Goal chain evaluated on Spatial
+and Goal (600 episodes per point), TCR reaches 87.2%, 80.5%, and 71.0% for two, three, and four experts;
+FeatCal reaches 76.2%, 80.5%, and 68.2%, so the two methods are tied at three experts.
+Three qualifications apply. First, LIBERO has four suites, so these results do not identify a maximum number
+of mergeable experts beyond four. Second, the four-expert TCR point comes from the same subset study as
+the smaller subsets and is about 4 percentage points below the main-table checkpoint. Third, subsets differ in
+expert composition and total calibration rows, so the decline is an empirical property of the current recipe as
+the expert set grows rather than an effect of expert count alone. The earlier fixed nested-subset study with
+single evaluations is also reported below.
+Comparison with other mergers on nested subsets. We use three fixed nested expert sets: Spatial+Goal, Spatial
++Object+Goal, and Spatial+Object+Goal+Long. The two- and three-expert subset policies are each evaluated
+once on their included suites, using 100 episodes per suite from the fixed first-repeat selection. Model Soups
+achieves 130/200 (65.00%) and 162/300 (54.00%); TCR achieves 173/200 (86.50%) and 259/300 (86.33%).
+TIES achieves 116/200 (58.00%) and 174/300 (58.00%). RegMean++ achieves 158/200 (79.00%) and 213/300
+(71.00%). FeatCal achieves 149/200 (74.50%) and 263/300 (87.67%). The four-expert endpoint reuses the
+main-table comparison over three 400-episode evaluations: Model Soups achieves 538/1,200 (44.83±1.81%),
+TCR achieves 934/1,200 (77.83±2.52%), TIES achieves 531/1,200 (44.25±1.30%), RegMean++ achieves
+698/1,200 (58.17±1.04%), and FeatCal achieves 820/1,200 (68.33±0.76%) (Figure 10).
+TCR leads the
+compared methods at two and four experts, whereas FeatCal is 1.33 percentage points higher at three experts
+(four additional successful episodes). Thus, the margin over direct averaging does not imply a consistent
+advantage over every functional merger as the expert set changes. The four-expert TCR checkpoints and
+number of evaluations therefore differ from the smaller fixed-subset points; the task set also expands with
+expert count. The connected points are descriptive and do not isolate an expert-count effect.
+37
+
+
+2
+3
+4
+Number of experts
+0
+25
+50
+75
+100
+Success (%)
+86.50
+86.33
+77.83
+65.00
+54.00
+44.83
+58.00
+58.00
+44.25
+79.00
+71.00
+58.17
+74.50
+87.67
+68.33
+TCR
+Model Soups
+TIES
+RegMean++
+FeatCal
+Figure 10 Success of TCR, Model Soups, TIES, RegMean++ (with spectral smoothing), and FeatCal for Spatial+Goal
+and Spatial+Object+Goal subsets (one evaluation each; no error bars), followed by the four-expert main-table endpoint
+(mean ± sample standard deviation over three evaluations). The four-expert TCR checkpoints differ from those of the
+smaller subsets. Each evaluation contributes 100 episodes per included suite. Task coverage grows with the expert set;
+this is not a fixed-task scaling comparison.
+E.3 What Characterizes Mergeability
+Pre-merge divergence. For each of the six expert pairs, we compute three pre-merge measures: the action
+divergence between the two specialists on 24 recorded expert-execution requests per suite (mean absolute error
+of the first 10 end-effector position steps in environment units; the same specialist under different noise gives
+about 0.024), the cosine similarity of their task vectors, and their parameter distance. None shows a reliable
+association with pairwise TCR retention: the Spearman correlations are +0.37, +0.14, and −0.09, respectively
+(+0.09 for the cosine restricted to the action expert). Object–Goal has the largest action divergence (0.287)
+but the highest retention (97.8%), and all task-vector cosines lie in a narrow range (0.051–0.063). With six
+pairs, these results show only the absence of an observed predictive relation (Figure 11a). Representations
+built from how models respond to shared inputs, such as the attribution-based embeddings of ABLE for
+language models (Wang et al., 2026), offer another way to relate models; whether such measures predict the
+mergeability of robot policies remains untested.
+Post-merge fidelity. We apply the same offline protocol to the merged models, measuring each merged model’s
+action deviation from the suite specialist on that specialist’s execution requests. The analysis covers 79
+checkpoint–suite points from 30 merged checkpoints: all 11 TCR subsets, 10 Model Soups subsets, and the
+three Spatial→Goal subsets of FeatCal, RegMean++, and TIES. The deviation is strongly associated with
+retention (Figure 11b): ρ = −0.78 over all points and −0.83 within suites. The association is not specific
+to TCR or Model Soups; for FeatCal, RegMean++, and TIES together, ρ = −0.80. On the Spatial→Goal
+chain, the five methods have the same ordering by mean deviation as by mean retention, with TCR lowest
+(0.086, versus 0.119 for FeatCal, 0.120 for RegMean++, 0.132 for Model Soups, and 0.151 for TIES). This is
+an observed association, not a causal law; the measure requires a merged model and therefore serves as an
+offline diagnostic rather than a pre-merge predictor. It complements Section 4.3, where the ranking of nine
+four-expert merges by action MSE correlates less with success on Long (ρ = 0.52) than on the other suites
+(ρ = 0.95): across expert sets and methods, fidelity tracks retention, but long-horizon success also depends on
+recovery from states that the offline requests do not cover.
+Shared-mapping residual. To relate the measurements to Proposition 1, we fit, for each of the 418 calibrated
+modules, the best shared linear map for an expert set by ridge regression centered at the expert mean, using
+the features each expert’s execution produces under merged-prefix replay, and evaluate it on held-out requests
+(the modules have more input dimensions than rows per expert, so an in-sample residual would be zero).
+This held-out shared-mapping residual increases with the number of experts in every suite, and with four
+experts its ordering across suites (Object < Spatial < Goal < Long) matches the ordering of retention. The
+residual also contains finite-sample, regularization, and generalization error, so it is not a measurement of the
+lower bound in Eq. (21); within a suite, it moves together with the number of experts and therefore does not
+38
+
+
+0.16
+0.18
+0.20
+0.22
+0.24
+0.26
+0.28
+0.30
+Pre-merge action divergence between experts
+60
+70
+80
+90
+100
+Retention (%)
+OG
+SO
+SG
+OL
+GL
+SL
+TCR: ρ = +0.37
+(a) Before merging: six expert pairs
+TCR
+Soup
+0.050
+0.075
+0.100
+0.125
+0.150
+0.175
+0.200
+0.225
+Post-merge action deviation from the specialist
+0
+20
+40
+60
+80
+100
+Retention (%)
+ρ = −0.78 (all points)
+ρ = −0.83 (within suite)
+(b) After merging: 79 checkpoint–suite points
+TCR (28)
+FeatCal (9)
+RegMean++ (9)
+TIES (9)
+Soup (24)
+Figure 11 (a) Pre-merge action divergence between two specialists versus retention of TCR and Model Soups for the six
+expert pairs; the Spearman correlation refers to TCR. (b) Post-merge action deviation of the merged model from the
+suite specialist versus retention for all 79 checkpoint–suite points of the five merging methods; counts in parentheses
+are points per method.
+separate conflict from expert count.
+To separate the cost of sharing from estimation error, we split each expert’s requests into fitting, selection, and
+test thirds, choose the ridge strength on the selection third, and compare the shared map with independent
+maps fitted to each expert under the same split and regularization. Averaged over the four suites, the shared
+residual grows by factors of 1.36 and 1.57 from two to three and four experts, and the excess of the shared
+over the independent residual grows by factors of 1.39 and 1.64; the excess increases with the number of
+experts in every suite. The independent residual also grows (1.28 and 1.41), because its ridge term is centered
+at the mean of the experts in the set, and it is at least as strongly associated with retention across the 28
+checkpoint–suite points (ρ = −0.90, versus −0.80 for the excess). The association with retention is therefore
+not specific to sharing, and we report only that the excess of a shared map over independent maps increases
+with the number of experts.
+Relation to the limitations. Section 5 summarizes these bounds and discusses three directions for future
+work, which the findings above connect to as follows. The growth of the shared-mapping residual with the
+number of experts motivates continual and grouped merging that controls interference as specialists are
+added. The requirement of compatible architectures and observation and action interfaces motivates black-box
+and cross-embodiment merging through representation or interface alignment. Since post-merge fidelity on
+execution inputs tracks retention while pre-merge similarity does not, offline fidelity checks can screen merges
+before closed-loop rollouts, and recovery-aware calibration can target the states that expert rollouts do not
+cover.
+39
