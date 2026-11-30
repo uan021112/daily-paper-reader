@@ -1,0 +1,1742 @@
+RestPose: Canonicalization for Open Object Pose Estimation
+Sandeep Inuganti1,2
+Weihang Li3
+Benjamin Busam3
+Didier Stricker1,2
+Jason Rambach1
+1German Research Center for Artificial Intelligence, DFKI, Germany
+2RPTU Kaiserslautern, Germany 3Technical University of Munich, Germany
+1{firstname.lastname}@dfki.de 3{firstname.lastname}@tum.de
+Abstract
+In object pose estimation methods, predicted poses are ex-
+pressed with respect to a canonical frame, defined by a
+reference model of that object. In learning-based meth-
+ods, an arbitrarily chosen modeling convention defines this
+canonical frame, which is then used to generate the ground-
+truth pose-annotations for training. Object pose estimation
+methods are therefore bound to such arbitrary conventions,
+restricting generalization. In this work, we propose that
+such a canonical frame can instead be derived for any ob-
+ject, and present RestPose, an approach towards open object
+pose estimation that does not require reference models or
+canonical frame conventions during training. From a single
+input image, we generate an object mesh and canonicalize
+it through a geometric and physical analysis of the object,
+then use foundation model-based dense matching to esti-
+mate the pose. We choose category-level benchmarks for
+our experiments, which contain instances across various
+object categories and enable us to measure the effective-
+ness of our canonicalization. Across HouseCat6D, NOCS,
+and Omni6DPose datasets, we improve on the supervised
+state-of-the-art methods by 18.3 points in absolute metrics
+and 13.8 points in scale-agnostic metrics, without requiring
+task-specific training. Code will be published.
+1. Introduction
+Estimating the 6D pose of an object requires a defined
+canonical frame to measure against. In an instance-level
+setting [13, 17, 27, 31], the frame is defined by the ob-
+ject’s CAD model. Alternatively, when no CAD is avail-
+able, the frame is often defined from a reference view, so
+that pose is expressed relative to one arbitrary image of the
+object [6, 19, 47]. In a category-level setting, neither is
+available at inference - in this setting, every instance of any
+category is assumed to be seen for the first time during infer-
+ence, and thereby has no distinguished orientation (canonical
+frame) until one is arbitrarily chosen.
+pred.
+GT
+input view
+RGB + mask
+native frame RestPose frame
+GT CAD (eval. only)
+generated
+F
+F
+query pose
+Figure 1. Overview. RestPose computes a canonical frame from
+generated geometry. A masked reference view yields a generated
+mesh of a remote. In their native frames (middle) the two meshes
+(generated and GT mesh) lie along different axes. RestPose’s
+canonicalization F sets each mesh at rest in a common reference
+frame - allowing us to design an annotation-free and pose training-
+free method.
+A solution to this problem was established by NOCS [40]
+and was widely adopted by category-level object pose meth-
+ods [3, 5, 22, 25, 26, 35, 36, 38]. NOCS proposes to declare
+that canonical frame once per category and render coordinate
+supervision from CAD models aligned into it. A network
+trained on those renders does not use the category’s CAD
+at test time, and it appears to have no dependence on that
+chosen canonical frame per category.
+However, the frame convention remains inherent in the
+network weights, learned through the pose annotations over
+every frame and every instance of the training split. In sum-
+mary, no existing method currently combines being: (1)
+pose network training-free, (2) GT-reference/CAD model-
+free, and (3) able to operate on object categories without
+NOCS. The core obstacle to achieving this combination is
+the requirement of a canonical frame definition. Instead,
+defining a canonical frame computation of the objects re-
+moves the above dependencies that bind pose estimation to
+a fixed set of objects, and provides a pathway to open object
+pose estimation. RestPose ( Fig. 1) motivates this paradigm
+shift for the object pose estimation domain.
+1
+arXiv:2611.32696v1  [cs.CV]  24 Nov 2026
+
+
+trained net.
+/ found.
+match / regress
+trained net.
+align / regress
+trained net.
+match / regress
+found.
+match
+query
+pose (Rco, tco)
+CAD-based
+given
+NOCS-style
+in net. weights
+Reference-based
+chosen view
+RestPose (ours)
+computed
+F
+Figure 2. One object instance, four ways of canonicalization.
+Table 1. Positioning of RestPose compared to the literature
+Method type
+no pose
+net
+no
+CAD
+categ.
+frame
+source of
+the canonical
+Reference-based [19, 37, 47]
+✗
+✓
+✗
+the anchor view
+CAD-based [13, 17, 27]
+✗
+✗
+✗
+the given CAD
+(training-free) [7, 33]
+✓
+✗
+✗
+the given CAD
+Cat-level NOCS [22, 25, 40]
+✗
+✓
+✓
+convention, in weights
+(RGB-only) [9, 18, 50]
+✗
+✓
+✓
+convention, in weights
+RestPose (ours)
+✓
+✓
+✓
+computed
+Different sources of a canonical frame in object pose estimation: Model based methods inherit it from the object models. NOCS-style
+methods declare a per category frame and train networks to predict object coordinates in it. Reference-based methods borrow the frame of
+an arbitrary view and report pose relative to it. RestPose generates the object’s mesh and derives the frame following a geometric analysis.
+Table column descriptions: no network trained for pose; no CAD required of the test object; a category-level frame shared across instances.
+Moreover, we demonstrate how open object pose esti-
+mation can leverage foundation models: A single-image
+generative model [4] reconstructs a textured mesh of every
+object in view and a dense matcher registers correspondences
+with the image [21, 43]. One can therefore build a genera-
+tive object model of the test instance at inference time, and
+register against it to predict the pose. This briefly defines our
+proposed open object pose estimation methodology.
+In such a formulation, the canonical frame problem is still
+present since a generated mesh provides its own arbitrary
+frame, which follows no specific benchmark convention.
+Without canonicalization, such an open object pose estima-
+tion pipeline’s output is in a frame of the generated object’s
+own, which can be inconsistent. The alternative natural can-
+didate for a derived canonical frame is a physical one which
+we describe step-by-step in our Methodology (Sec. 3). In
+summary, our main contributions in this work are:
+• We propose RestPose, a canonicalization-based pose esti-
+mation approach using object’s own geometrical and phys-
+ical properties. This provides an alternative to standard
+NOCS based approaches, which require CAD-based co-
+ordinate maps for supervision, rendered with an arbitrary
+annotation convention.
+• An annotation-free and pose network training-free
+pipeline, with object model geometry derived from 3D
+generator, defining a first step towards open object pose
+estimation.
+• We provide a symmetry disambiguation stage using multi-
+view processing realized with predicted camera poses in-
+stead of ground-truth. This stage is post-hoc and optional,
+requiring no re-inference.
+• We evaluate on three benchmarks, across 165 different
+object categories that contain numerous object instances.
+We exceed the supervised state-of-the-art methods, but we
+also analyze the performance limit on what any method
+built on our canonicalization can achieve.
+2. Related Work
+2.1. Category-Level Pose and the Canonical Frame
+NOCS [40] made category-level pose tractable by defining a
+canonical frame per category, then regressing, for each pixel,
+its coordinates in that frame. Supervision is provided by
+renders of CAD models aligned into that frame. Subsequent
+research improved the representation or the correspondences
+while inheriting the frame. One line of research deforms a
+learned category shape prior [24, 38], while another favors
+direct geometric reasoning [3, 8]. Finally a third line re-
+shapes the rotation representation itself: through decoupled
+rotations on spherical features [25, 35], SE(3)-consistent
+feature fusion [5], instance-adaptive keypoints [26, 36] and
+global shape context [22]. Generative formulations address
+the same problem as sampling rather than regression [29, 48].
+Category-level pose benchmarks have also expanded along-
+side the methods, from REAL275 [40] to cluttered and large-
+scale category settings [14, 49].
+The dependence on the canonical frame is rarely dis-
+cussed, because it is hidden during inference. The accuracy
+of the pose estimator is measured against this convention
+which enters the weights by frame and instance level training
+supervision. We replace the convention with a computed
+canonical frame and align it to the benchmark’s own frames
+only for quantitative evaluation.
+2.2. Unseen-Object Pose from a Reference Model
+or a Reference View
+Unseen object pose is agnostic to object categories and gen-
+eralizes across instances themselves. Some methods assume
+an object model at test time and match or render against
+it [7, 17, 31, 33, 45]. Others replace the model with refer-
+ence views of the object [2, 6, 19, 37, 47].
+The field draws this distinction as model-based versus
+model-free unseen object pose estimation. Our method’s
+placement pushes the boundaries of this domain. We require
+no model of the test object, yet we do register against a gen-
+2
+
+
+erated [4] object model from the test image itself. However,
+both these settings do not address the canonical frame issue -
+they simply define the frame as the one of the object CAD.
+Two objects of the same category can thus receive unrelated
+frames, and no generalization about the pose of that category
+of object is available.
+Among the unseen methods, Pos3R [7] is the closest
+to ours during inference: It estimates pose by matching
+the query crop against templates rendered from an object
+model, with a similar dense matching technique based on
+MASt3R [21] that we use. However, it is still a model-based
+method and therefore, confined to the above discussed limita-
+tions. Any6D [19] is the closest to ours in spirit: reconstruct-
+ing shape from a single anchor with an image-to-3D model
+and fitting size and pose jointly by render-and-compare, yet
+it also adopts a given canonical frame.
+2.3. Feed-Forward Geometry Foundation Models
+Where pose pipelines once depended on hand-designed
+features and minimal solvers [20, 30], recent models pre-
+dict dense geometry directly. Two-view methods output
+pointmaps and matches [21, 43] while multi-view mod-
+els output depth, pointmaps and camera poses in one
+pass [41, 42]. Self-supervised image and point backbones
+supply the features these build on [32, 34, 46]. These foun-
+dational features enable our pipeline, supplying at test time
+what previously required per-dataset training. In fact, several
+recent methods directly build on such features [7, 33, 47].
+2.4. Canonicalization from Geometry, and its Am-
+biguities
+Aligning shapes into a common frame without labels is clas-
+sically attempted with principal axes or detected symmetry.
+However, both degenerate for the near-symmetric objects
+which are widely present in object pose benchmarks, e.g.
+a box has three near-equal principal axes and a bottle a
+continuous one. An exact symmetry is absorbed by the
+annotation convention or encoded into the correspondence
+target [28] used for supervision. However, an exceptionally
+challenging case is that of a near symmetry, which makes
+the pose well defined while making it visually challenging
+to distinguish between various views of that object (e.g. vis-
+ibility of a mug’s handle can make it look fully symmetric
+in some views). We try to address this near-symmetry prob-
+lem with our multi-view processing. On the other hand,
+learned canonical correspondences shift the convention to a
+training set [11]. Therefore, a derived frame is a promising
+annotation-free alternative for canonicalization.
+The RestPose proposal:. We have discussed various strate-
+gies which aim to solve object pose estimation in different
+settings (Fig. 2). However, unifying these settings and mov-
+ing towards open object pose estimation is seldom attempted
+in the literature. A recent work, OPT-Pose [23], aims to unify
+absolute and relative pose for unseen objects by training a
+transformer on the benchmarks we evaluate on. Although
+it still relies on NOCS-style supervision to achieve its goal,
+we still take OPT-Pose as our primary comparison. Table 1
+places our method against the above mentioned canonical
+frame strategies. Our method’s placement facilitates an open
+object pose setting, which future works can explore.
+3. Method
+Given a sequence of RGB frames {Ii}T
+i=1 (and depth map
+Di if needed) we predict the object pose (Rco, tco) in each
+image’s camera frame c w.r.t object’s RestPose frame o.
+Notation: e denotes a unit direction, with ex, ey, ez the
+coordinate axes. Rotx(α) is a rotation α about ex, likewise
+for y and z. Images Ii, depth maps Di and masks m are
+functions of the pixel, so Di(x) is the depth at pixel x =
+[u, v]. A point po in object’s RestPose frame o is transformed
+to camera frame c using the pose as: pc = Rcopo + tco.
+Our RestPose canonicalization is the function F(M) of a
+mesh M. The overview of RestPose’s procedure is:
+(i) Generate a mesh M = G(Iref, mref, K [, Dref]) from
+a reference view, using an image-to-3D generator [4],
+G; depth-conditioned only in the RGB-D setting.
+(ii) Compute the object’s rest pose and canonicalize
+Ron = F(M) Secs. 3.1 and 3.2;
+(iii) Render ω templates from the canonical mesh RonM;
+(iv) Match query to templates and solve a similarity trans-
+form (Sec. 3.3);
+(v) Label the flip of every frame jointly and post hoc, from
+the per-frame outputs of (iv) alone (Sec. 3.4).
+Steps (i), (ii) are onboarding, which run once per object.
+Steps (iii), (iv) are inference, once per detection. Step (v) is
+post hoc and multi-view. The overview is illustrated in Fig. 3.
+3.1. RestPose Formulation
+An object at rest on a plane lies on a facet of its convex
+hull. We assume a uniform surface density, because without
+any prior on the generated mesh, this is a straightforward
+computable physical mass model - so the center of mass is
+the area-weighted facet centroid:
+¯g =
+X
+f af gf
+. X
+f af,
+(1)
+where af and gf are the area and the centroid of facet f. We
+first define a stable set of poses by selecting a resting hull
+facet f with outward normal nf with ¯g projecting inside it.
+So the stable set and up-axes of each f can be written as:
+S(M) =
+
+f ⊂∂conv(M) : Πf(¯g) ∈f
+	
+,
+uf = −nf,
+(2)
+with Πf the orthogonal projection onto f. For each resting
+facet f we compute the probability Pf, that the object settles
+3
+
+
+Onboarding  ·  once per object
+Mesh Generator
+M = G(¢)
+F(M)
+RGB + mask
+[+ depth in RGB-D]
+native frame
+RestPose frame
+1  stable families, ranked by Pfam
+2  generator's +Y picks
+mk = [δr eikθ ], k 2 {1, 2}
+handle reads as elongation, h2 > h1
+third moment picks its side
+Ron = Roh Rhu Run
+α
+3  azimuth from the radial profile
+Inference  ·  per detection
+template cameras
+17
+40
+112
+0
+132
+512
+0
+5
+templates (above)  ·  number of inliers (below)
+dense matches
+Sim(3)
+pose (Rco, tco)
+if insufficient inliers:
+cube-rotation ICP on depth
+ICP
+Multi-view  ·  post hoc
+predicted camera
+poses, Rciw
+I
+Rotx(π)
+Roty(π)
+Rotz(π)
+candidate flips Φk per frame
+label jointly: RcioR >
+cjo = Rcicj, then vote
+Figure 3. RestPose pipeline. Onboarding runs once per object. A mesh is generated from one masked view, with its depth in the RGB-D
+setting, in the generator’s native frame. one unique canonical frame is selected, and the azimuth is read from the radial profile, giving the
+canonical rotation. Inference runs per detection. Templates are rendered from cameras placed around the RestPose mesh, and reciprocal
+matches against each are counted. The template with most inliers wins, and its matches are lifted to a Sim(3) fit inside RANSAC. In case of
+insufficient inliers, the detection takes the boxed ICP branch instead. In the RGB-only setting onboarding uses no metric-scale sensor depth
+and the query’s predicted depth has arbitrary scale. Multi-view labelling runs post hoc on the per-frame outputs. Each frame’s estimate is
+first labelled jointly among the four flips, and the labelled poses then vote for a consensus.
+on f when dropped from a uniformly random orientation:
+Pf =
+X
+f ′ ⇝f
+Ωf ′
+4π ,
+Ωf ′ = 4 arctan
+v
+u
+u
+ttan η
+2
+3
+Y
+i=1
+tan η−βi
+2
+,
+(3)
+where f ′ ⇝f means that an object first landing on facet f ′
+comes to rest on f. βi are the angles between the unit vectors
+from ¯g to the three vertices of f ′, and η = 1
+2
+P
+i βi. Curved
+sides discretise into many near-parallel facets, so we merge
+resting facets into families whenever ⟨uf, uf ′⟩> cos γ. A
+family has a candidate up-axis ufam with probability Pfam =
+P
+f∈fam Pf, and C(M) is the set of candidate families.
+3.2. Defining a Unique RestPose
+The physics-based rest pose formulation of Sec. 3.1 con-
+strains the set of possible poses but does not determine
+it uniquely, i.e. an object can have multiple stable poses
+(Fig. 4). The figure also demonstrates that for some ob-
+jects the difference between the highly probable rest poses
+is minuscule, making it hard to pick a single stable fam-
+ily. Therefore, the RestPose formulation we have until now,
+narrows the frame to a small set of candidates and cannot
+choose among them, which is the problem we solve further
+in this subsection.
+Breaking the tie with up-axis selection. Let ey, the +y
+axis of the native frame n, be the generated mesh’s own
+upright axis. Of the candidate families C(M), we keep the
+one family whose up-axis is most nearly aligned with ey,
+and let Run be the rotation that aligns that axis with ez, into
+convex hull, ̄g
+9 resting facets, Pf
+0.244
+0.239
+0.008
+0.001
+0.489
+0.017
+0.002
+<0.001
+<0.001
+families, Pfam = Σf Pf
+0.492
+0.489
+0.017
+0.002
+topple
+merge
+at rest, ranked by Pfam
+0.492  stable
+0.489  also stable
+0.017
+0.002
+ΔP = P(1) −P(2)
+= 0.492 −0.489 = 0.003
+Figure 4. Physics under-determines the canonical. The rest-pose
+construction on an example bottle mesh. Top: the convex hull and
+the centre of mass ¯g, then the resting facets with their probabilities
+Pf, then the families they merge into. Bottom: the bottle at rest
+in each family. Lying on its front and on its back differ by only
+∆P = 0.003, so stability alone cannot uniquely decide on a frame.
+an up-aligned frame u. We can calculate them by:
+fam+ = arg
+max
+fam∈C(M) ⟨ufam, ey⟩,
+Run ufam+ = ez.
+(4)
+Determining the Azimuth around the up-axis. After com-
+puting fam+ and Run (Eq. (4)), only one degree of freedom
+remains undetermined for the RestPose definition, the az-
+imuth α (Fig. 5). To determine α we start with the ground-
+4
+
+
+h1 = 0.43
+h2 = 0.12
+h1 = 0.08
+h2 = 0.38
+since [(e >
+α q)3] < 0 at 1
+2argm2
+footprint, δr = r −̄ r
+harmonics, hk = |mk|/σ
+after Rotz(−α)
+protrusion: h1 ≥h2
+α
+0 ±
+360 ±
+elongation: h1 < h2
+α
+1
+2argm2
+0 ±
+360 ±
+Figure 5. The azimuth from the radial profile, on two example
+meshes resting w.r.t their selected family, seen from above. Left:
+δr is each projected point’s distance from the footprint’s centre
+(the mean ¯r). Middle: δr summed in 10◦bins of θ (solid grey
+line) and its first two circular harmonics (Eq. (5)), each drawn at
+amplitude hk/π. Right: the mesh after Rhu = Rotz(−α), which
+puts the chosen direction on +x (red). Top: a spoon’s handle is an
+off-centre protrusion: h1 > h2, so α = arg m1. Bottom: a shoe is
+elongated: h2 > h1, so 1
+2 arg m2 fixes its long axis.
+plane projection of the mesh under Run. Writing each pro-
+jected point in polar form (ri, θi), with δri = ri −¯r its
+deviation from the mean radius and σ2 the variance of δr,
+the first two harmonics [15] of the radial profile are:
+mk = E
+
+δr eikθ
+,
+hk = |mk|/σ,
+k ∈{1, 2}.
+(5)
+In Fourier shape description [16], h1 responds to an off-
+centre protrusion, such as a handle, a spout or a cap, and h2
+to an elongation, such as a box’s long side. In our case we
+let the stronger harmonic set the azimuth,
+α =
+(
+arg m1,
+h1 ≥h2
+1
+2 arg m2,
+h1 < h2
+Rhu = Rotz(−α). (6)
+Here arg mk is the phase of the k-th harmonic, which is an
+angle in the ground plane measured from +x, so α is one of
+the θ of Eq. (5), and Rhu aligns the harmonics-indicated di-
+rection with +x, into a heading-fixed frame h. A protrusion
+points somewhere, so the first case of Eq. (6) is unambigu-
+ous. An elongation does not, so the second fixes α only
+modulo 180◦. We break that tie with the third moment of the
+projected points along the chosen direction, taking α + 180◦
+whenever E
+
+(e⊤
+α q)3
+< 0, with eα = (cos α, sin α)⊤and
+q the centered ground-plane coordinates. Which means, an
+odd statistic changes sign under the half turn, so this resolves
+the azimuth as a function of shape alone. After composing
+the two previous steps, the final canonicalized rotation Ron
+of the mesh M, then becomes:
+F(M) = Ron = Roh Rhu Run.
+(7)
+with Roh = Rotx(−90◦) to express the RestPose frame o
+with z-up, only for registration & matching convenience.
+3.3. Estimating Pose with the Canonical Mesh
+We now move directly to the inference module of the Rest-
+Pose pipeline (see Fig. 3). To achieve this, ω templates are
+rendered from the canonical mesh RonM. Dense reciprocal
+matching [21] between the query crop and each template
+returns correspondences (po
+i , xi), with po
+i a mesh point in
+the canonical frame o and xi a query pixel. Lifting the pixel
+xi to 3D using the query’s depth D(xi) and its homogeneous
+form ˜xi = (x⊤
+i , 1)⊤, we can estimate the pose in the query’s
+camera c by:
+pc
+i = D(xi) K−1˜xi,
+(ˆs, ˆRco,ˆtco) = arg min
+s,R,t
+X
+i
+sR po
+i + t −pc
+i
+2.
+(8)
+We can solve it using Umeyama [39] within RANSAC [10]
+and select the template with the most inliers. However, we
+employ two branches: When this matcher branch returns too
+few inliers, the detection falls back to an ICP [1] branch.
+( ˆRco,ˆtco) in Eq. (8) have no metric scale, and the gen-
+erated mesh carries an arbitrary scaling factor µ, and the
+depth predictor has no metric scale, so the depth may carry
+an arbitrary scaling factor λ.
+Substituting po
+i 7→µ po
+i
+parametrizes the minimizer to (ˆs/µ, ˆRco, ˆtco), and substi-
+tuting pc
+i 7→λ pc
+i parametrizes to (λˆs, ˆRco, λˆtco).
+Translation inherits the depth’s scale since µ affects only
+ˆs. The output is therefore metric exactly when the depth is.
+In the RGB-D setting λ = 1, ˆtco is metric, and absolute
+thresholds n◦m cm apply. In the RGB-only setting the
+depth is a predictor’s with no metric anchor, so λ is unknown,
+and we can only perform scale-agnostic pose estimation in
+this setting. Rotation is invariant either way, which is why
+the same canonicalization F serves both settings.
+3.4. Multi-View Processing for the Residual Flip
+In this section we try to address the near-symmetry phe-
+nomenon that many objects show based on their appearance
+in the frame. We first detect the geometric symmetry of the
+object and quotient it away:
+∠A(R) =
+min
+a∈A(M), ψ ∠
+ R Rot(a, ψ)
+
+,
+(9)
+where A(M) is the set of detected symmetry axes of
+the mesh M, Rot(a, ψ) rotates by ψ about the axis a,
+∠A(R) the quotiented angle of a rotation R, and ∠(R) =
+arccos
+ (tr R −1)/2
+
+the rotation angle.
+What remains after the quotient is near-symmetry, where
+a rotation changes the shape too little for one view to
+see it, yet enough that the pose remains well defined. A
+near-symmetric object therefore still admits a discrete set
+of canonical flips, defined by the Klein four-group Φk ∈
+{I, Rotx(π), Roty(π), Rotz(π)}, so a flipped pose RcioΦk
+still maps o into ci. However, a single view cannot resolve
+5
+
+
+1
+2
+3
+4
+5
+≠
+≠
+≠
+=
+=
+=
+=
+=
+1
+2
+3
+4
+5
+each frame alone: its own flip Φk
+Roty(π)
+I
+Roty(π)
+I
+I
+labelled jointly: RcioR >
+cjo = Rcicj for every pair
+lifted to the world, voted, projected back
+lift  R(i)
+wo = R >
+ciwR(ℓ*
+i )
+cio
+vote  ̄Rwo = ΠSO(3)(Σj 2 J R(j)
+wo)
+back  ̂Rcio = Rciw̄ Rwo
+J: 16 of 16 views within τv = 20 ±
+back in views 1−5: 7.8−8.4 ±
+axis tips as picked
+as labelled; bold: mean ̄Rwo
+inlier radius τv around the mean
+Figure 6. Multi-view labelling and voting with VGGT-predicted
+cameras. Top: each frame’s single-view pose carries its own flip Φk,
+and one view has no evidence to prefer one, so most pairs through
+them disagree with the cameras’ relative rotation. Middle: the
+labelling of Eq. (11) chooses the flips jointly. Bottom: the V =16
+object poses lifted to the world by the predicted cameras. Their
+chordal mean ¯Rwo is projected back into every view (Eq. (12)).
+them, so we make use of multiple views V - for frames i
+and j, the inter-frame rotation of a static object in the scene
+equals the camera’s,
+Rcio R⊤
+cjo = Rcicj = Rciw R⊤
+cjw,
+(10)
+where Rcio is the object’s rotation into the camera of frame
+i. The world-to-camera rotations Rciw can be obtained from
+a multi-view geometry model [41], and Rcicj follows.
+Each frame i therefore carries a label ℓi = (b, k) selecting
+among its candidate poses R(b,k)
+cio
+= R(b)
+cioΦk, with R(b)
+cio the
+rotation that branch b estimates for frame i. The candidates
+are the four flips from each of the two branches (Matcher
+or ICP in Sec. 3.3), predicted from that frame. Eq. (10)
+scores a pair of labels by the quotiented angle of Eq. (9),
+cij = ∠A
+ R(ℓi)⊤
+cio
+Rcicj R(ℓj)
+cjo
+
+, which is zero for correct
+poses. Therefore, the frame labelling can be obtained by:
+ℓ∗= arg min
+ℓ
+X
+i<j
+min
+ cij(ℓi, ℓj), τ
+
+.
+(11)
+The truncation angle τ, set to 30◦, removes the influence
+of outliers.
+We solve Eq. (11) by iterated conditional
+modes, sweeping ℓi ←arg minℓ
+P
+j̸=i min(cij(ℓ, ℓ∗
+j), τ)
+over frames to convergence from several initialisations - to
+get the labelling of all frames, ℓ= (ℓ1, . . . , ℓV ).
+We can take further advantage of multiple views by vot-
+ing over the labelled poses (see Fig. 6). Each frame is
+lifted to the shared world frame as R(i)
+wo = R⊤
+ciwR(ℓ∗
+i )
+cio , and
+the vote keeps the largest inlier set J among Ji = {j :
+∠(R(i)⊤
+wo R(j)
+wo) < τv}, with τv = 20◦. Its consensus is:
+¯Rwo = ΠSO(3)
+ P
+j∈J R(j)
+wo
+
+,
+¯two = medianj∈J t(j)
+wo,
+(12)
+which is projected back to every query as ˆRcio ←Rciw ¯Rwo
+(and ¯two likewise). Where ΠSO(3) is the SVD projection
+onto the nearest rotation and t(j)
+wo is the frame’s translation
+lifted by the same camera. In the RGB-only setting, since
+we do not use metric-scale depth, only rotation is voted.
+4. Experiments
+4.1. Implementation Details
+Onboarding generates one mesh per object from a single ref-
+erence view using SAM-3D [4]. Canonicalization (Secs. 3.1
+and 3.2) runs on mesh geometry alone, with families merged
+at γ = 15◦and the azimuth taken from a uniform 8000-point
+surface sample. At inference we render the ω = 8 templates
+on two rings, at elevation 0◦for azimuths 0/90/180/270 and
+elevation 35◦for 45/135/225/315, each at 384 px. Dense
+reciprocal matching using MASt3R [21] against each tem-
+plate feeds a Sim(3) Umeyama fit inside RANSAC, using
+256 iterations, and the template with most inliers is selected
+for pose estimation. Detections whose best template has
+< 30 inliers fall back to a 24-rotation initialized ICP.
+In the RGB-D setting we also run ICP in parallel on every
+detection, and use it for all of an object’s detections when-
+ever the matcher’s median inlier count over them is below
+300. Because on metric-scale depth ICP is more reliable, we
+can afford a higher inlier threshold than in the RGB-only
+setting. There, the predicted depth of VGGT [41] is not
+metric-scale, so ICP serves only as the fallback when match-
+ing fails. Multi-view stages use V =16 views per object per
+scene. No constant above is tuned per dataset, and the same
+values run on all three benchmarks.
+4.2. Benchmarks and Protocols
+Our estimates ˆRco are expressed in the RestPose frame o,
+while a benchmark annotates R∗
+ca in the frame a of its CADs.
+We relate the two once per object by applying the same F to
+the benchmark’s CAD MCAD, which gives the ground truth
+in our frame,
+R∗
+co = R∗
+ca R⊤
+oa,
+Roa = F(MCAD).
+(13)
+The CAD is thus used only for scoring, after every prediction
+exists, and with the same function and constants as onboard-
+ing. Any disagreement between F on our generated mesh
+and on the CAD therefore caps the accuracy we can reach,
+which we measure in Sec. 4.4.
+We evaluate on the test sets of three benchmarks span-
+ning 165 categories. HouseCat6D [14] (10 categories) and
+REAL275 [40] (6 categories) are scored against absolute
+6
+
+
+Table 2. Performance of RestPose (RGB-D variant) on House-
+Cat6D and comparison with other supervised baselines.
+HouseCat6D
+5◦2cm
+10◦2cm
+trained on the benchmark
+SecondPose [5]
+11.0
+25.3
+AG-Pose [26]
+11.5
+32.7
+Sphere-Pose [35]
+19.3
+40.9
+Spot-Pose [36]
+23.8
+52.3
+GCE-Pose [22]
+24.8
+55.4
+OPT-Pose, single-view [23]
+28.0
+53.0
+OPT-Pose, multi-view [23]
+36.9
+56.4
+foundation model-based
+SAM-3D [4]
+20.5
+43.0
+RestPose (ours), single-view
+42.9
+54.2
+RestPose (ours), multi-view
+55.2
+65.9
+Table 3. REAL275, scale-agnostic protocol from [23]. Here, depth
+at inference is predicted [41] and carries no metric scale (Sec. 3.3).
+REAL275
+5◦0.2d
+10◦0.2d
+trained on the benchmark
+DMSR [44]
+15.1
+25.6
+LaPose [50]
+15.7
+37.4
+GIVE-Pose [12]
+–
+44.6
+UniDet [9]
+25.1
+43.7
+OPT-Pose [23]
+24.3
+44.1
+foundation model-based
+SAM-3D [4]
+16.2
+46.3
+RestPose (ours), single-view
+26.4
+47.3
+RestPose (ours), multi-view
+38.1
+62.8
+Table 4. Omni6DPose ROPE. The benchmark ships no object
+meshes, so only relative pose protocol is possible for evaluation.
+Only the labelling stage is used here, since a consensus vote cannot
+be applied under a relative metric.
+ROPE (relative)
+< 5◦
+< 10◦
+OPT-Pose [23]
+34.2
+55.3
+RestPose (ours), single-view
+34.6
+51.8
+RestPose (ours), multi-view
+44.7
+65.9
+annotations on their respective test scenes. Omni6DPose
+ROPE [49] (149 categories) has not publicly released its
+object meshes, so Eq. (13) cannot be formed. Therefore, on
+ROPE, we score relative poses between frame pairs - we
+infer on around 86K frame pairs covering all categories and
+instances in the dataset. Metrics: HouseCat6D uses the
+standard combined thresholds n◦m cm. REAL275 uses the
+scale-agnostic protocol from [23], which normalises trans-
+lation error by the object’s angular size. ROPE is scored
+by the relative residual εij = ∠sym(I, R∗⊤
+ciaRcioR⊤
+cjoR∗
+cja),
+quotiented by each instance’s annotated symmetry order.
+4.3. Benchmark Evaluation
+Tables 2 to 4 report the results on the three benchmarks and
+Fig. 7 shows representative qualitative results.
+HouseCat6D: Table 2, we lead at every combined thresh-
+old. Against the baseline’s [23] multi-view variant, we lead
+on both absolute pose metrics. Even before any multi-view
+processing, our single-view result already shows improve-
+ments over prior methods. REAL275. Table 3 is produced
+without metric-scale, using our RGB-only reconstruction.
+We lead decisively at both combined thresholds of the scale-
+agnostic metrics. Omni6DPose ROPE. Table 4, this is an
+important experiment to support our central idea - The bench-
+mark contains 149 categories compared to 10 and 6 cate-
+gories in the other two benchmarks, which further challenges
+our canonicalization and pose-estimation.
+Our single view variant is already on-par with the trained
+baseline method, and multi-view labelling further takes us
+ahead. The consensus vote is not used here, since both
+frames of every pair come from one scene and would cancel
+the voting from their relative poses.
+4.4. Ablation Studies
+Table 5 ablates various stages: First, we look at how our
+multi-view labelling in Sec. 3.4 brings coordination among
+the frame predictions. In random-labelling, each frame
+draws its label uniformly from the same eight candidates,
+the four flips in each of the two branches, over the same
+V =16 support. Random-labelling scores well below the
+single view, because it changes the flip over frames, more
+than three times as often as our multi-view labeller does, and
+leaves a median rotation error above 120◦.
+Second, both multi-view stages add to the single view, and
+they repair different errors. The labelling adds performance
+by deciding the flip per frame, addressing near-symmetry.
+The consensus vote then improves further by averaging the
+bimodal per-frame error that the labelling leaves.
+The REAL275 block of Tab. 5 repeats the decomposition,
+where the ablations show similar performance gains. Here,
+we also add an articulation object prior for laptop which
+improves the base score itself by a large margin. However,
+we reframe this ablation as a limitation in the further section.
+Effectiveness of canonicalization.
+The strongest gen-
+eralization evidence of the canonicalization is provided
+here (Tab. 6).
+The test set canonicalization residual is
+67.4% within 15◦on HouseCat6D and a similar 66.7% on
+REAL275, on datasets that share no CADs or annotation con-
+vention. The canonical also agrees with itself at closer rates
+on two different public CAD libraries (79.3% vs. 73.8%).
+While SAM-3D’s own pose prediction is decent at 20.5%
+5◦2cm (Tab. 2) - its generated meshes are reliably upright,
+against the physics-based up-axis. So, we use generator’s
+up-axis as a prior to break the tie between stable families.
+7
+
+
+query RGB + mask
+generated mesh
+RestPose frame
+single-view pose
+HouseCat6D
+REAL275
+single-view failure  ·  family near-tie
+generated: lies flat
+GT CAD: stands on its end
+ROPE
+ours, ̂RciôR >
+cjo
+annotated, R*
+ciaR* >
+cja
+object turns 141 ±
+error 3.1 ±
+ours, ̂RciôR >
+cjo
+annotated, R*
+ciaR* >
+cja
+object turns 56 ±
+error 0.6 ±
+Figure 7. Qualitative results. HouseCat6D and REAL275 rows show the query object, the generated mesh in its native frame and in
+RestPose’s frame, and the single-view pose, with the predicted 3D box in teal and the annotated box in dashed orange. Right: the single-view
+failure that remains, the family near-tie of Sec. 4.5. The generated box lies flat while the CAD stands on its end, each following its own
+source’s upright, so their frames sit a face apart. The two boxes coincide, but the predicted axes differ from the annotation’s by 169 to 180◦
+in every one of the scene’s frames. Bottom: Results on ROPE evaluated by relative pose. Each example shows two views, which stay on the
+same parts of the object as it turns, and compares our relative rotation with the annotated one, which coincide at these errors.
+Table 5. Ablation on HouseCat6D (top) and REAL275 (bottom),
+separating the stages of our proposed pipeline. The lower REAL275
+block adds the articulation prior described in Sec. 4.5.
+no vote
++ vote
+HouseCat6D
+5◦2cm
+10◦2cm
+5◦2cm
+10◦2cm
+random labels (floor)
+21.2
+28.1
+–
+–
+single-view
+42.9
+54.2
+49.7
+60.8
+labelling for the flips
+47.9
+58.3
+55.2
+65.9
+REAL275
+5◦0.2d
+10◦0.2d
+5◦0.2d
+10◦0.2d
+single-view
+26.4
+47.3
+35.0
+58.1
+labelling for the flips
+28.1
+49.4
+38.1
+62.8
+with the articulation prior
+single-view
+35.3
+60.6
+45.3
+71.8
+labelling for the flips
+36.7
+62.8
+46.4
+74.9
+4.5. Limitations
+We identify three main limitation areas for RestPose:
+A family near-tie arises where the generator’s own upright
+is itself ambiguous among near-equivalent faces, as on a box
+or a tube, so the generated mesh and the reference CAD
+land a face apart (see Fig. 7). An azimuth near-tie arises for
+a body of revolution carrying one small feature, where the
+up-axis is recovered well and the rotation about it (azimuth)
+is not: for example, on mug the median up-axis error is 5.0◦
+while the full SO(3) error is 17.0◦. Articulation: Our rest
+Table 6. Canonicalization agreement. Top: whether F assigns
+the same frame to different instances of one category, over a bench-
+mark’s released CADs. Bottom: whether F returns the same frame
+on our generated mesh as on that object’s reference CAD, giving
+us an empirical limit for our pose estimation.
+full: F
+up-only: gen. up-only: phy.
+#inst. < 15◦> 90◦< 15◦> 90◦< 15◦> 90◦
+consistency across instances
+HouseCat6D
+194
+79.3
+17.9
+89.0
+2.5
+69.5
+6.8
+Omni6DPose 4216
+73.8
+17.0
+93.5
+1.0
+79.2
+8.1
+agreement of generated vs. dataset’s CAD
+HouseCat6D
+49
+67.4
+32.7
+81.6
+6.1
+30.6
+30.6
+REAL275
+18
+66.7
+22.2
+83.3
+5.6
+16.7
+33.3
+pose formulation is defined for a rigid body. A hinged object
+such as a laptop has inconsistent canonicalization due to its
+hinge angle determining the center of mass.
+5. Conclusion
+We introduced RestPose, a canonicalization approach that
+computes an object’s canonical frame from its own geome-
+try differing from the current research where it comes from
+an annotation convention. We demonstrated that RestPose
+leads prior supervised methods on every benchmark, despite
+using only frozen foundation models. Our ablations further
+show that the computed canonical transfers across datasets
+8
+
+
+without retuning. while also exposing its limitation: near-
+symmetric and articulated objects. Therefore, clear future
+works are formulations that resolve the near-symmetric ob-
+ject problems (ideally without multi-view processing), and a
+derived canonical frame that also incorporates articulated ob-
+jects. Moreover, RestPose can also take advantage of future
+progress in RGB(-D)-based 3D generation and geometry
+foundation models. We firmly believe that RestPose can
+pave the way for open object pose estimation, where objects
+of various categories can acquire consistent canonical frames
+without category-specific annotation or supervision.
+Acknowledgements
+This research was funded by the European Union as part of
+the project: ShieldBOT (Grant Agreement 101235093).
+References
+[1] Paul J Besl and Neil D McKay. Method for registration of
+3-d shapes. In Sensor fusion IV: control paradigms and data
+structures, pages 586–606. Spie, 1992. 5
+[2] Dingding Cai, J. Heikkila, and Esa Rahtu. Gs-pose: Gener-
+alizable segmentation-based 6d object pose estimation with
+3d gaussian splatting. 2025 International Conference on 3D
+Vision (3DV), pages 1001–1011, 2024. 2
+[3] Wei Chen, Xi Jia, Hyung Jin Chang, Jinming Duan, Linlin
+Shen, and Ales Leonardis. Fs-net: Fast shape-based network
+for category-level 6d object pose estimation with decoupled
+rotation mechanism. In Proceedings of the IEEE/CVF con-
+ference on computer vision and pattern recognition, pages
+1581–1590, 2021. 1, 2
+[4] Xingyu Chen, Fu-Jen Chu, Pierre Gleize, Kevin J Liang,
+Alexander Sax, Hao Tang, Weiyao Wang, Michelle Guo,
+Thibaut Hardin, Xiang Li, et al. Sam 3d: 3dfy anything
+in images. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition, pages 7220–7232,
+2026. 2, 3, 6, 7, 12
+[5] Yamei Chen, Yan Di, Guangyao Zhai, Fabian Manhardt,
+Chenyangguang Zhang, Ruida Zhang, Federico Tombari,
+Nassir Navab, and Benjamin Busam. Secondpose: Se (3)-
+consistent dual-stream feature fusion for category-level pose
+estimation. In 2024 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 9959–9969.
+IEEE, 2024. 1, 2, 7
+[6] Jaime Corsetti, Davide Boscaini, Changjae Oh, Andrea Cav-
+allaro, and Fabio Poiesi. Open-vocabulary object 6d pose
+estimation. In 2024 IEEE/CVF Conference on Computer Vi-
+sion and Pattern Recognition (CVPR), pages 18071–18080.
+IEEE, 2024. 1, 2
+[7] Weijian Deng, Dylan Campbell, Chunyi Sun, Jiahao Zhang,
+Shubham Kanitkar, Matt E Shaffer, and Stephen Gould. Pos3r:
+6d pose estimation for unseen objects made easy. In Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 16818–16828, 2025. 2, 3
+[8] Yan Di, Ruida Zhang, Zhiqiang Lou, Fabian Manhardt, Xi-
+angyang Ji, Nassir Navab, and Federico Tombari. Gpv-pose:
+Category-level object pose estimation via geometry-guided
+point-wise voting. In 2022 IEEE/CVF Conference on Com-
+puter Vision and Pattern Recognition (CVPR), pages 6771–
+6781. IEEE, 2022. 2
+[9] Tom Fischer, Xiaojie Zhang, and Eddy Ilg. Unified category-
+level object detection and pose estimation from rgb images
+using 3d prototypes. In 2025 IEEE/CVF International Con-
+ference on Computer Vision (ICCV), pages 9790–9800. IEEE,
+2025. 2, 7
+[10] Martin A Fischler and Robert C Bolles. A paradigm for model
+fitting with applications to image analysis and automated
+cartography. Comm. ACM, 24(6):381–395, 1981. 5
+[11] Can Gümeli, Angela Dai, and Matthias Nießner. Objectmatch:
+Robust registration using canonical object correspondences.
+In 2023 IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 13082–13091. IEEE, 2023.
+3
+[12] Ziqin Huang, Gu Wang, Chenyangguang Zhang, Ruida Zhang,
+Xiu Li, and Xiangyang Ji. Givepose: Gradual intra-class
+variation elimination for rgb-based category-level object pose
+estimation. In 2025 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 22055–22066.
+IEEE, 2025. 7
+[13] Sai Srinivas Jeevanandam, Sandeep Inuganti, Shreedhar
+Govil, Didier Stricker, and Jason Rambach. Jenga: Object se-
+lection and pose estimation for robotic grasping from a stack.
+In 2025 IEEE/RSJ International Conference on Intelligent
+Robots and Systems (IROS), pages 15824–15829. IEEE, 2025.
+1, 2
+[14] HyunJun
+Jung,
+Shun-Cheng
+Wu,
+Patrick
+Ruhkamp,
+Guangyao Zhai, Hannah Schieber, Giulia Rizzoli, Pengyuan
+Wang, Hongcheng Zhao, Lorenzo Garattoni, Sven Meier,
+et al. Housecat6d-a large-scale multi-modal category level
+6d object perception dataset with household objects in realis-
+tic scenarios. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 22498–
+22508, 2024. 2, 6, 12
+[15] Michael Kazhdan,
+Thomas Funkhouser,
+and Szymon
+Rusinkiewicz. Rotation invariant spherical harmonic repre-
+sentation of 3 d shape descriptors. In Symposium on geometry
+processing, pages 156–164, 2003. 5
+[16] Frank P Kuhl and Charles R Giardina. Elliptic fourier features
+of a closed contour. Computer graphics and image processing,
+18(3):236–258, 1982. 5
+[17] Yann Labbé, Lucas Manuelli, Arsalan Mousavian, Stephen
+Tyree, Stan Birchfield, Jonathan Tremblay, Justin Carpentier,
+Mathieu Aubry, Dieter Fox, and Josef Sivic. Megapose: 6d
+pose estimation of novel objects via render & compare. In
+Proceedings of the 6th Conference on Robot Learning (CoRL),
+2022. 1, 2
+[18] Taeyeop Lee, Byeong-Uk Lee, Myungchul Kim, and In So
+Kweon. Category-level metric scale object shape and pose
+estimation. IEEE Robotics and Automation Letters, 6(4):
+8575–8582, 2021. 2
+[19] Taeyeop Lee, Bowen Wen, Minjun Kang, Gyuree Kang, In So
+Kweon, and Kuk-Jin Yoon. Any6d: Model-free 6d pose
+estimation of novel objects. In 2025 IEEE/CVF Conference
+9
+
+
+on Computer Vision and Pattern Recognition (CVPR), pages
+11633–11643. IEEE, 2025. 1, 2, 3
+[20] Vincent Lepetit, Francesc Moreno-Noguer, and Pascal Fua.
+Ep n p: An accurate o (n) solution to the p n p problem. In-
+ternational journal of computer vision, 81(2):155–166, 2009.
+3
+[21] Vincent Leroy, Yohann Cabon, and Jérôme Revaud. Ground-
+ing image matching in 3d with mast3r. In European confer-
+ence on computer vision, pages 71–91. Springer, 2024. 2, 3,
+5, 6, 14
+[22] Weihang Li, Hongli Xu, Junwen Huang, Hyunjun Jung, Pe-
+ter KT Yu, Nassir Navab, and Benjamin Busam. Gce-pose:
+Global context enhancement for category-level object pose
+estimation. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 27154–
+27165, 2025. 1, 2, 7
+[23] Weihang Li, Lorenzo Garattoni, Fabien Despinoy, Nassir
+Navab, and Benjamin Busam.
+Object pose transformer:
+Unifying unseen object pose estimation. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR) Findings, pages 436–446, 2026. 3, 7, 14
+[24] Jiehong Lin, Zewei Wei, Changxing Ding, and Kui Jia.
+Category-level 6d object pose and size estimation using self-
+supervised deep prior deformation networks. In European
+Conference on Computer Vision, pages 19–34. Springer, 2022.
+2
+[25] Jiehong Lin, Zewei Wei, Yabin Zhang, and Kui Jia.
+Vi-
+net: Boosting category-level 6d object pose estimation via
+learning decoupled rotations on the spherical representations.
+In 2023 IEEE/CVF International Conference on Computer
+Vision (ICCV), pages 13955–13965. IEEE, 2023. 1, 2, 12
+[26] Xiao Lin, Wenfei Yang, Yuan Gao, and Tianzhu Zhang.
+Instance-adaptive and geometric-aware keypoint learning for
+category-level 6d object pose estimation. In 2024 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 21040–21049. IEEE, 2024. 1, 2, 7
+[27] Yongliang Lin, Yongzhi Su, Praveen Nathan, Sandeep Inu-
+ganti, Yan Di, Martin Sundermeyer, Fabian Manhardt, Didier
+Stricker, Jason Rambach, and Yu Zhang. Hipose: Hierarchi-
+cal binary surface encoding and correspondence pruning for
+rgb-d 6dof object pose estimation. In 2024 IEEE/CVF Con-
+ference on Computer Vision and Pattern Recognition (CVPR),
+pages 10148–10158. IEEE, 2024. 1, 2
+[28] Yongliang Lin, Yongzhi Su, Sandeep Inuganti, Yan Di, Naeem
+Ajilforoushan, Hanqing Yang, Yu Zhang, and Jason Ram-
+bach. Resolving symmetry ambiguity in correspondence-
+based methods for instance-level object pose estimation. IEEE
+Transactions on Image Processing, 34:1700–1711, 2025. 3
+[29] Jian Liu, Wei Sun, Hui Yang, Pengchao Deng, Chongpei
+Liu, Nicu Sebe, Hossein Rahmani, and Ajmal Mian. Diff9d:
+Diffusion-based domain-generalized category-level 9-dof ob-
+ject pose estimation. IEEE Transactions on Pattern Analysis
+and Machine Intelligence, 47(7):5520–5537, 2025. 2
+[30] David G Lowe. Object recognition from local scale-invariant
+features. In Proceedings of the seventh IEEE international
+conference on computer vision, pages 1150–1157. IEEE,
+1999. 3
+[31] Van Nguyen Nguyen, Thibault Groueix, Mathieu Salzmann,
+and Vincent Lepetit. Gigapose: Fast and robust novel object
+pose estimation via one correspondence. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 9903–9913, 2024. 1, 2
+[32] Maxime Oquab, Timothée Darcet, Théo Moutakanni, Huy Vo,
+Marc Szafraniec, Vasil Khalidov, Pierre Fernandez, Daniel
+Haziza, Francisco Massa, Alaaeldin El-Nouby, et al. Dinov2:
+Learning robust visual features without supervision. arXiv
+preprint arXiv:2304.07193, 2023. 3
+[33] Evin Pınar Örnek, Yann Labbé, Bugra Tekin, Lingni Ma, Cem
+Keskin, Christian Forster, and Tomas Hodan. Foundpose:
+Unseen object pose estimation with foundation features. In
+European Conference on Computer Vision, pages 163–182.
+Springer, 2024. 2, 3
+[34] Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya
+Ramesh, Gabriel Goh, Sandhini Agarwal, Girish Sastry,
+Amanda Askell, Pamela Mishkin, Jack Clark, et al. Learning
+transferable visual models from natural language supervi-
+sion. In International conference on machine learning, pages
+8748–8763. PmLR, 2021. 3
+[35] Huan Ren, Wenfei Yang, Xiang Liu, Shifeng Zhang, and
+Tianzhu Zhang. Learning shape-independent transformation
+via spherical representations for category-level object pose
+estimation. In International Conference on Learning Repre-
+sentations, pages 90178–90198, 2025. 1, 2, 7
+[36] Huan Ren, Wenfei Yang, Shifeng Zhang, and Tianzhu Zhang.
+Rethinking correspondence-based category-level object pose
+estimation. In 2025 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 1170–1179.
+IEEE, 2025. 1, 2, 7
+[37] Jiaming Sun, Zihao Wang, Siyu Zhang, Xingyi He,
+Hongcheng Zhao, Guofeng Zhang, and Xiaowei Zhou.
+Onepose: One-shot object pose estimation without cad mod-
+els. In 2022 IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), pages 6815–6824. IEEE, 2022.
+2
+[38] Meng Tian, Marcelo H Ang Jr, and Gim Hee Lee. Shape
+prior deformation for categorical 6d object pose and size
+estimation. In Proceedings of the European Conference on
+Computer Vision (ECCV), 2020. 1, 2
+[39] S. Umeyama. Least-squares estimation of transformation
+parameters between two point patterns. IEEE Transactions
+on Pattern Analysis and Machine Intelligence, 13(4):376–380,
+1991. 5
+[40] He Wang, Srinath Sridhar, Jingwei Huang, Julien Valentin,
+Shuran Song, and Leonidas J. Guibas. Normalized object
+coordinate space for category-level 6d object pose and size
+estimation. In The IEEE Conference on Computer Vision and
+Pattern Recognition (CVPR), 2019. 1, 2, 6, 12
+[41] Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea
+Vedaldi, Christian Rupprecht, and David Novotny. Vggt:
+Visual geometry grounded transformer. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, 2025. 3, 6, 7, 14
+[42] Qianqian Wang, Yifei Zhang, Aleksander Holynski, Alexei A.
+Efros, and Angjoo Kanazawa. Continuous 3d perception
+10
+
+
+model with persistent state. In 2025 IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages
+10510–10522, 2025. 3
+[43] Shuzhe Wang, Vincent Leroy, Yohann Cabon, Boris
+Chidlovskii, and Jerome Revaud. Dust3r: Geometric 3d vi-
+sion made easy. In 2024 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 20697–20709,
+2024. 2, 3
+[44] Jiaxin Wei, Xi-Bin Song, Weizhe Liu, Laurent Kneip, Hong-
+dong Li, and Pan Ji. Rgb-based category-level object pose
+estimation via decoupled metric scale recovery. 2024 IEEE In-
+ternational Conference on Robotics and Automation (ICRA),
+pages 2036–2042, 2023. 7
+[45] Bowen Wen, Wei Yang, Jan Kautz, and Stanley T. Birchfield.
+Foundationpose: Unified 6d pose estimation and tracking
+of novel objects. 2024 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 17868–17879,
+2023. 2
+[46] Xiao-Yang Wu, Daniel DeTone, Duncan Peter Frost, Tian-
+wei Shen, Christopher Xie, Nan Yang, Jakob Julian Engel,
+Richard A. Newcombe, Heng-Shuang Zhao, and Julian Straub.
+Sonata: Self-supervised learning of reliable point representa-
+tions. 2025 IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), pages 22193–22204, 2025. 3
+[47] Hong-Li Xu, Jia-Qi Hu, Jun-Wen Huang, Bo-Yang Zhong,
+Peter KT Yu, Nassir Navab, Benjamin Busam, and Slobodan
+Ilic. Pose anything anywhere:model-free object poses from
+arbitrary references. In European Conference on Computer
+Vision, 2026. 1, 2, 3
+[48] Jiyao Zhang, Mingdong Wu, and Hao Dong. Generative
+category-level object pose estimation via diffusion models.
+Advances in Neural Information Processing Systems, 36, 2024.
+2
+[49] Ji-Yao Zhang, Wei-Yao Huang, Bo Peng, Ming-Dong Wu, Fei
+Hu, Zi-Jian Chen, Bo Zhao, and Hao Dong. Omni6dpose: A
+benchmark and model for universal 6d object pose estimation
+and tracking. In European Conference on Computer Vision,
+2024. 2, 7, 12
+[50] Ruida Zhang, Ziqin Huang, Gu Wang, Chenyangguang Zhang,
+Yan Di, Xingxing Zuo, Jiwen Tang, and Xiangyang Ji. Lapose:
+Laplacian mixture shape modeling for rgb-based category-
+level object pose estimation. In European Conference on
+Computer Vision, pages 467–484. Springer, 2024. 2, 7
+11
+
+
+A. Details of Evaluation Protocol
+Angular error. Rotation errors in the paper are a geodesic
+angle on SO(3),
+∠(R) = arccos
+
+1
+2
+ tr R −1
+
+∈[0, 180◦],
+(S1)
+and for two rotations ∠(R, R′) = ∠(R⊤R′), a metric on
+SO(3) that is invariant under conjugation, ∠(Q⊤R Q) =
+∠(R). A subscript quotients it by a symmetry group G:
+∠G(R, R′) = min
+S∈G ∠
+ R⊤R′S
+
+.
+(S2)
+Each benchmark is scored under its own convention: House-
+Cat6D [14] quotients the vertical axis of categories, bottle,
+can and glass, following VI-Net [25]. REAL275 [40] does
+the same for bottle, bowl, and can, and ROPE [49] uses each
+instance’s annotated symmetry order.
+Detected symmetry.
+To keep the RestPose pipeline
+annotation-free, our canonicalization detects the symmetry
+of each generated mesh instance’s geometry and quotients it
+instead of using the dataset’s annotated symmetry. We mea-
+sure self-similarity by the 95th-percentile nearest-neighbour
+distance d(·, ·) between a shape and a rotated copy of itself,
+and take
+G(M) =
+
+S : d(SM, M) < τsym
+	
+,
+(S3)
+with τsym = 0.02 extent(M), searching the 24 cube rota-
+tions of the rest frame, the n-fold rotations about each of its
+axes, and a 15◦sweep per axis that detects a continuous axis
+and yields the set A(M) of Eq. (9).
+The ROPE relative metric. ROPE did not publicly release
+its object meshes, so there are no CAD absolute frames
+available. The benchmark is scored on pairs of frames of
+one object. With Rcio our estimate in frame i and R∗
+cia the
+annotation, the residual is
+εij = ∠sym
+ I, R∗⊤
+ciaRcioR⊤
+cjoR∗
+cja
+
+.
+(S4)
+Our estimates are measured in our canonical and the annota-
+tions in the benchmark’s, which differ by a per-instance
+offset Rao.
+If our estimate is exact up to that offset,
+Rcio = R∗
+ciaRao in every frame, then
+R∗⊤
+cia
+ R∗
+ciaRao
+ R∗
+cjaRao
+⊤R∗
+cja = RaoR⊤
+ao = I, (S5)
+so a constant canonical offset cancels exactly and the metric
+measures pose alone. An offset that varies between frames
+does not cancel, and that is precisely the discrete flip of
+Sec. 3.4, so the metric still sees the error canonicalization
+can cause. We report εij as class means over the 149 classes.
+Why rotation thresholds rather than ADD(-S). Unseen-
+object methods often report ADD(-S) or a BOP average
+recall, but these metrics do not depend on the choice of
+canonical frame, by construction. If our frame differs from
+the benchmark’s by a fixed Rao, so that our model is po =
+R⊤
+aopa and our estimate is ˆRco = R∗
+caRao with ˆtco = t∗
+ca.
+Therefore, each model point, transformed by our estimate,
+lands exactly where the annotated pose also transforms it in
+the following way:
+ˆRco po + ˆtco = R∗
+caRaoR⊤
+aopa + t∗
+ca = R∗
+capa + t∗
+ca,
+(S6)
+so ADD and ADD-S are zero while the rotation error ∠(Rao)
+may be anything. This is what allows reference-based meth-
+ods to report on shared splits without needing an annotated
+canonical frame (Tab. 1).
+We therefore report each benchmark under the protocol
+of its category-level literature. Its rotation thresholds depend
+on the frame, so we first express our estimates in the bench-
+mark’s frame with Eq. (13). Any disagreement between F
+on our generated mesh and F on the GT CAD then counts
+as rotation error even when the pose is right, which caps
+our scores (Tab. 6, bottom). We therefore count this error
+too rather than switch to a metric that ignores our computed
+canonical frame.
+The SAM-3D baseline. The SAM-3D [4] rows of Tabs. 2
+and 3 read the generator’s own pose output, a direct regres-
+sion of rotation, translation and scale with no correspondence
+step. SAM-3D runs on every detection with the same inputs
+as our corresponding variant, and every run generates a new
+mesh. Each generation is in its own canonical frame, so we
+register every generated mesh to the reference CAD sepa-
+rately, with 24 cube-rotation starts and ICP, which is more
+generous than our single alignment per object in Eq. (13).
+Pose annotations for evaluation then follow each bench-
+mark’s convention. With this expensive process of generat-
+ing and registering on every frame, the results are decent but
+not close to the SOTA. A regressed pose is therefore useful
+across views only in a frame that stays fixed, which is the
+frame our approach computes.
+B. On Canonicalization
+Why the flips are exactly four. The candidate set Φk of
+Sec. 3.4 is forced by the construction, and it is a group.
+Equation (7) fixes the frame in two stages, and each leaves
+a half turn (180◦) undetermined. Equation (4) selects one
+stable family, so the up-axis is inverted whenever the op-
+posing family is about as probable, the near-tie of Sec. 3.2.
+Equation (6) then fixes the rotation about that axis only
+modulo 180◦, and the third moment that breaks this tie
+is an odd statistic, which goes to zero when the shape is
+symmetric under the half turn, and is small when it is near-
+symmetric. The two ambiguities are independent, one of
+the up-axis and one about it, so there are 2 × 2 = 4 can-
+12
+
+
+agree after F
+disagree
+gen.
+CAD
+gen.
+CAD
+gen.
+CAD
+bottle
+δ = 0.3 ±
+δ = 0.3 ±
+δ = 91.5 ±
+box
+δ = 1.8 ±
+δ = 3.0 ±
+δ = 119.1 ±
+cutlery
+δ = 1.6 ±
+δ = 2.4 ±
+δ = 176.0 ±
+remote
+δ = 0.5 ±
+δ = 1.0 ±
+δ = 120.0 ±
+agree after F
+disagree
+gen.
+CAD
+gen.
+CAD
+gen.
+CAD
+shoe
+δ = 0.8 ±
+δ = 0.9 ±
+δ = 179.5 ±
+teapot
+δ = 0.8 ±
+δ = 1.0 ±
+δ = 179.4 ±
+tube
+δ = 0.2 ±
+δ = 6.4 ±
+δ = 124.5 ±
+camera
+δ = 6.4 ±
+δ = 7.5 ±
+δ = 116.9 ±
+Figure S1. F on the generated mesh and on its GT CAD. Each pair is one object, the mesh generated from a single image (gen.) and
+the object’s GT CAD, both after F. Seven categories come from HouseCat6D, drawn from all its scenes since the method has no training,
+and the cameras from REAL275. Each row shows the two agreeing objects with the lowest δ and the disagreeing one with the highest.
+The failures are discrete, a different resting face for bottle, box, remote, tube and camera, and a 180◦turn for cutlery, shoe and teapot, the
+near-ties of Sec. 4.5.
+didates. With the frame y-up, as Eq. (7) leaves it, the az-
+imuth half turn is Roty(π) = diag(−1, 1, −1), the inver-
+sion is Rotx(π) = diag(1, −1, −1), and their composition
+is Rotz(π) = diag(−1, −1, 1). These four rotations com-
+mute, are each their own inverse and are closed under com-
+position, so they form the Klein four-group Z/2 × Z/2:
+Φk ∈{I, Rotx(π), Roty(π), Rotz(π)}.
+Measuring canonicalization agreement. In Table 6, its top
+block shows the extent of our canonicalization F across the
+instances of the same class. Writing Roka = F(Mk) for the
+canonical of the k-th CAD of a class and Gk for its detected
+symmetry group, we score every pair from both sides,
+δkℓ= min
+ ∠Gk(Roka, Roℓa), ∠Gℓ(Roℓa, Roka)
+
+, (S7)
+take the best-connected instance as the consensus and report
+its deviations from all the others,
+k∗= arg max
+k
+{ ℓ: 0 < δkℓ< 15◦}
+,
+{ δk∗ℓ}ℓ̸=k∗,
+(S8)
+averaged over classes. The bottom block of the table is the
+same formulation, but once per onboarded object, between F
+on our generated mesh and on that object’s reference CAD,
+δ = ∠G
+ F(Mgen), F(MCAD)
+
+.
+(S9)
+The up-axis columns of the table score a single direction
+instead of a frame. Each generated mesh is registered to
+its own reference CAD, and two up directions are mapped
+into the CAD frame, the generator’s +Y and the up-axis of
+the most probable stable family alone. Their consistency
+across instances is measured as above, and their agreement
+per object against the CAD’s own up-axis.
+Tie-aware agreement. Equation (S9) computes the agree-
+ment with the single best alignment, and reported in Tab. 6.
+However, a near-symmetric object looks almost the same
+after a rotation by 180◦about one of its axes, so the cor-
+rect alignment of the generated mesh to the CAD and the
+alignment rotated by 180◦reach almost the same Chamfer
+distance, and the best alignment can land on the rotated one
+by a tiny margin. Counting every alignment within 10% of
+the best Chamfer distance as equally good and keeping the
+smallest angle among them - the agreement rate on House-
+Cat6D rises within 15◦, with beyond 90◦decreasing, and
+REAL275 also shows the same behaviour in Tab. S1. The
+agreement reported in Tab. 6 is therefore conservative. The
+native frame n of the generated mesh is the generator’s con-
+vention. Scored the same way against the dataset’s frame, it
+agrees on far fewer objects than our canonical frame o.
+C. More Implementation Details
+Facet merging process. Section 3.2 merges resting facets
+whose up-axes agree within 15◦and pools their probabilities
+into Pfam, but the normals of the facets are not averaged.
+Facets are visited in order of decreasing Pf, the first unvis-
+ited one (the most probable of the merged facets) seeds a
+13
+
+
+F frame (o)
+SAM-3D native frame (n)
+strict
+tie-aware
+strict
+tie-aware
+<15◦>90◦<15◦>90◦<15◦>90◦<15◦>90◦
+HouseCat6D
+67.4
+32.7
+79.6
+18.4
+26.5
+49.0
+32.7
+34.7
+REAL275
+66.7
+22.2
+72.2
+16.7
+55.6
+33.3
+61.1
+27.8
+Table S1. RestPose (o) vs SAM-3D (n) frames. F frame: F on
+the generated mesh against F on its CAD; its strict columns are
+from Tab. 6. Native frame: the generated mesh’s own frame against
+the CAD’s. Bold marks the better frame under the same scoring.
+HouseCat6D
+REAL275
+ROPE
+V
+5◦2cm 10◦2cm 5◦0.2d 10◦0.2d < 5◦< 10◦
+1
+42.9
+54.2
+26.4
+47.3
+34.6
+51.8
+2
+45.9
+57.9
+29.6
+53.8
+35.5
+52.7
+4
+47.6
+58.8
+32.1
+61.0
+37.7
+55.7
+8
+50.2
+60.4
+32.7
+61.3
+39.9
+58.8
+16
+55.2
+65.9
+38.1
+62.8
+44.7
+65.9
+Table S2. Support size V vs. performance of the multi-view stages
+on the three benchmarks (Omni6D ROPE only uses labelling stage
+without the consensus vote). V = 1 is the single view, and V = 16
+is the multi-view row of Tabs. 2 to 4.
+family, and every unvisited facet within the tolerance (15◦)
+of that seed joins it. The family keeps the seed’s up-axis and
+placement, the seed being by construction its most probable
+member. We do this because: A mean direction over a 15◦
+cone is in general not the normal of any hull facet, so the
+frame it induced would not itself be a resting orientation,
+which is the property Eq. (2) exists to guarantee.
+Multi-view labelling. Here, each object is processed post-
+hoc with its current frame and 15 further frames of the same
+object, strided uniformly over its track, so V = 16. Equa-
+tion (11) uses the truncation τ = 30◦and is minimised by
+iterated conditional modes from 128 initialisations, each of
+which pins one frame’s label and propagates from it, keeping
+the labelling of lowest cost.
+Support size. Table S2 varies V . Every support size im-
+proves on the single view on all three benchmarks, and the
+full V = 16 is best in every column. The reference method,
+OPT-Pose [23] reports a four-view variant on HouseCat6D
+only, and our single-view row already exceeds it there at
+5◦2 cm, 42.9 against 36.9, so the comparison does not rest
+on multi-view processing.
+Matcher choice.
+We choose a pairwise matcher
+MASt3R [21] to get the correspondences. Substituting a
+feed-forward multi-view model VGGT [41] for it, is worse
+on 9 of 10 HouseCat6D categories, with a median rotation
+error of 39.5◦against 5.9◦, and is 5× slower. Therefore, we
+use VGGT only for its depth and the camera predictions in
+the multi-view processing case.
+14

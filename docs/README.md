@@ -48,7 +48,7 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-11-29</span>
+      <span class="dpr-home-dashboard-kicker">2026-11-30</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
     <strong class="dpr-home-dashboard-count">共 25 篇</strong>
@@ -58,7 +58,7 @@
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>10</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>15</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-11-29 00:32:18 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-11-30 01:03:35 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -70,8 +70,8 @@
   </div>
   <div class="dpr-home-dashboard-body">
 <p>今日共生成 25 篇推荐（精读 10 篇，速读 15 篇）</p>
-<p>精读：《InfoField3D: Differentiable Information Field for Embodied Task-Oriented View Planning》（9.0/10）, 《Foresight Forcing: Learning Spatial Foresight for Robotic Manipulation》（9.0/10）</p>
-<p>速读：《VG-Steer: Visual-Geometric Policy Steering from In-Context Aligned Abstractions》（8.0/10）, 《Verify2Act: Critic-Guided Latent World Models for Verifying Language-Conditioned Manipulation Plans》（8.0/10）, 《Accord: Universal Online Metric Localization and Dense Mapping from one Camera and an IMU》（8.0/10）</p>
+<p>精读：《Xtream: An Explicit Metric State for Large-Scale Streaming Reconstruction》（9.0/10）, 《RoboHarness-RL: Agentic Reinforcement Learning for VLM-Based Robot Manipulation》（9.0/10）</p>
+<p>速读：《MomentMem: Memorizing Key Moments for Robot Manipulation》（8.0/10）, 《TacHOI: Contact-Aware Object Reconstruction and Tracking for Egocentric Videos》（8.0/10）, 《FlowScope: 3D Scene Flow Pretraining Improves Surgical Robot Policies》（8.0/10）</p>
 <p>这些结果覆盖了当下较热的方向，建议先看精读区论文的关键问题与方法。</p>
   </div>
 </section>
@@ -84,9 +84,9 @@
     <strong class="dpr-home-dashboard-count">10 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="InfoField3D: Differentiable Information Field for Embodied Task-Oriented View Planning">InfoField3D: Differentiable Information Field for Embodied Task-Oriented View Planning</span></li><li><span class="dpr-home-dashboard-paper-title" title="Foresight Forcing: Learning Spatial Foresight for Robotic Manipulation">Foresight Forcing: Learning Spatial Foresight for Robotic Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="WeaveVLA: 3D Relational Grounding for Vision-Language-Action Models">WeaveVLA: 3D Relational Grounding for Vision-Language-Action Models</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Xtream: An Explicit Metric State for Large-Scale Streaming Reconstruction">Xtream: An Explicit Metric State for Large-Scale Streaming Reconstruction</span></li><li><span class="dpr-home-dashboard-paper-title" title="RoboHarness-RL: Agentic Reinforcement Learning for VLM-Based Robot Manipulation">RoboHarness-RL: Agentic Reinforcement Learning for VLM-Based Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="ActiveBridge: Scaling Active Prior for Robots through Egocentric Perception-Interaction Modeling">ActiveBridge: Scaling Active Prior for Robots through Egocentric Perception-Interaction Modeling</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">embodied-ai <strong>8</strong></span><span class="dpr-home-dashboard-tag">feed-forward <strong>1</strong></span><span class="dpr-home-dashboard-tag">part-seg <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">embodied-ai <strong>5</strong></span><span class="dpr-home-dashboard-tag">feed-forward <strong>2</strong></span><span class="dpr-home-dashboard-tag">surf-recon <strong>2</strong></span><span class="dpr-home-dashboard-tag">part-seg <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -97,9 +97,9 @@
     <strong class="dpr-home-dashboard-count">15 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="VG-Steer: Visual-Geometric Policy Steering from In-Context Aligned Abstractions">VG-Steer: Visual-Geometric Policy Steering from In-Context Aligned Abstractions</span></li><li><span class="dpr-home-dashboard-paper-title" title="Verify2Act: Critic-Guided Latent World Models for Verifying Language-Conditioned Manipulation Plans">Verify2Act: Critic-Guided Latent World Models for Verifying Language-Conditioned Manipulation Plans</span></li><li><span class="dpr-home-dashboard-paper-title" title="Accord: Universal Online Metric Localization and Dense Mapping from one Camera and an IMU">Accord: Universal Online Metric Localization and Dense Mapping from one Camera and an IMU</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="MomentMem: Memorizing Key Moments for Robot Manipulation">MomentMem: Memorizing Key Moments for Robot Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="TacHOI: Contact-Aware Object Reconstruction and Tracking for Egocentric Videos">TacHOI: Contact-Aware Object Reconstruction and Tracking for Egocentric Videos</span></li><li><span class="dpr-home-dashboard-paper-title" title="FlowScope: 3D Scene Flow Pretraining Improves Surgical Robot Policies">FlowScope: 3D Scene Flow Pretraining Improves Surgical Robot Policies</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">embodied-ai <strong>6</strong></span><span class="dpr-home-dashboard-tag">feed-forward <strong>5</strong></span><span class="dpr-home-dashboard-tag">part-seg <strong>2</strong></span><span class="dpr-home-dashboard-tag">geometry <strong>1</strong></span><span class="dpr-home-dashboard-tag">surf-recon <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">embodied-ai <strong>8</strong></span><span class="dpr-home-dashboard-tag">feed-forward <strong>3</strong></span><span class="dpr-home-dashboard-tag">geometry <strong>3</strong></span><span class="dpr-home-dashboard-tag">surf-recon <strong>1</strong></span></div>
 </section>
 </div>
 
