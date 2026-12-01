@@ -1,0 +1,1678 @@
+InstanceRecon: Instance-Decomposed Scene Reconstruction from Sparse Views
+Katharina Schmid1
+Nicolas von L¨utzow1
+Jozef Hladk´y2
+Angela Dai1
+Matthias Nießner1
+1Technical University of Munich
+2Computing Systems Lab, Huawei Technologies, Switzerland
+Object-Decomposed Reconstruction
+RGB Input
+Per-Instance Meshes
+…
+Figure 1. InstanceRecon. Given a sparse set of posed RGB images (top left), our method reconstructs the scene (bottom left) as a set
+of complete, high-fidelity per-instance PBR meshes (right). All objects are generated jointly by a single scene-level model, so they are
+consistently placed in the scene, yet each object is a separate, complete mesh, including surfaces that are occluded or hidden where objects
+touch.
+Abstract
+We introduce a new approach to instance-decomposed 3D
+scene reconstruction from sparse multi-view RGB images,
+producing indoor scenes whose objects are individually
+complete, editable, and high-fidelity. Rather than recon-
+structing objects independently and composing them after-
+ward, we formulate scene reconstruction as the joint gen-
+eration of N volumes in a shared coordinate frame.
+We
+distribute instances across volumes via proximity-weighted
+graph coloring with soft constraints: touching objects are
+placed in different volumes, and where no valid coloring
+exists, only the least-close contacts share one. Each vol-
+ume thus contains a variable number of spatially separated
+objects, keeping N small and independent of scene com-
+plexity, while each object can be extracted as a complete
+3D entity. We lift a strong object-level 3D generative prior
+to this representation and jointly infer object geometry and
+spatial arrangement with a single scene-level model, guided
+by per-volume geometry conditioning. This joint formula-
+tion improves reconstruction quality over compositional ap-
+proaches, while the volume-based representation scales to
+scenes with an arbitrarily large number of objects.
+1. Introduction
+We address the task of reconstructing object-decomposed
+indoor scenes from a sparse set of posed multi-view RGB
+images. Conventional 3D reconstruction recovers the scene
+as a single surface, which suffices for viewing but not for
+interaction: objects cannot be moved, edited, or simulated
+individually. Our goal is therefore a scene in which every
+object is a complete, separate 3D entity. Such digital repli-
+cas of real environments are valuable across many domains:
+a robot could be trained to act in a user’s actual living room,
+an occupant could virtually rearrange furniture to explore
+alternative layouts, an engineer could simulate how a real
+house responds to an earthquake, and a designer could turn
+1
+arXiv:2611.37891v1  [cs.CV]  27 Nov 2026
+
+
+a captured space into an editable setting for a game or vir-
+tual experience. Today, however, producing them typically
+requires specialized scanners or extensive manual model-
+ing. Reconstructing them from a handful of casually cap-
+tured photographs would make them widely accessible.
+Reconstructing such scenes from sparse images, how-
+ever, is a highly underconstrained inverse problem. Recov-
+ering complete 3D geometry from 2D observations is diffi-
+cult in itself, and with only a few views, large parts of the
+scene remain unobserved. In addition, the scene must be
+decomposed into individual objects, a task that is ambigu-
+ous in cluttered environments with heavy occlusion. Each
+object must be reconstructed completely, including surfaces
+that are never visible, such as contact regions between ad-
+jacent objects. Finally, the inferred structure must remain
+consistent with the observations and across objects.
+Recent approaches increasingly leverage strong object-
+level 3D generative priors to reconstruct scenes composi-
+tionally, generating individual objects and assembling them
+into a common scene [10, 34, 43, 51]. While this yields
+impressive object-level fidelity, independent reconstruction
+often introduces inconsistencies in relative position, scale,
+and orientation, resulting in inaccurate spatial relationships
+and globally incoherent scenes. A smaller body of work in-
+stead reconstructs all object instances jointly, for example,
+by jointly optimizing per-object SDFs or jointly generat-
+ing per-instance latent representations [33, 49, 55, 62]. By
+modeling interactions between objects during reconstruc-
+tion, these approaches can improve global scene consis-
+tency. However, their computational cost typically grows
+with the number of object instances, limiting them to scenes
+with relatively few objects and making it difficult to scale to
+more complex environments.
+In this work, we jointly reconstruct all objects in a scene,
+at a generation cost that does not scale with their number.
+Our key observation is that objects only need to be sep-
+arated where they touch. We therefore represent a scene
+by a small, fixed number of N volumes in a shared co-
+ordinate frame, each holding a variable number of spa-
+tially separated objects. We assign objects to volumes via
+proximity-weighted graph coloring, so that touching ob-
+jects are generated in different volumes and every object,
+including its contact surfaces, can be extracted as a com-
+plete mesh. We generate all volumes jointly by lifting a
+state-of-the-art object-level 3D generative prior to this rep-
+resentation, and condition each volume on its own TSDF
+from predicted depth and instance masks to resolve which
+volume holds which object.
+To summarize, our contributions are:
+• We introduce an N-volume scene representation that sep-
+arates touching objects into a small, fixed number of vol-
+umes via weighted graph coloring with soft constraints.
+It yields complete, separable instance meshes at a gener-
+ation cost independent of the number of objects.
+• We lift a 3D object generative prior to this decomposed
+scene setting by denoising all volumes jointly in a single
+scene-level transformer.
+• We condition each volume on its own TSDF fused from
+predicted depth and instance masks, which resolves the
+ambiguity of which volume generates which object.
+2. Related Work
+Compositional reconstruction.
+Many recent methods
+compose scenes from individually obtained objects. Each
+object is first generated with an object-level prior [7, 10,
+34, 43, 46, 59, 60], sometimes after completing its oc-
+cluded view in image space [1, 3, 41], or retrieved [16],
+and then positioned.
+Some methods predict pose with
+shape [7, 46, 60].
+Others generate objects directly in a
+scene-anchored frame: ShapeR [43] conditions on the ob-
+ject’s metric SLAM points, WorldSculpt [34] generates in
+a frame given by its 3D box and an anchor view, and 3D-
+Fixer [59] completes objects in place on estimated geome-
+try. The rest place objects afterward via pose optimization
+against estimated geometry [3, 41], detected 3D boxes [16],
+correspondences as in ReplicateAnyScene [10], scan align-
+ment [1], scene graphs [54], or editor feedback [38]. Poses
+and sometimes shapes may then be refined for physical
+plausibility [17, 19, 29, 51, 56]. Throughout, each object’s
+geometry is obtained independently, with inter-object rela-
+tions entering only through placement or refinement; place-
+ment errors can cause misaligned or intersecting objects,
+and the cost grows with the number of objects. We instead
+generate all objects jointly with their arrangement.
+Joint reconstruction.
+Other methods model the scene as
+a whole.
+Holistic generative methods produce complete
+scenes from images [42] or partial scans [30], but with-
+out object identity.
+Decomposed neural fields represent
+all objects jointly, adding overlap constraints [49], physical
+plausibility [32], or per-object generative completion [33];
+others decompose scenes for segmentation and editing [28,
+57, 62] or complete objects with Gaussians [55]. Gener-
+ative methods denoise one component per object or part
+with cross-component attention [15, 20, 22, 31], optionally
+plus an environment component [27], condition instances
+on scene context [23], or aggregate observations of related
+objects [50]. These methods share context, but each ob-
+ject keeps its own representation, so the cost grows with the
+number of objects; feed-forward regression avoids this but
+lacks a generative prior and was evaluated only on tabletop
+scenes [11]. Closest to ours, PartPacker [45] generates an
+object’s parts in two volumes, placing touching parts in dif-
+ferent ones so that the cost is independent of the number of
+parts. We extend this to N volumes and entire scenes, with
+soft constraints for contacts that cannot all be separated.
+2
+
+
+Geometry Condition
+Posed RGB Input
+Joint Generation
+Output
+Per-Instance 
+Meshes
+Dense 
+Projection
+Sparse 
+Projection
+Proximity Graph Coloring
+Image Condition
+Global Attention
+Global Attention
+Vol. 0
+Vol. 1
+Vol. 2
+Vol. 3
+Vol. 0
+Vol. 1
+Vol. 2
+Vol. 3
+TSDF 0
+TSDF 1
+TSDF 2
+TSDF 3
+Per-
+Instance Points
+DINO
+DA3 + SAM3
+Sparse Structure Model
+LoRA
+Shape Model
+LoRA
+Figure 2. Pipeline overview. From the posed RGB input images, we predict depth and multi-view consistent instance masks, assign each
+instance to one of N volumes, and fuse a per-volume TSDF as geometry condition (bottom left). Together with a 3D image condition lifted
+from projected image features (top), these guide a single model that generates all volumes jointly with global attention (bottom middle).
+Instances are extracted from each volume as separate PBR meshes (right).
+3. Method
+Given an unordered set of M RGB images I = {Ik}M
+k=1
+with known intrinsics Kk and extrinsics Tk, our goal is to
+reconstruct the scene as a set of complete meshes
+S = {Ms} ∪{Mj}J
+j=1
+(1)
+in a common world frame, where Ms is the room structure
+(floor, walls, and ceiling) and M1, . . . , MJ are the indi-
+vidual objects. The number of objects J is not known in
+advance.
+Our key idea is to distribute the objects over a small,
+fixed number N of volumes such that touching objects are
+kept apart (Sec. 3.2). A single scene-level model built on
+TRELLIS.2 and GenRecon (Sec. 3.1) generates all vol-
+umes jointly (Sec. 3.3), conditioned on the images and a
+per-volume geometry condition (Sec. 3.4), and covers large
+scenes with chunks (Sec. 3.5). Fig. 2 gives an overview.
+3.1. Preliminaries
+TRELLIS.2 [53] generates a 3D asset in three conditional
+flow-matching stages: a sparse structure stage generates a
+dense latent grid that decodes to a coarse voxel occupancy;
+a shape stage generates a structured latent on the occupied
+voxels, which decodes to a mesh; and a texture stage gen-
+erates a second structured latent on the same voxels, condi-
+tioned on the shape latent, which decodes to PBR attributes.
+GenRecon [42] extends TRELLIS.2 from objects to
+multi-view scene reconstruction. It lifts DINO [44] features
+from the posed views into a 3D feature grid aligned with the
+latent grid and covers large scenes using spatially localized
+chunks. Its output is a single mesh without object identity:
+where two objects touch, only one surface exists between
+them, so they cannot be separated into complete instances.
+3.2. N-Volume Scene Representation
+Generating each object individually yields complete ob-
+jects, but costs grow with their number, and the objects are
+generated without scene context. Since objects need to be
+kept apart only where they touch, it suffices to distribute
+them over a few volumes such that no two touching objects
+share one: a graph-coloring problem with objects as nodes,
+contacts as edges, and volumes as colors. PartPacker [45]
+uses this idea to pack the parts of a single object into two
+volumes; we extend it to N volumes and entire scenes, and
+relax it where no valid coloring exists.
+Representation.
+We represent a scene by N co-located
+volumes X0, . . . , XN−1: all volumes cover the same re-
+gion of 3D space with identical position, orientation, and
+extent, and differ only in which objects they contain. An
+assignment cj ∈{0, . . . , N−1} places every element j ∈
+{s, 1, . . . , J} of S in exactly one volume, so that each vol-
+ume is the union of its meshes, Xv = S
+j: cj=v Mj. The
+room structure always lies in volume 0, and it can also con-
+tain objects that do not touch the structure. The number of
+volumes is fixed (we use N=4), but the number of objects
+per volume is not, so the generation cost does not grow with
+3
+
+
+Scene Chunk
+Scene Chunk
+Proximity Graph
+Proximity Graph Coloring
+Volume Assignments
+23
+24
+17
+35
+0
+20
+48
+28
+0
+0
+Figure 3. Instance-to-volume assignment at training time. Given a scene chunk with per-instance meshes (1), we build a proximity
+graph, where all instances close to each other are connected (2). Using the pairwise mesh distances dij, we solve a weighted minimum
+N-coloring problem that encourages only the most distant instance pairs to share the same color (3). Based on these colorings, we divide
+the instances into the N co-located volumes (4).
+the number of objects in the scene.
+Volume assignment.
+We build a proximity graph G =
+(V, E) over the objects and a single structure node s, into
+which all structural elements are merged. Two nodes are
+connected if they are close in 3D space, with a positive
+weight wij that measures their proximity. We then solve
+the weighted minimum-conflict N-coloring
+c∗= arg min
+c : cs=0
+X
+(i,j)∈E
+wij 1[ci = cj]
+(2)
+with CP-SAT [36].
+The constraints are soft because a
+conflict-free coloring does not always exist: 3D contact
+graphs need not be planar. In such cases, Eq. (2) places
+the conflicts on the pairs with the smallest total weight, so
+touching pairs stay separated whenever possible (Fig. 3).
+Only the graph construction differs between training and
+inference: For training, nodes are connected if their min-
+imum surface distance dij is below a threshold τ, with
+wij = 1 + λ (1 −dij/τ) and a large λ, so that touch-
+ing pairs are the most expensive to merge. For inference,
+each instance is lifted with the depth into a voxel set Vi,
+and wij =
+(Vi ⊕Br) ∩(Vj ⊕Br)
+ counts the overlap of
+the sets dilated by a ball Br, which is robust to noise in the
+lifted points.
+Instance extraction.
+Since the objects within a vol-
+ume are separated, we recover ˆS from the generated vol-
+ume meshes ˆ
+Xv by connected components. We voxelize
+each mesh surface at a fine resolution, label it with 26-
+connectivity, merge components below a minimum surface
+area into a nearby large component or discard them as
+floaters, and assign every face to its nearest kept voxel. The
+largest component of volume 0 is the room shell ˆ
+Ms.
+3.3. Joint N-Volume Generation
+We fine-tune all three TRELLIS.2 [53] stages to jointly gen-
+erate the N volumes. In every stage, we concatenate the
+tokens of all volumes into a single sequence: in the sparse
+structure stage, the flattened dense latent grids zv (length
+N · R3); in the shape and texture stages, the sparse tokens
+on the occupied voxels of every volume. Since tokens at
+the same position p in different volumes share their posi-
+tional encoding, we add a learnable volume embedding ev
+to each token. Global attention across all tokens keeps the
+volumes spatially consistent and lets them agree on which
+volume generates which object. Each stage is fine-tuned
+with LoRA [14] on the attention and MLP layers; only
+the adapters, the volume embeddings, and the conditioning
+modules are trained.
+3.4. Volume-Aware Conditioning
+The model receives an image condition f, shared by all vol-
+umes, and in the sparse structure stage, a geometry con-
+dition gv per volume. Both are feature grids aligned with
+the latent grid. Before every transformer block, each passes
+through its own zero-initialized linear layer and is added to
+the token at the same grid position.
+3D image condition.
+Following GenRecon [42], we
+project DINO v3 [44] features of all views into 3D, but
+onto a grid twice as fine as the latent grid. The features of
+each fine voxel are aggregated across views using learned
+weights in the style of IBRNet [48], and a small 3D CNN
+then reduces the grid to the latent resolution.
+All three
+stages use this condition, and the image cross-attention of
+TRELLIS.2 receives an empty context.
+3D geometry condition.
+Since f is identical for all vol-
+umes, many assignments explain it equally well, and with-
+out further cues the model struggles to commit to one: ob-
+jects appear in two volumes, are split across volumes, or
+are missing (Sec. 4.3). The sparse structure stage therefore
+also receives the intended assignment: we lift the instance
+masks with the per-view metric depth into per-instance
+4
+
+
+point clouds and assign them to volumes with Eq. (2). Fol-
+lowing this assignment, we fuse one TSDF Tv per volume
+from the depth pixels of its instances, while the pixels of all
+other volumes only contribute free space, since an object of
+volume v may be hidden behind them. Pixels without a vol-
+ume (uncertain mask borders, and undetected objects) are
+fused into an additional unassigned TSDF T∅, so that their
+geometry is not lost. A small 3D CNN, shared across vol-
+umes, encodes [Tv, T∅] into gv. During training, the assign-
+ment is derived from the ground-truth meshes (Sec. 3.2) and
+applied to ground-truth instance masks, whereas the depth
+is predicted by the same estimator as at inference time, so
+the 3D geometry condition includes realistic depth errors.
+To make the model robust to imperfect predicted masks,
+we corrupt the ground-truth masks with the error types we
+observe in predictions, such as missed or split instances,
+boundary jitter, spurious masks, and wrong volumes.
+Two-scale guidance.
+We drop f and g independently dur-
+ing training, which enables classifier-free guidance [13]
+with one scale per condition, as in InstructPix2Pix [5]:
+ˆv = v∅+ simg
+ vf −v∅
+
++ sgeo
+ vf,g −vf
+
+,
+(3)
+where v∅, vf, and vf,g are the predictions without condi-
+tion, with the image condition, and with both conditions.
+3.5. Scene-Scale Inference
+Predicted inputs.
+At inference time, we predict depth
+for all views jointly with Depth Anything 3 [21] given the
+camera poses, detect instances per view with SAM3 [6],
+and match masks across views by reprojecting their lifted
+points. We compute the assignment (Sec. 3.4) once for the
+whole scene, so all chunks share it. Objects without a mask
+remain unassigned, and the model determines their volume
+on its own.
+Chunked sampling with random shifts.
+As in GenRe-
+con, the model operates on chunks, cubes spanning the
+room height that tile the scene in x and y, and all chunks
+are denoised together on one scene-wide latent. GenRe-
+con averages overlapping chunks in the style of MultiDif-
+fusion [4], which causes holes and cracks, since averaging
+TRELLIS.2 latents does not average the decoded geometry,
+and splits objects straddling a seam between volumes. In-
+spired by SpotDiffusion [12], we instead tile the scene at
+every denoising step with a single grid of non-overlapping
+chunks, shifted by a random offset in x and y. Every voxel
+takes its prediction from exactly one chunk, and since the
+seams move between steps, none persists over the trajec-
+tory. All three stages are sampled this way.
+4. Experiments
+4.1. Experiment Setup
+Implementation details.
+We train on 10k synthetic in-
+door scenes:
+5k from SAGE-10k [52], 2k single-room
+scenes generated with Infinigen Indoors [39], and 3k from
+Physicl [25]. From each scene, we sample five chunks for
+training, render views with ground-truth instance masks,
+and predict their depth with Depth Anything 3 [21]. We
+fine-tune the TRELLIS.2 [53] sparse structure model at res-
+olution 643 and the shape and texture models at resolution
+5123, using LoRA [14] with rank 32 and α=64. We opti-
+mize with AdamW [26] at a batch size of 32, with learn-
+ing rates of 3 · 10−5 for the LoRA adapters and 10−4 for
+the new modules. The sparse structure model is trained on
+eight GPUs with 80 GB of memory each, and the shape and
+texture models on four.
+Evaluation.
+We evaluate on 20 single-room scenes from
+SceneSmith [37], randomly selected across its difficulty cat-
+egories, and 20 real captures from the ScanNet++ valida-
+tion split [58]. SceneSmith is unseen during training and
+provides complete object geometry, including occluded and
+contact surfaces, whereas the scanned ground truth of Scan-
+Net++ covers observed surfaces only. Each scene uses eight
+input images with ground-truth poses; depth and instance
+masks are predicted as in Sec. 3.5, with SAM3 [6] prompted
+by the ground-truth category names.
+We exclude walls,
+floor, and ceiling from all evaluations, since not all base-
+lines reconstruct them.
+Metrics.
+We evaluate reconstruction and decomposition
+quality in 3D. On ScanNet++, we evaluate only observed
+surfaces by casting the rays of the ground-truth scans and
+comparing each scanned point with the first hit on the pre-
+diction; on SceneSmith, we densely sample both surfaces.
+For reconstruction, we compare the union of all predicted
+object meshes with the union of all ground-truth objects and
+report Chamfer distance (CD), F-score, and normal con-
+sistency (NC). For decomposition, we match predicted to
+ground-truth objects with a one-to-one Hungarian assign-
+ment that maximizes P(θ −dab) over pairs with symmet-
+ric Chamfer distance dab < θ. Matched pairs are true posi-
+tives, unmatched predictions false positives, and unmatched
+ground-truth objects false negatives; we report the F1-score
+for θ ∈{1, 2, 4, 8, 16} cm.
+Baselines.
+We compare against three groups of meth-
+ods. Reconstruct-then-segment: we reconstruct the scene
+with the sparse-view method GenRecon [42] and seg-
+ment the resulting mesh into instances, either directly
+in 3D with SpaceFormer [8] or by lifting multi-view
+5
+
+
+GenRecon+MV3DIS
+ShapeR
+Astra
+Ours
+Ground truth
+Figure 4. Qualitative evaluation on real-world data. Reconstruction and decomposition performance from eight input images and
+predicted depth and instance masks on scenes from ScanNet++, with structural elements removed. Compared with the baselines, our
+results more closely match the ground truth scan.
+2D masks with MV3DIS [61].
+Compositional recon-
+struction:
+ShapeR [43], WorldSculpt [34], and Repli-
+cateAnyScene [10] generate each object separately and
+compose them into a scene. Agentic modeling: We com-
+pare against Astra [35], an LLM agent that models the scene
+in Blender. For a fair comparison, all methods receive the
+same input views, and methods that take instance masks or
+depth use the same predicted masks and depth as ours.
+4.2. Experimental Results
+Real-world
+decomposed
+scene
+reconstruction.
+On
+ScanNet++ (Tab. 1), our method outperforms all baselines
+on every reconstruction metric and on all but the loosest
+decomposition threshold, where it is on par with Astra.
+The margin is largest at tight thresholds and shrinks at
+loose ones, indicating that the baselines recover roughly
+the right objects but place them imprecisely, since each
+object is generated independently and positioned afterward.
+By generating all objects jointly in a common frame, our
+method keeps them aligned with each other and with the
+observations, as Fig. 4 shows: baseline objects are often
+misaligned or intersect, whereas ours closely match the
+ground truth. Although trained only on synthetic data, our
+method transfers well to real captures.
+Synthetic decomposed scene reconstruction.
+Since Sce-
+neSmith provides complete ground-truth meshes, its evalu-
+ation also covers hidden and contact surfaces. Our method
+outperforms all baselines on every reconstruction metric
+6
+
+
+Table 1. Quantitative evaluation on real-world data. We evaluate 3D reconstruction and decomposition metrics on 20 scenes from
+ScanNet++ given eight input images and predicted depth and instance masks.
+Reconstruction
+Decomposition
+CD (cm) ↓
+F-score ↑
+NC ↑
+F1 ↑
+Method
+@1
+@2
+@4
+@8
+@16
+@1
+@2
+@4
+@8
+@16
+GenRecon+SpaCeFormer
+16.07 0.074 0.190 0.368 0.550 0.708 0.771
+0.001 0.017 0.108 0.288 0.435
+GenRecon+MV3DIS
+11.46 0.097 0.234 0.444 0.666 0.820 0.790
+0.001 0.018 0.139 0.331 0.465
+ReplicateAnyScene
+14.02 0.067 0.171 0.338 0.559 0.773 0.743
+0.003 0.045 0.203 0.403 0.570
+WorldSculpt
+19.32 0.090 0.209 0.358 0.506 0.640 0.731
+0.009 0.084 0.233 0.395 0.519
+ShapeR
+11.79 0.124 0.295 0.520 0.719 0.832 0.796
+0.017 0.095 0.285 0.484 0.590
+Astra
+7.37 0.123 0.273 0.523 0.769 0.909 0.777
+0.005 0.052 0.216 0.479 0.634
+Ours
+5.61 0.226 0.504 0.743 0.869 0.926 0.818
+0.027 0.164 0.412 0.554 0.624
+Table 2. Quantitative evaluation on synthetic data. We evaluate 3D reconstruction and decomposition metrics on 20 scenes from
+SceneSmith given eight input images and predicted depth and instance masks.
+Reconstruction
+Decomposition
+CD (cm) ↓
+F-score ↑
+NC ↑
+F1 ↑
+Method
+@1
+@2
+@4
+@8
+@16
+@1
+@2
+@4
+@8
+@16
+GenRecon+SpaCeFormer
+22.96 0.113 0.230 0.367 0.501 0.635 0.643
+0.003 0.058 0.203 0.344 0.469
+GenRecon+MV3DIS
+12.04 0.138 0.283 0.444 0.615 0.790 0.697
+0.009 0.085 0.233 0.387 0.526
+ReplicateAnyScene
+10.19 0.203 0.370 0.571 0.763 0.868 0.720
+0.081 0.211 0.440 0.599 0.671
+WorldSculpt
+11.30 0.264 0.438 0.600 0.738 0.836 0.747
+0.134 0.303 0.435 0.528 0.591
+ShapeR
+9.90 0.257 0.463 0.639 0.784 0.880 0.744
+0.088 0.271 0.473 0.608 0.664
+Astra
+8.63 0.254 0.450 0.673 0.847 0.919 0.751
+0.075 0.301 0.611 0.772 0.839
+Ours
+5.07 0.456 0.692 0.835 0.908 0.945 0.791
+0.230 0.502 0.666 0.746 0.782
+and achieves the highest decomposition F1 at tight thresh-
+olds (Tab. 2), indicating that joint N-volume generation re-
+covers complete, accurately placed instances, including sur-
+faces not visible in any input view. At loose thresholds,
+Astra matches more objects, but its lower scores at tight
+thresholds show that it places them less precisely.
+Textured reconstruction.
+Our texture stage generates
+PBR materials (base color, metallic, and roughness) for ev-
+ery object, so the decomposed scene can be relit and edited
+directly.
+Fig. 5 shows qualitative decomposition, recon-
+struction, and relighting results on ScanNet++.
+4.3. Ablation Study
+3D geometry condition.
+Tab. 3 ablates the 3D geometry
+condition of the sparse structure stage. For all four vari-
+ants, we train the corresponding sparse structure model for
+50k steps and use the same shape model. A single TSDF
+shared across all volumes improves reconstruction accuracy
+but has little effect on decomposition, since it provides the
+same cues to every volume. Per-volume TSDFs break this
+Table 3. Ablation of the 3D geometric condition. We evalu-
+ate the 3D reconstruction and decomposition metrics on 20 scenes
+from ScanNet++ given eight input images.
+Geometric
+CD ↓
+Decomposition F1 ↑
+condition
+(cm)
+@1
+@2
+@4
+@8
+@16
+None
+5.99
+0.019
+0.118
+0.312
+0.473
+0.554
+Shared TSDF
+5.29
+0.015
+0.125
+0.332
+0.484
+0.571
+Per-Volume TSDF
+7.04
+0.030
+0.170
+0.395
+0.529
+0.617
++ Mask aug.
+5.85
+0.032
+0.174
+0.404
+0.545
+0.630
+symmetry and substantially improve decomposition at all
+thresholds. On real data, however, they degrade reconstruc-
+tion, as errors in the predicted instance masks translate into
+contradictory per-volume cues. Training with mask aug-
+mentation makes the model robust to such errors: it yields
+the best decomposition and recovers most of the reconstruc-
+tion quality.
+7
+
+
+Input image
+Decomposition
+Normals
+Lit v1
+Lit v2
+Figure 5. Qualitative decomposition, reconstruction, and relighting results on real-world data. Results on ScanNet++ from eight
+input images and predicted depth and instance masks. Our approach reconstructs highly realistic relightable textures.
+Table 4. Ablation on the number of volumes N. Separable in-
+stances: share of objects that can still be extracted as separate in-
+stances. Nearby objects (within 1.3% of the chunk size) that must
+share a volume merge into one instance. Cost: one denoiser for-
+ward pass.
+Separable instances (%) ↑
+Cost ↓
+N
+SAGE
+InfiniGen
+Physicl
+Tokens
+TFLOPs
+2
+78.59
+78.89
+58.03
+8,192
+32.1
+3
+97.05
+98.36
+85.99
+12,288
+57.2
+4
+99.94
+99.98
+95.56
+16,384
+88.5
+5
+100.00
+100.00
+98.68
+20,480
+126.0
+Number of volumes.
+The number of volumes N trades
+separability against cost: global attention makes compute
+grow quadratically with N, while too few volumes force
+touching objects to share one. Tab. 4 quantifies this on our
+training chunks. With N=2, many objects cannot be sepa-
+rated, especially in cluttered scenes; N=4 separates almost
+all objects, while N=5 gains little at a considerably higher
+cost, so we use N=4.
+4.4. Limitations
+Our method relies on multi-view consistent instance masks
+to assign objects to volumes. Mask augmentation makes it
+robust to moderate errors, but missed or merged masks still
+lead to missed or merged objects, and the mask predictor is
+the main source of errors on real data. With only N=4 vol-
+umes, very cluttered scenes can force touching objects into
+a shared volume, where they merge into one instance. Fi-
+nally, the voxel resolution of TRELLIS.2 [53] at the chunk
+scale makes very small and thin objects difficult to recon-
+struct accurately.
+5. Conclusion
+We presented InstanceRecon, which reconstructs indoor
+scenes from sparse posed images as complete PBR meshes
+of the individual objects and the room structure. Since ob-
+jects need to be separated only where they touch, we dis-
+tribute them across a small, fixed number of volumes via
+proximity-weighted graph coloring and generate all vol-
+umes jointly with a single model built on TRELLIS.2,
+guided by a per-volume geometry condition.
+Although
+trained only on synthetic data, our method outperforms all
+baselines, with the largest margins at tight thresholds, show-
+ing that joint generation places objects more precisely than
+compositional approaches. We see this work as a step to-
+ward reconstructed scenes that are directly usable for edit-
+ing, simulation, and content creation.
+8
+
+
+Acknowledgements
+Katharina Schmid is a doctoral fellow at the Munich Data
+Science Institute (MDSI), and Nicolas von L¨utzow was sup-
+ported by the MDSI focus topic Understanding Existing
+Structures in Building Planning (USP) as well as through
+the Bavarian AI Foundation Model Initiative, funded by the
+Bavarian State Ministry of Science and the Arts (StMWK).
+Angela Dai was supported by the ERC Starting Grant Spa-
+tialSem (101076253). This work was further supported by
+the ERC Consolidator Grant Gen3D (101171131), by com-
+pute resources from the J¨ulich Supercomputing Center un-
+der project MeshFoundation, and by the Computing Sys-
+tems Lab, part of the Huawei Technologies Switzerland AG.
+References
+[1] Aditya Agarwal,
+Gaurav Singh,
+Bipasha Sen,
+Tom´as
+Lozano-P´erez, and Leslie Pack Kaelbling. SceneComplete:
+Open-world 3D scene completion in cluttered real world en-
+vironments for robot manipulation. IEEE Robotics and Au-
+tomation Letters, 11(1):482–489, 2026. 2
+[2] Siddharth Ahuja. BlenderMCP: Blender Model Context Pro-
+tocol integration. GitHub repository ahujasid/blender-mcp,
+2025. Software, version 1.8.3. 5
+[3] Andreea Ardelean,
+Mert
+¨Ozer,
+and Bernhard Egger.
+Gen3DSR: Generalizable 3D scene reconstruction via divide
+and conquer from a single view. In 2025 International Con-
+ference on 3D Vision (3DV), pages 616–626, 2025. 2
+[4] Omer Bar-Tal, Lior Yariv, Yaron Lipman, and Tali Dekel.
+Multidiffusion: Fusing diffusion paths for controlled image
+generation. arXiv preprint arXiv:2302.08113, 2023. 5
+[5] Tim Brooks, Aleksander Holynski, and Alexei A. Efros. In-
+structpix2pix: Learning to follow image editing instructions,
+2023. 5
+[6] Nicolas Carion, Laura Gustafson, Yuan-Ting Hu, Shoub-
+hik Debnath, Ronghang Hu, Didac Suris, Chaitanya Ryali,
+Kalyan Vasudev Alwala, Haitham Khedr, Andrew Huang,
+Jie Lei, Tengyu Ma, Baishan Guo, Arpit Kalla, Markus
+Marks, Joseph Greer, Meng Wang, Peize Sun, Roman
+R¨adle, Triantafyllos Afouras, Effrosyni Mavroudi, Kather-
+ine Xu, Tsung-Han Wu, Yu Zhou, Liliane Momeni, Rishi
+Hazra, Shuangrui Ding, Sagar Vaze, Francois Porcher, Feng
+Li, Siyuan Li, Aishwarya Kamath, Ho Kei Cheng, Piotr
+Doll´ar, Nikhila Ravi, Kate Saenko, Pengchuan Zhang, and
+Christoph Feichtenhofer.
+Sam 3: Segment anything with
+concepts, 2026. 5, 1
+[7] Xingyu Chen, Fu-Jen Chu, Pierre Gleize, Kevin J. Liang,
+Alexander Sax, Hao Tang, Weiyao Wang, Michelle Guo,
+Thibaut Hardin, Xiang Li, Aohan Lin, Jia-Wei Liu, Ziqi
+Ma, Anushka Sagar, Bowen Song, Xiaodong Wang, Jianing
+Yang, Bowen Zhang, Piotr Doll´ar, Georgia Gkioxari, Matt
+Feiszli, and Jitendra Malik. SAM 3D: 3Dfy anything in im-
+ages. In Proceedings of the IEEE/CVF Conference on Com-
+puter Vision and Pattern Recognition (CVPR), pages 7220–
+7232, 2026. 2, 5
+[8] Chris Choy, Junha Lee, Chunghyun Park, Minsu Cho, and
+Jan Kautz. Spaceformer: Fast proposal-free open-vocabulary
+3d instance segmentation.
+In Proceedings of the Interna-
+tional Conference on Machine Learning (ICML), 2026. 5,
+4
+[9] Angela Dai, Angel X. Chang, Manolis Savva, Maciej Hal-
+ber, Thomas Funkhouser, and Matthias Nießner. Scannet:
+Richly-annotated 3d reconstructions of indoor scenes.
+In
+Proc. Computer Vision and Pattern Recognition (CVPR),
+IEEE, 2017. 4, 5
+[10] Mingyu Dong, Chong Xia, Mingyuan Jia, Weichen Lyu,
+Long Xu, Zheng Zhu, and Yueqi Duan. ReplicateAnyScene:
+Zero-shot video-to-3D composition via textual-visual-spatial
+alignment, 2026. Preprint. 2, 6, 4, 5
+[11] Yi Du, Yang You, Xiang Wan, and Leonidas Guibas.
+OCH3R: Object-centric holistic 3D reconstruction, 2026.
+Preprint. 2
+[12] Stanislav Frolov, Brian B. Moser, and Andreas Dengel. Spot-
+diffusion: A fast approach for seamless panorama generation
+over time, 2025. 5
+[13] Jonathan Ho and Tim Salimans.
+Classifier-free diffusion
+guidance, 2022. 5
+[14] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-
+Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+Lora: Low-rank adaptation of large language models, 2021.
+4, 5
+[15] Zehuan Huang, Yuan-Chen Guo, Xingqiao An, Yunhan
+Yang, Yangguang Li, Zi-Xin Zou, Ding Liang, Xihui Liu,
+Yan-Pei Cao, and Lu Sheng. MIDI: Multi-instance diffusion
+for single image to 3D scene generation. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 23646–23657, 2025. 2
+[16] Zhening Huang, Xiaoyang Wu, Fangcheng Zhong, Heng-
+shuang Zhao, Matthias Niessner, and Joan Lasenby. LiteRe-
+ality: Graphics-ready 3D scene reconstruction from RGB-D
+scans. In Advances in Neural Information Processing Sys-
+tems (NeurIPS), 2025. 2
+[17] Inhee Lee, Sangwon Baik, Sungjoo Kim, Hyeonwoo Kim,
+Hyunsoo Cha, and Hanbyul Joo. SimuScene: Simulation-
+ready compositional 3D scene reconstruction from a single
+image, 2026. Preprint. 2
+[18] Vincent Leroy, Yohann Cabon, and Jerome Revaud. Ground-
+ing image matching in 3d with mast3r, 2024. 5
+[19] Haodong Li, Lulu Shao, Haolin Lu, Yu Fu, Yen-Ru
+Chen, Seemandhar Jain, and Manmohan Chandraker.
+ϕ-
+Scene: Physically grounded image-to-3D scene reconstruc-
+tion, 2026. Preprint. 2
+[20] Zhiqi Li, Wenhuan Li, Tengfei Wang, Zhenwei Wang, Junta
+Wu, Haoyuan Wang, Yunhan Yang, Zehuan Huang, Yang
+Li, Chunchao Guo, and Peidong Liu. MoCA: Mixture-of-
+components attention for scalable compositional 3D genera-
+tion. In Advances in Neural Information Processing Systems
+(NeurIPS), 2026. Accepted paper; proceedings forthcoming.
+2
+[21] Haotong Lin, Sili Chen, Jun Hao Liew, Donny Y. Chen,
+Zhenyu Li, Guang Shi, Jiashi Feng, and Bingyi Kang. Depth
+anything 3: recovering the visual space from any views.
+arXiv preprint arXiv:2511.10647, 2025. 5, 1, 4
+[22] Yuchen Lin, Chenguo Lin, Panwang Pan, Honglei Yan,
+Yiqiang Feng, Yadong Mu, and Katerina Fragkiadaki.
+9
+
+
+Partcrafter: Structured 3D mesh generation via composi-
+tional latent diffusion transformers. In Advances in Neural
+Information Processing Systems (NeurIPS), 2025. 2
+[23] Lu Ling, Yunhao Ge, Yichen Sheng, and Aniket Bera. I-
+Scene: 3D instance models are implicit generalizable spa-
+tial learners. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages
+26974–26983, 2026. 2
+[24] Shilong Liu, Zhaoyang Zeng, Tianhe Ren, Feng Li, Hao
+Zhang, Jie Yang, Qing Jiang, Chunyuan Li, Jianwei Yang,
+Hang Su, Jun Zhu, and Lei Zhang. Grounding dino: Marry-
+ing dino with grounded pre-training for open-set object de-
+tection, 2024. 4
+[25] Yueh-Cheng Liu, Snehal Jauhri, Matthias Nießner, and An-
+gela Dai. Physicl scenes: An artist-created 3d dataset for
+learning perception and action, 2026. 5
+[26] Ilya Loshchilov and Frank Hutter. Decoupled weight decay
+regularization, 2019. 5, 1
+[27] Kunming Luo, Hongyu Yan, Ken Deng, Chengcheng Zhou,
+Tianyu Liu, Haipeng Li, Haibin Huang, Xuelong Li, and
+Ping Tan.
+DistScene: Object-to-scene distillation for 3D
+scene generation, 2026. Preprint. 2
+[28] Xiaoyang Lyu, Chirui Chang, Peng Dai, Yang-Tian Sun,
+and Xiaojuan Qi. Total-decom: Decomposed 3D scene re-
+construction with minimal interaction.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 20860–20869, 2024. 2
+[29] Xiaoxuan
+Ma,
+Jiashun
+Wang,
+Nicol´as
+Ugrinovic,
+Yehonathan Litman, and Kris Kitani.
+REST3D: Re-
+constructing physically stable 3D scenes from a single
+image, 2026. Preprint. 2
+[30] Quan Meng, Yujin Chen, Lei Li, Matthias Nießner, and An-
+gela Dai. Seen2Scene: Completing realistic 3D scenes with
+visibility-guided flow. In European Conference on Computer
+Vision (ECCV), 2026. 2
+[31] Yanxu Meng, Haoning Wu, Ya Zhang, and Weidi Xie. Scene-
+Gen: Single-image 3D scene generation in one feedforward
+pass. In 2026 International Conference on 3D Vision (3DV),
+pages 543–553, 2026. 2
+[32] Junfeng Ni, Yixin Chen, Bohan Jing, Nan Jiang, Bin Wang,
+Bo Dai, Puhao Li, Yixin Zhu, Song-Chun Zhu, and Siyuan
+Huang.
+PhyRecon: Physically plausible neural scene re-
+construction. In Advances in Neural Information Processing
+Systems (NeurIPS), 2024. 2
+[33] Junfeng Ni, Yu Liu, Ruijie Lu, Zirui Zhou, Song-Chun Zhu,
+Yixin Chen, and Siyuan Huang.
+Decompositional neural
+scene reconstruction with generative diffusion prior. In Pro-
+ceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR), pages 6022–6033, 2025. 2
+[34] Muyao Niu, Jixuan He, Ruihan Yu, Lian Fu, Yonghao
+Yu, Zheng-Hui Huang, Yifan Zhan, Fengbo Lan, Yong-
+tao Ge, Yinqiang Zheng, Kaipeng Zhang, and Zhixiang
+Wang. WorldSculpt: Generating compositional worlds from
+grounded videos, 2026. Preprint. 2, 6, 4, 5
+[35] OpenAI.
+GPT-6 Astra system card.
+https : / /
+deploymentsafety.openai.com/, 2026. Accessed
+2026-11-16. 6, 4, 5
+[36] Laurent Perron and Fr´ed´eric Didier. CP-SAT. Google OR-
+Tools v9.15, https://developers.google.com/
+optimization/cp/cp_solver/, 2025. 4, 2
+[37] Nicholas Pfaff, Thomas Cohn, Sergey Zakharov, Rick Cory,
+and Russ Tedrake.
+Scenesmith:
+Agentic generation of
+simulation-ready indoor scenes, 2026. 5, 1, 3
+[38] Minghan Qin, Yuang Wang, Xiuyu Yang, Yushi Long, Yujian
+Zhang, Ruihuan Wang, Kai Ye, Yangang Zhang, and Hang
+Li. Lucida: Parse, generate, and place for composable real-
+to-sim scene modeling, 2026. Preprint. 2
+[39] Alexander Raistrick, Lingjie Mei, Karhan Kayan, David
+Yan, Yiming Zuo, Beining Han, Hongyu Wen, Meenal
+Parakh, Stamatis Alexandropoulos, Lahav Lipson, Zeyu
+Ma, and Jia Deng.
+Infinigen indoors: Photorealistic in-
+door scenes using procedural generation. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 21783–21794, 2024. 5
+[40] Nikhila Ravi, Valentin Gabeur, Yuan-Ting Hu, Ronghang
+Hu, Chaitanya Ryali, Tengyu Ma, Haitham Khedr, Roman
+R¨adle, Chloe Rolland, Laura Gustafson, Eric Mintun, Junt-
+ing Pan, Kalyan Vasudev Alwala, Nicolas Carion, Chao-
+Yuan Wu, Ross Girshick, Piotr Doll´ar, and Christoph Feicht-
+enhofer. Sam 2: Segment anything in images and videos,
+2024. 4
+[41] Tobias Sautter, Jan-Niklas Dihlmann, and Hendrik P. A.
+Lensch. 3D-RE-GEN: 3D reconstruction of indoor scenes
+with a generative framework.
+In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR) Findings, pages 528–537, 2026. 2
+[42] Katharina Schmid, Nicolas von L¨utzow, Jozef Hladk´y, An-
+gela Dai, and Matthias Nießner. Genrecon: Bridging gener-
+ative priors for multi-view 3d scene reconstruction, 2026. 2,
+3, 4, 5
+[43] Yawar Siddiqui, Duncan Frost, Samir Aroudj, Armen
+Avetisyan, Henry Howard-Jenkins, Daniel DeTone, Pierre
+Moulon, Qirui Wu, Zhengqin Li, Julian Straub, Richard
+Newcombe, and Jakob Engel. ShapeR: Robust conditional
+3D shape generation from casual captures. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 27157–27168, 2026. 2, 6,
+4, 5
+[44] Oriane Sim´eoni, Huy V. Vo, Maximilian Seitzer, Federico
+Baldassarre, Maxime Oquab, Cijo Jose, Vasil Khalidov,
+Marc Szafraniec, Seungeun Yi, Micha¨el Ramamonjisoa,
+Francisco Massa, Daniel Haziza, Luca Wehrstedt, Jianyuan
+Wang, Timoth´ee Darcet, Th´eo Moutakanni, Leonel Sentana,
+Claire Roberts, Andrea Vedaldi, Jamie Tolan, John Brandt,
+Camille Couprie, Julien Mairal, Herv´e J´egou, Patrick La-
+batut, and Piotr Bojanowski. Dinov3, 2025. 3, 4, 1
+[45] Jiaxiang Tang, Ruijie Lu, Zhaoshuo Li, Zekun Hao, Xuan
+Li, Fangyin Wei, Shuran Song, Gang Zeng, Ming-Yu Liu,
+and Tsung-Yi Lin. Efficient part-level 3d object generation
+via dual volume packing. In Advances in Neural Information
+Processing Systems (NeurIPS), 2025. 2, 3
+[46] Zefan Tian, Yuteng Ye, Yiheng Zhang, Yuhang Yang, Xue-
+qiang Lv, Shizhou Zhang, Le Liu, and Di Xu. SceneReGen:
+Generative reconstruction of 3D scenes from a single image,
+2026. Preprint. 2
+10
+
+
+[47] Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea
+Vedaldi, Christian Rupprecht, and David Novotny.
+Vggt:
+Visual geometry grounded transformer. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, 2025. 5
+[48] Qianqian Wang, Zhicheng Wang, Kyle Genova, Pratul Srini-
+vasan, Howard Zhou, Jonathan T. Barron, Ricardo Martin-
+Brualla, Noah Snavely, and Thomas Funkhouser.
+Ibrnet:
+Learning multi-view image-based rendering. In CVPR, 2021.
+4, 1
+[49] Qianyi Wu, Kaisiyuan Wang, Kejie Li, Jianmin Zheng, and
+Jianfei Cai. ObjectSDF++: Improved object-compositional
+neural implicit surfaces. In 2023 IEEE/CVF International
+Conference on Computer Vision (ICCV), pages 21707–
+21717, 2023. 2
+[50] Qirui Wu, Yawar Siddiqui, Duncan Frost, Samir Aroudj, Ar-
+men Avetisyan, Richard Newcombe, Angel X. Chang, Jakob
+Engel, and Henry Howard-Jenkins. JRM: Joint reconstruc-
+tion model for multiple objects without alignment. In Pro-
+ceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR), pages 307–316, 2026. 2
+[51] Chong Xia, Kai Zhu, Zizhuo Wang, Fangfu Liu, Zhizheng
+Zhang, and Yueqi Duan. SimRecon: SimReady composi-
+tional scene reconstruction from real videos. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 42452–42463, 2026. 2
+[52] Hongchi Xia, Xuan Li, Zhaoshuo Li, Qianli Ma, Jiashu Xu,
+Ming-Yu Liu, Yin Cui, Tsung-Yi Lin, Wei-Chiu Ma, Shen-
+long Wang, Shuran Song, and Fangyin Wei. Sage: Scalable
+agentic 3d scene generation for embodied ai, 2026. 5
+[53] Jianfeng Xiang, Xiaoxue Chen, Sicheng Xu, Ruicheng
+Wang, Zelong Lv, Yu Deng, Hongyuan Zhu, Yue Dong, Hao
+Zhao, Nicholas Jing Yuan, and Jiaolong Yang. Native and
+compact structured latents for 3d generation. Tech report,
+2025. 3, 4, 5, 8
+[54] Haoran Xu, Lechao Zhang, Daoguo Dong, Yan Gao, and Xin
+Tan. ReScene: Structured indoor scene reconstruction from
+multi-view captures, 2026. Preprint. 2
+[55] Zesong Yang, Bangbang Yang, Wenqi Dong, Chenxuan Cao,
+Liyuan Cui, Yuewen Ma, Zhaopeng Cui, and Hujun Bao.
+InstaScene: Towards complete 3D instance decomposition
+and reconstruction from cluttered scenes. In Proceedings of
+the IEEE/CVF International Conference on Computer Vision
+(ICCV), pages 7771–7781, 2025. 2
+[56] Kaixin Yao, Longwen Zhang, Xinhao Yan, Yan Zeng, Qix-
+uan Zhang, Lan Xu, Wei Yang, Jiayuan Gu, and Jingyi Yu.
+CAST: Component-aligned 3D scene reconstruction from an
+RGB image. ACM Transactions on Graphics, 44(4):1–19,
+2025. 2
+[57] Mingqiao Ye, Martin Danelljan, Fisher Yu, and Lei Ke.
+Gaussian grouping: Segment and edit anything in 3D scenes.
+In European Conference on Computer Vision (ECCV), 2024.
+2
+[58] Chandan Yeshwanth, Yueh-Cheng Liu, Matthias Nießner,
+and Angela Dai. Scannet++: A high-fidelity dataset of 3d
+indoor scenes. In Proceedings of the International Confer-
+ence on Computer Vision (ICCV), 2023. 5, 1, 3
+[59] Ze-Xin Yin, Liu Liu, Xinjie Wang, Wei Sui, Zhizhong Su,
+Jian Yang, and Jin Xie. 3D-fixer: Coarse-to-fine in-place
+completion for 3D scenes from a single image. In Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), pages 12753–12763, 2026. 2
+[60] Andrii Zadaianchuk, Leonardo Barcellona, Lennard Schuen-
+emann,
+Christian
+Gumbsch,
+Zehao
+Wang,
+Muham-
+mad Zubair Irshad, Fabien Despinoy, Rahaf Aljundi, Efstra-
+tios Gavves, and Sergey Zakharov. Reconstruction by gen-
+eration: 3D multi-object scene reconstruction from sparse
+observations. In European Conference on Computer Vision
+(ECCV), 2026. 2
+[61] Yibo Zhao, Yigong Zhang, and Jin Xie. Mv3dis: Multi-view
+mask matching via 3d guides for zero-shot 3d instance seg-
+mentation, 2026. 6, 4
+[62] Ruijie Zhu, Mulin Yu, Linning Xu, Lihan Jiang, Yixuan Li,
+Tianzhu Zhang, Jiangmiao Pang, and Bo Dai.
+ObjectGS:
+Object-aware scene reconstruction and scene understanding
+via gaussian splatting. In Proceedings of the IEEE/CVF In-
+ternational Conference on Computer Vision (ICCV), pages
+8350–8360, 2025. 2
+11
+
+
+InstanceRecon: Instance-Decomposed Scene Reconstruction from Sparse Views
+Supplementary Material
+A. Additional Results
+Quantitative results including structure
+Tab. 5 and
+Tab. 6 show the reconstruction and decomposition results on
+ScanNet++ and SceneSmith for full scenes including struc-
+ture (walls, floor, ceiling).
+Since ShapeR, WorldSculpt,
+and ReplicateAnyScene don’t output any structural compo-
+nents, they are not included in this comparison.
+Additional qualitative results
+Fig. 6 provides additional
+qualitative results on the decomposition, reconstruction and
+texturing quality.
+B. Experimental Setup
+Data preprocessing.
+For ScanNet++ [58], we take eight
+DSLR frames evenly spaced among the frames not flagged
+as bad, at 1536×1024 px, with the official poses in the
+mesh-aligned frame. For SceneSmith [37], we render eight
+1024×1024 px views with Cycles from cameras placed ran-
+domly inside the room. All methods receive the same views
+and ground-truth poses.
+Metric depth is predicted with
+Depth Anything 3 (DA3-Nested-Giant-Large-1.1) [21] in
+one posed pass over all views at 1008 px.
+For instance
+masks, we run SAM3 [6] on every view, prompted with
+the scene’s ground-truth category names plus floor, ceil-
+ing and wall, keep masks with a score above 0.4 and at
+least 100 px, and remove detections that lie mostly inside
+a higher-scoring one. Each mask is lifted to 3D with the
+predicted depth, excluding pixels at depth discontinuities.
+Two detections from different views match if at least half of
+their points, reprojected into the other view, land inside the
+other mask within max(3 cm, 3%) of the observed depth;
+occluded points are ignored. Matches are grouped greed-
+ily, strongest first, with at most one mask per view in each
+group, and each group takes the category with the highest
+total score. Groups whose 3D boxes overlap (IoU > 0.4)
+without sharing a view are merged, and single-view in-
+stances with a score below 0.6 are discarded. Floor, ceiling,
+and wall each receive a fixed ID. The ID maps are down-
+sampled to the 256 px model input by nearest-neighbor
+sampling.
+Conditioning networks.
+For the image condition, DI-
+NOv3 ViT-L/16 [44] patch tokens at 1024 px are projected
+onto a grid twice as fine as the latent grid (323 for the
+sparse structure stage, 643 for shape and texture). In each
+voxel, the features of the observing views are aggregated
+with IBRNet-style [48] weights: an MLP scores each view’s
+features along with the mean and variance across views,
+followed by a softmax over the views. The result is in-
+dependent of the order and number of views. Two cover-
+age channels (observed by any view, fraction of observing
+views) are appended, and residual 3D convolution blocks
+with a space-to-channel step reduce the grid to the latent
+resolution. For the geometry condition of the sparse struc-
+ture stage, we fuse one projective TSDF per volume and
+one for unassigned pixels at 1283 per chunk (truncation of
+4 voxels, plus log(1+n) of the observation count n). Depth
+pixels at depth jumps (>5% within 3×3) are excluded, and
+one-pixel mask borders are treated as unassigned.
+Each
+volume’s TSDF, concatenated with the unassigned TSDF,
+is encoded by a network shared across volumes: a lossless
+space-to-channel fold to 643, and two levels of residual 3D
+convolution blocks, each followed by a space-to-channel
+step (widths 64, 128, 512) down to 163. Both conditions
+are injected before every transformer block through zero-
+initialized linear layers.
+Training.
+We use N=4 volumes, with volume embed-
+dings initialized as the vertices of a regular simplex with
+norm 2, randomly permute volumes 1 to 3 in every sample,
+and condition each chunk on up to 16 views. All stages
+use AdamW (β=(0.9, 0.95), weight decay 0.01 on new
+modules) [26], linear warm-up over 3k steps, an EMA rate
+of 0.9995, bfloat16 mixed precision, and adaptive gradient
+clipping. The sparse structure stage samples timesteps from
+a logit-normal distribution (mean 1, std 1) and, per sam-
+ple, drops both conditions with probability 0.05 and only
+the image or only the geometry condition with probability
+0.05 each. The shape and texture stages sample timesteps
+uniformly and drop the condition with probability 0.1. To
+make the sparse structure stage robust to predicted masks,
+we corrupt the ground-truth masks with the error types of
+predicted masks (Tab. 7); floor, ceiling, and walls are never
+removed, relabeled, or split themselves, but their pixels can
+be covered by dilated objects and spurious masks.
+Inference.
+We tile the scene with a single horizontal layer
+of cubic chunks. To size them, we lift all depth pixels to
+3D and take the floor and ceiling heights as the 0.2th and
+99.97th percentiles of the point heights; the chunk edge
+is 1.05 times their difference, so that one chunk spans the
+room from floor to ceiling. The horizontal region to tile is
+given by the 0.5th and 99.5th percentiles of the points along
+each horizontal axis. Chunk positions with fewer than 5%
+of the median number of depth points per occupied position
+1
+
+
+Table 5. Quantitative evaluation on real-world data incl. structure. We evaluate 3D reconstruction and decomposition metrics on 20
+scenes from ScanNet++ given eight input images and predicted depth and instance masks.
+Reconstruction
+Decomposition
+CD (cm) ↓
+F-score ↑
+NC ↑
+F1 ↑
+Method
+@1
+@2
+@4
+@8
+@16
+@1
+@2
+@4
+@8
+@16
+GenRecon+SpaCeFormer
+6.56 0.082 0.199 0.423 0.733 0.929 0.845
+0.001 0.017 0.107 0.286 0.436
+GenRecon+MV3DIS
+6.56 0.082 0.199 0.423 0.733 0.929 0.845
+0.001 0.018 0.139 0.334 0.474
+Astra
+4.87 0.145 0.326 0.597 0.832 0.960 0.827
+0.005 0.053 0.219 0.480 0.638
+Ours
+2.73 0.272 0.576 0.831 0.949 0.985 0.871
+0.027 0.167 0.412 0.560 0.631
+Table 6. Quantitative evaluation on synthetic data incl. structure. We evaluate 3D reconstruction and decomposition metrics on 20
+scenes from SceneSmith given eight input images and predicted depth and instance masks.
+Reconstruction
+Decomposition
+CD (cm) ↓
+F-score ↑
+NC ↑
+F1 ↑
+Method
+@1
+@2
+@4
+@8
+@16
+@1
+@2
+@4
+@8
+@16
+GenRecon+SpaCeFormer
+9.13 0.078 0.164 0.317 0.585 0.833 0.812
+0.003 0.057 0.197 0.336 0.469
+GenRecon+MV3DIS
+9.18 0.080 0.167 0.327 0.599 0.847 0.804
+0.009 0.083 0.227 0.379 0.532
+Astra
+3.49 0.277 0.430 0.646 0.926 0.982 0.858
+0.073 0.298 0.610 0.776 0.842
+Ours
+2.34 0.414 0.703 0.880 0.953 0.982 0.888
+0.226 0.497 0.671 0.751 0.786
+Table 7. Mask augmentation. Error types applied to the ground-
+truth instance masks during training, in this order. Probabilities
+are per object and view unless noted; areas are relative to the view.
+Error type
+Effect
+Prob.
+Missed instance removed in all views
+0.05–0.45*
+Missed in view
+removed in one view
+0.05
+Absorbed
+small object (<2%) takes the ID of a
+larger touching object
+0.25
+Boundary jitter
+erode / keep / dilate by one pixel
+.15 / .55 / .30
+Wrong volume
+assigned to another volume
+0.03
+Split
+a straight cut moves 20–45% of the mask
+to a new instance in another volume
+0.05
+Spurious mask
+ellipse (0.03–3%) with a random volume
+on non-object pixels
+Pois(0.2)**
+Unlabeled view
+all pixels of the view unassigned
+0.02**
+* Per object: 0.45 / 0.2 / 0.1 / 0.05 for a mean visible area <0.1% / <0.5% / <2%
+/ larger. ** Per view.
+are dropped, and random shifts are multiples of one latent
+voxel. For the volume assignment, instances are lifted into
+voxels of 1/256 chunk edge from their 1-px eroded masks
+and dilated by 8 voxels, so instances within 1/16 chunk
+edge (about 18 cm) are in contact; CP-SAT [36] solves the
+coloring with a 10 s time limit. Tab. 8 lists the sampling
+parameters. After decoding, hole filling is applied. For in-
+stance extraction, surfaces are voxelized at 0.0065 chunk
+edges, and components below 0.003 chunk edges 2 are
+merged into a large component within 2 voxels or discarded.
+Table 8. Sampling parameters. All stages use 12 steps and apply
+guidance for t ∈[0.6, 1]. For the sparse structure stage, the guid-
+ance scale is given as simg / sgeo.
+Stage
+Guidance
+scale
+Guidance
+rescale
+Time
+shift
+Sparse structure
+3 / 7.5
+0.7
+5
+Shape
+7.5
+0.5
+1.5
+Texture
+3
+0
+3
+Two instances from different volumes that each cover at
+least 80% of the other’s surface within 0.01 chunk edges
+are duplicates, and the smaller one is removed. PBR tex-
+tures are baked per instance.
+C. Evaluation Details
+Common preprocessing.
+Every method must output one
+mesh per instance in the world frame of the dataset; no
+alignment is performed, so errors in pose and scale are pe-
+nalized. All methods, including ours, pass through the same
+steps before scoring. First, predicted faces whose centroid
+lies outside the GT room are removed. The room is the
+bounding box of the GT walls, floor, and ceiling, rotated
+to the wall orientation and enlarged by 30 cm. This step
+is needed because some methods (e.g. Astra) also recon-
+struct buildings seen through windows, which would other-
+2
+
+
+Input image
+Decomposition
+Normals
+Lit v1
+Lit v2
+Figure 6. Qualitative decomposition, reconstruction, and relighting results on real-world data. Results on ScanNet++ from eight
+input images and predicted depth and instance masks. Our approach reconstructs highly realistic relightable textures.
+wise dominate the accuracy terms. Second, instances sup-
+ported by fewer than 5 points are dropped and count neither
+as false positives nor as false negatives.
+Surface protocol (SceneSmith).
+SceneSmith [37] pro-
+vides complete GT geometry, so we compare full surfaces.
+Both prediction and GT are sampled area-uniformly with a
+fixed seed at 10k points per m2; each instance receives at
+least 10k points in the decomposition. Distances are mea-
+sured point-to-point, from each sample to its nearest neigh-
+bor on the other side. SceneSmith models walls, floor, and
+ceiling as thick slabs. Their backs, tops, and end caps are
+never visible from inside the room, so for both GT and pre-
+diction we only score the inner shell. It consists of faces
+that have 25 cm of free space on their room-facing side,
+lie within the room’s height range (±10 cm) and above the
+floor, and are not enclosed by another slab.
+Ray protocol (ScanNet++).
+The ScanNet++ [58] GT
+mesh is incomplete, so we only score surfaces observed by
+the laser scanner. We treat its scan positions as ray origins
+and its returns as GT points. A return is dropped if the first
+GT-mesh surface along its ray lies more than 5 cm in front
+of it, as is the case for mirrors, glass, and moved doors. It is
+also dropped if it lies on an anonymized or removed region.
+The remaining returns take the instance label and normal of
+the first GT-mesh hit within 2 cm; returns without such a hit,
+or whose hit has no instance label, are void and are ignored
+in all object scores. To make every observed patch count ex-
+actly once, returns are pooled per scan position into one ray
+per cell (edge length h/128 for room height h) and instance,
+aimed at the mean return. If several scan positions observe
+the same cell, only the most frontal ray (largest cosine to
+the surface normal) is kept. Each remaining ray is cast into
+the prediction, and its first hit becomes the predicted point;
+a ray without a hit contributes no predicted point. In the
+object-only variant, rays are cast into the prediction with
+its walls, floor, and ceiling removed, so predicted structure
+cannot hide a misplaced object. Rays whose GT return lies
+on the structure do not provide GT points but still score the
+3
+
+
+predicted objects they hit. As a consequence, predicted ge-
+ometry is only scored where a ray hits it first; geometry that
+no ray reaches is not penalized.
+Metrics.
+For reconstruction, let dacc be the distance from
+each predicted point to the nearest GT point and dcomp the
+distance from each GT point to the nearest predicted point.
+Accuracy and completeness are their means, and the Cham-
+fer distance is CD = (acc + comp)/2. Precision and recall
+at threshold τ are the fractions of dacc and dcomp below τ;
+F@τ is their harmonic mean, with τ ∈{1, 2, 4, 8, 16} cm.
+Normal consistency (NC) is the mean absolute cosine be-
+tween the normals of corresponding points. For decom-
+position, each instance is represented by its point set (sur-
+face samples or ray points). The cost of pairing a GT in-
+stance with a predicted instance is their two-sided Chamfer
+distance. For each τ, we compute a one-to-one Hungar-
+ian matching that maximizes P(τ −CD) over pairs with
+CD < τ. Matched pairs are true positives, unmatched pre-
+dictions are false positives, and unmatched GT instances are
+false negatives, which yields precision, recall, and F1@τ
+for τ ∈{1, 2, 4, 8, 16} cm.
+Aggregation and reporting.
+All metrics are computed
+per scene and averaged over scenes, so every scene carries
+equal weight regardless of its size. Our main results score
+objects only: GT and predicted walls, floor, and ceiling are
+removed. In the ray protocol, rays whose GT return lies on
+the structure provide no GT points but are still cast into the
+prediction, so a predicted object in front of a wall counts
+against accuracy and as a false positive. We additionally
+report the full scene, in which walls, floor, and ceiling are
+merged into a single structure instance on both sides; this
+variant applies only to methods that predict structure. Pre-
+dicted surfaces that belong to no instance (SpaCeFormer,
+MV3DIS) count only towards the full-scene reconstruction
+and are excluded from all other scores. Since the two pro-
+tocols compare different point sets (densely sampled sur-
+faces vs. scanned rays), numbers are not comparable across
+datasets.
+D. Baseline Implementation Details
+All methods receive the same input per scene:
+the 8
+RGB views with the dataset’s camera poses and intrinsics.
+ShapeR [43], ReplicateAnyScene [10], WorldSculpt [34],
+and Astra [35] receive the same predicted, multi-view-
+consistent instance masks and the same Depth Anything 3
+depth maps, predicted jointly for all views with the given
+cameras. The two decomposition methods (MV3DIS [61]
+and SpaCeFormer [8]) operate on the GenRecon [42] mesh.
+No ground-truth geometry is used. All outputs are evaluated
+in the dataset’s metric world frame without any alignment
+of position, rotation, or scale. ShapeR, ReplicateAnyScene
+and WorldSculpt reconstruct objects only, whereas GenRe-
+con (and its decompositions) and Astra also reconstruct the
+room structure.
+GenRecon.
+We run the official implementation of Gen-
+Recon [42] with the publicly released checkpoints and with-
+out code modifications, using its default inference settings.
+GenRecon receives the same 8 posed views as all other
+methods, with the dataset’s camera poses and intrinsics,
+through the posed-image (smartphone) input mode of the
+official code, which splits each non-square view into two
+square crops. The original method places its chunks using
+a sparse COLMAP point cloud of the dense input capture.
+Since only 8 views are available in our setting, we instead
+back-project the Depth Anything 3 [21] depth maps of the
+input views into the world frame and downsample them on a
+1 cm voxel grid; these points are used only to determine the
+chunk layout. As output, we use GenRecon’s merged scene
+mesh. Since GenRecon does not decompose the scene, its
+result is a single mesh that contains both objects and struc-
+tural elements.
+MV3DIS.
+To decompose the GenRecon reconstruction
+by lifting 2D instance masks, we apply MV3DIS [61] to the
+GenRecon [42] mesh, using the official code with its default
+hyperparameters. MV3DIS expects a dense posed RGB-D
+sequence together with a scan mesh, whereas our 8 input
+views cover only part of the reconstructed geometry. We
+therefore render 128 RGB-D views of the GenRecon mesh
+from virtual cameras inside the room (input image resolu-
+tion, 90◦horizontal field of view), selected greedily from
+candidates on a 0.5 m grid at three heights and six view-
+ing directions so as to maximize the number of points seen
+in at least three views; all rendered views are used (instead
+of every 10th frame). Since GenRecon’s colors are albedo,
+the images are rendered with simple headlight shading so
+that adjacent surfaces of the same color remain distinguish-
+able. The 3D points are the mesh vertices downsampled
+on a 2 cm voxel grid, and the superpoints are computed
+with the ScanNet mesh segmentator using ScanNet’s pa-
+rameters. The 2D masks come from the official Ground-
+ingDINO [24] + SAM2.1 [40] mask generator with its de-
+fault settings and the ScanNet200 vocabulary [9], extended
+by wall and floor so that these surfaces are segmented as
+well. Since MV3DIS outputs class-agnostic regions that
+also cover structural elements, we assign each region the la-
+bel with the most votes from the 2D masks, discard regions
+with fewer than 20 points, regions not visible in any view,
+and regions of which less than 40 % of the visible observa-
+tions are covered by a 2D mask, and treat regions labeled
+as wall, floor, ceiling or one of their variants as structure.
+Each face is assigned to the instance shared by at least two
+4
+
+
+of its vertices; the remaining faces are left unassigned and
+ignored in the evaluation. The number of views and the field
+of view were chosen on a single ScanNet++ [58] scene.
+SpaCeFormer.
+To decompose the GenRecon reconstruc-
+tion with a 3D instance segmenter, we apply SpaCe-
+Former [8] to the GenRecon [42] mesh, using the offi-
+cial code and released checkpoint without modifications,
+including the default post-processing (mask NMS, mini-
+mum of 20 points per mask). As input, we use the Gen-
+Recon mesh vertices with their base color, downsampled on
+a 2 cm voxel grid (the model’s own voxel size). The re-
+leased pipeline outputs a ranked set of overlapping masks
+intended for AP evaluation.
+To obtain a decomposition,
+we keep all masks with score (objectness × mask quality)
+≥0.3, assign each point to the highest-scoring mask con-
+taining it, and discard instances with fewer than 20 points.
+Masks whose top-1 open-vocabulary label among the Scan-
+Net200 [9] classes is a structural class (wall, floor, ceiling
+and their variants) take part in this assignment but are then
+treated as structure. Object labels are then propagated to
+unassigned points over 5 rounds of neighbor majority voting
+(3 cm radius); points in structural masks are not changed.
+Finally, the point labels are transferred back to the mesh,
+and each face is assigned to the instance shared by at least
+two of its vertices; the remaining faces are left unassigned
+and ignored in the evaluation. The score threshold and hole
+filling were chosen on a single ScanNet++ [58] scene that
+is not part of the evaluation set.
+ShapeR.
+ShapeR [43] reconstructs each object separately
+from a sparse metric point cloud, a few posed grayscale
+views with the projections of the visible SLAM points, and
+a text caption. We use the official code and checkpoints
+with the quality preset (16 views, 50 denoising steps) and a
+fixed seed, and provide each object in the input format of the
+authors’ Depth Anything 3 variant. The object’s points are
+obtained by lifting its predicted instance mask in every view
+with the DA3 [21] depth, expressed in a frame centered at
+its bounding box, filtered with the authors’ DBSCAN step,
+and subsampled to 1024 points by farthest-point sampling.
+In place of the SLAM point projections, each view marks
+the final points visible in it (inside the instance mask and
+consistent with the DA3 depth). The caption is the pre-
+dicted category of the instance. Since the released variant
+supports only a single image, we extend its loader to use all
+views of an object: views with fewer than 15 visible points
+are discarded, the rest are ranked by this number, and they
+are repeated cyclically to fill the 16 views. Objects with
+fewer than 16 points after DBSCAN or without any remain-
+ing view are skipped (3% of all objects, mostly tiny ones
+such as sockets and switches). The resulting meshes are
+transformed back to the world frame.
+ReplicateAnyScene.
+ReplicateAnyScene [10] builds a
+compositional scene from a video: it estimates cameras
+and depth with VGGT [47], discovers and tracks objects
+with a VLM and SAM3 [6], generates each instance with
+SAM3D [7] from its best view, aligns it to the observations
+(visual-spatial alignment), and refines the poses using phys-
+ical relations such as floor support and wall attachment. The
+public code is incomplete: object discovery is replaced by a
+user-provided category list, and the visual-spatial alignment
+is missing. Since our input consists of 8 posed views rather
+than a video, we replace the stages before generation with
+our inputs: the dataset cameras and the metric DA3 [21]
+depth instead of VGGT, and the predicted instance masks,
+which are consistent across views, instead of SAM3 track-
+ing and deduplication. For the room frame needed for the
+refinement, we use the dataset’s up axis, the floor height
+from a plane fitted to the lifted floor mask, and the orienta-
+tion of planes fitted to the lifted wall mask. In place of the
+VLM, each object’s relation (supported by floor, attached
+to wall, embedded in wall, or supported by another object)
+is determined by simple geometric rules on its lifted points
+and its category. Best-view selection, SAM3D generation,
+and the relation-based refinement are run unchanged. We
+implement the visual-spatial alignment following the paper:
+starting from the SAM3D pose, we render the object into all
+views in which its instance mask appears, compute recipro-
+cal MASt3R [18] matches between the renderings and the
+input images within the instance mask, lift them to 3D with
+the rendered and the DA3 depth, and update the pose with
+a similarity transform (Umeyama). After 5 iterations, we
+keep the pose with the highest mean mask IoU. Since all
+inputs are metric, no global scale alignment is needed; each
+object’s scale is predicted by SAM3D and adjusted during
+alignment.
+WorldSculpt.
+WorldSculpt [34] reconstructs each object
+from posed RGB images, instance masks, and a 3D bound-
+ing box, and composes the objects into a scene. We run
+the official code and released checkpoints unchanged, with
+the settings of the official instructions (geometry only, with-
+out texturing). As input, we provide the 8 posed views, the
+predicted instance masks, and, for each object, a gravity-
+aligned oriented bounding box fitted to its points lifted from
+the masks using the DA3 [21] depth; no ground-truth geom-
+etry is used. WorldSculpt uses a view of an object only if its
+mask covers at least max(500 px, 0.1 %) of the image, and
+skips objects without any such view. With only 8 views,
+this excludes about 20 % of all objects, mostly small ones,
+which are therefore missing from its reconstructions.
+Astra.
+We run GPT-6-Astra [35] with high reasoning ef-
+fort in the Codex CLI [35]. It builds the scene in a live
+Blender 5.2 session through the Blender MCP server [2],
+5
+
+
+restricted to scene inspection, screenshots, and Python ex-
+ecution, plus a sandboxed shell. The Blender scene starts
+with one camera per view at its exact pose and intrinsics.
+Each scene is a single session without human interaction,
+with a 3 h limit and web search disabled. Each session is
+isolated, so the agent sees only its workspace. We use the
+same prompt for all scenes (Listing 1). For evaluation, each
+top-level object of the saved scene becomes one instance
+mesh, and the contents of the structure collection become
+the structure. A run took 20 min (median).
+Listing 1. Astra prompt.
+Reconstruct the room in the photos as a 3D scene
+in Blender, using the Blender MCP tools.
+The open Blender scene has one camera per photo,
+at its real pose, with the photo as its
+background image. The photos are in `images
+/`; poses and intrinsics are in `cameras.json
+` (metres, z up). For every photo there is an
+instance mask in `masks/` and a depth map in
+`depth/`; `masks/README.md` and `depth/
+README.md` describe their format.
+Model the walls, floor, ceiling, doors, windows
+and every visible object, at real scale, so
+the scene matches the photos in shape and
+appearance from these cameras and from new
+viewpoints. Give each object a descriptive
+name and a matching material. When an object
+is made of several parts, parent all its
+parts to one empty named after the object.
+Give each physical object exactly one top-
+level object (an empty or a mesh). Put the
+walls, floor and ceiling in a collection
+named Structure. Do not change the cameras.
+Work only in the current directory.
+Use the Cycles render engine, and set up the
+lights, world and render settings for it in
+scene.blend.
+Save the scene as `scene.blend` in the current
+directory. When you stop, the saved `scene.
+blend` is your final result.
+6

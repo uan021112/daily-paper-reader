@@ -1,0 +1,1366 @@
+ReActWAM: Action-Consistent Caching for Efficient World-Action Models
+Zhaochen Guo
+Yunke Wang1
+Siyu Xu1
+Zijian Wang1
+Chenghao Xia1
+Chengbin Du1
+Shinan Liu2
+Chang Xu1
+1The University of Sydney
+2The University of Hong Kong
+Abstract
+World-action models (WAMs) often generate future visual
+states alongside robot actions, introducing substantial com-
+putational overhead during inference.
+During closed-
+loop execution, consecutive inference cycles often predict
+similar action sequences, leading to redundant computa-
+tion.
+However, reducing this redundancy requires dis-
+tinguishing consistent actions from changes that demand
+fresh computation. To address these challenges, we pro-
+pose ReActWAM:, a training-free framework that combines
+action-intent-guided prefix skipping with inner-chunk pre-
+diction reuse. A coarse-to-fine assessment evaluates mo-
+tion changes, visual consistency, and action prediction con-
+flicts.
+For eligible chunks, we draw on first-step differ-
+ences to adapt the cached latent and network features to
+the current condition, providing an estimate at a later de-
+noising step that bypasses the redundant prefix.
+Subse-
+quent inference refines this estimate while reusing stable
+denoising predictions within the chunk. Experiments across
+LingBot-VA, FastWAM and the Cosmos family on LIBERO-
+Long and RoboTwin 2.0 demonstrate 1.41×–5.44× GPU
+inference speedup, with minimal degradation in task suc-
+cess rates. Real-world experiments on a Franka Research
+3 (FR3) robot further achieve 1.46× end-to-end speedup
+while maintaining success rate.
+1. Introduction
+World-action models (WAMs) couple action prediction
+with future-state modeling to support robotic manipula-
+tion [6, 12, 20]. However, WAMs commonly rely on it-
+erative generation with denoising-diffusion models [5, 25]
+or flow-matching models [6, 21], often involving both ac-
+tions and future visual states.
+Repeated forward passes
+through the denoising network incur substantial latency dur-
+ing closed-loop control, motivating acceleration that pre-
+serves task performance.
+Existing efforts address this cost by training more ef-
+ficient architectures for future modeling and action pre-
+Previous chunk
+Start
+Executed
+Current chunk prediction
+Current state
+Predicted
+Gripper closed
+Previous: gripper open
+Predicted: gripper closed
+Current chunk with reuse
+Start
+Executed
+Slight forward push
+Current chunk without reuse
+Start
+Executed
+Gripper closed
+Figure 1. Visual consistency does not imply action consistency.
+Illustration of a gripper-command change across chunks. The pre-
+vious chunk keeps the gripper open, while the current chunk calls
+for closing it. The lower-left branch illustrates how reusing the
+earlier behavior can push the object instead of grasping it.
+diction [14, 19, 21], or compressing multi-step generation
+through distillation and learned calibration [13, 17]. In con-
+trast, training-free methods exploit redundant computation
+in a frozen model [15, 23]. Diffusion caching identifies sim-
+ilar intermediate features or predictions across denoising
+steps and reuses them to bypass repeated network computa-
+tion [2, 8, 11]. However, cached features may not track the
+evolving denoising state, and their reuse can amplify devia-
+tions in action prediction [4, 13]. Transferring these meth-
+ods to robot policies therefore requires assessing whether
+reuse accurately preserves the intended actions.
+For WAM policies, consecutive inference cycles pro-
+cess chunks comprising action sequences [21] and future
+visual states [5, 6]. Existing WAM acceleration methods
+exploit redundancy within and across these chunks to re-
+1
+arXiv:2611.27372v1  [cs.AI]  20 Nov 2026
+
+
+duce denoising network computation. Within a chunk, pre-
+diction caching exploits similar denoising updates at neigh-
+boring steps [20]. Across chunks, existing methods directly
+reuse corresponding-step residuals [22], or remap preceding
+trajectories and select retained states through observation-
+consistency checks [10]. These approaches have advanced
+WAM inference acceleration by exploiting denoising re-
+dundancy. Yet visual consistency between current and ref-
+erence observations does not guarantee action consistency
+for upcoming behavior, which may require different motion
+or gripper commands. Reusing the reference information
+without detecting this change can propagate outdated be-
+havior into subsequent execution. Figure 1 illustrates this
+mismatch: carrying an open-gripper behavior into a chunk
+that requires closing can push the object rather than grasp it,
+despite little change in the scene. This motivates identifying
+cross-chunk redundancy through action intent, the upcom-
+ing behavior predicted from the latest input, especially with-
+out reliable overlapping predictions. Effective reuse further
+requires adapting cached computation to the current input,
+since compatible intent does not imply identical denoising
+results. Our central question is: how can action consistency
+guide redundancy identification, and how should cached
+computation be corrected for cross-chunk reuse while pre-
+serving action quality?
+To address this question, we propose ReActWAM, a
+training-free framework for action-consistent caching. A
+coarse-to-fine gate identifies reusable computation by as-
+sessing recent motion and visual consistency, then checking
+predicted action intent against a cached reference chunk.
+For accepted chunks, differences between current and refer-
+ence first-step predictions guide correction of cached states
+to the current input, providing a later denoising entry that
+bypasses the redundant prefix. Subsequent inference refines
+this estimate while reusing stable predictions at neighboring
+steps. This within-chunk reuse addresses denoising redun-
+dancy independently of cross-chunk acceptance. Our con-
+tributions are threefold:
+• We identify action consistency, including predicted up-
+coming behavior, as a criterion for exploiting cross-chunk
+denoising redundancy.
+• We develop ReActWAM, a training-free framework that
+combines prediction-guided correction with complemen-
+tary reuse across and within chunks.
+• Experiments on three WAM families across LIBERO
+and RoboTwin demonstrate 1.41–5.44× GPU inference
+speedup with comparable task success, alongside 1.46×
+end-to-end speedup on the Franka Research 3 robot.
+2. Related Work
+World-action models. DyWA [12] couples action learning
+with future-state prediction for dynamics-adaptive manipu-
+lation. Motus [1] unifies understanding, video generation,
+and action prediction, while Cosmos Policy [5] jointly pre-
+dicts actions, future observations, and values with a pre-
+trained video diffusion model. LingBot-VA [6] autoregres-
+sively alternates visual-state prediction and action gener-
+ation with observed feedback.
+DreamZero [20] extends
+joint video–action modeling to zero-shot policies. More re-
+cently, τ0-WM [24] incorporates future simulation and task-
+progress evaluation, and OpenWAM [18] provides modu-
+lar WAM pretraining. Despite architectural differences, re-
+peated denoising remains a shared bottleneck.
+Acceleration
+for
+world-action
+models.
+Training-
+based methods reduce inference cost through architectural
+changes, as in FastWAM [21], Faster-WAM [14], and
+TurboWAM [19], or shorten denoising through distilla-
+tion and learned calibration, as in DIDO [13] and 1Step-
+WAM [17]. Training-free methods instead exploit denoising
+redundancy: DiT Caching [20] reuses predictions within
+chunks, C3ache [22] transfers corresponding-step residuals
+across chunks, and WAMachine [10] coordinates trajectory
+and intermediate-state reuse with observation feedback. Re-
+altimeWAM [9] further combines parallel execution with
+adaptive feature and residual reuse. Our focus is identify-
+ing cross-chunk redundancy that preserves upcoming action
+consistency. ReActWAM complements motion and visual
+checks with predicted action intent, then corrects accepted
+cached computation for the current input, alongside within-
+chunk prediction reuse.
+3. Background and Motivation
+World-Action Model. A world-action model (WAM) is
+a generative robot policy that models future actions to-
+gether with their visual consequences, conditioned on the
+current scene and task. At inference cycle c, the input is
+ξc = (oc, pc, ℓ), comprising visual observations, the robot
+state, and a language instruction.
+The model generates
+(Ac, Vc) ∼pθ(· | ξc), where Ac = (ac,1, . . . , ac,H) is
+a future action sequence of horizon H and Vc denotes the
+predicted future video. Each consecutive inference cycle
+produces one chunk, (Ac, Vc), Vc is omitted for action-only
+policies. After an execution window, updated observations
+and robot state condition the next chunk.
+Iterative Denoising. Let zi
+c denote the latent state at de-
+noising step i, containing the action latent zi
+c,a and, for mod-
+els that generate video, the video latent zi
+c,v. Starting from
+noise z0
+c, the model progressively refines this state along
+decreasing noise levels σ0 > · · · > σK. The denoising
+network fθ, with frozen parameters θ, predicts the velocity
+vi
+c = fθ(zi
+c, σi; ξc) from the current latent and noise level,
+conditioned on ξc. A first-order update is
+zi+1
+c
+= zi
+c + (σi+1 −σi)vi
+c.
+(1)
+The final latent is decoded into Ac and, where applicable,
+Vc. Equation 1 provides a unified description of denoising
+2
+
+
+Task
+Action intent
+Robot state
+Observation
+Initial
+Approach
+Grasp
+Lift
+Place
+Robot execution
+time
+Reference r Current c
+Reference r Current c
+Action-consistency gating
+Gmotion
+Motion scale
+Gobs
+Scene continuity
+Reference r
+Current c
+Gintent
+Action-intent prediction
+Current c
+Step 0
+Reference r
+Cached step 0
+qc
+qr
+ar
+âc
+-
++
+Direction
+x
+y
+z
+ar
+âc
+Gripper
+Matched initial noise
+close
+close
+Earlier
+Recent
+Latest
+Compare executed displacements
+Cross-chunk corrected reuse
+Reference chunk r
+Current chunk c
+Within-chunk reuse
+Cached
+0
+Cached
+1
+Reused
+...
+Cached
+i
+Reused
+i+1
+Cached
+...
+Correction
+Step-0 prediction difference
+Cached
+0
+1
+...
+Entry
+i
+Cached
+i+1
+Reused
+...
+Skip early steps
+Denoising steps
+Video
+correction
+Wz
+Chunk r / c
+denoising
+Reference r: most recent eligible chunk
+Current c: chunk being predicted
+Cached
+Figure 2. Overview of ReActWAM. Top: observations and robot states evolve as successive action chunks are executed. Bottom left:
+recent motion, visual consistency, and predicted upcoming behavior jointly assess action consistency between the current chunk c and
+reference chunk r. Bottom right: first-step response differences correct cached states at entry i, bypassing redundant early denoising steps.
+Spatial weights Wz modulate video correction, while within-chunk prediction reuse reduces computation during subsequent refinement.
+updates. In practice, ReActWAM retains each backbone’s
+original sampling algorithm.
+Computation redundancy.
+Within-chunk redundancy
+comes from predicting similar denoising updates at neigh-
+boring steps. Across adjacent chunks, similar action se-
+quences suggest cross-chunk redundancy, motivating reuse
+of prior computation to skip early denoising steps.
+The
+reference chunks come from a previously processed chunk
+whose action predictions and intermediate denoising states
+are cached for potential reuse. We index the current chunk
+by c and the reference chunk by r < c. Beyond visual
+consistency, we assess predicted action intent to determine
+whether the upcoming actions remain compatible with this
+reference. A cache-age limit Amax bounds the number of
+inference cycles since the reference, c −r ≤Amax, with
+older references refreshed before further reuse.
+4. Methodology
+Figure 2 summarizes ReActWAM, a training-free frame-
+work that combines cross-chunk action-consistent caching
+for skipping redundant early denoising steps with within-
+chunk similar velocity prediction reuse. A coarse-to-fine
+gate assesses action consistency to select reusable refer-
+ences. First-step prediction differences then adapt cached
+latents and network features to the current input, providing
+a later denoising entry. Subsequent steps refine this estimate
+while reusing stable denoising predictions.
+4.1. Action-Consistent Cross-chunk Gating
+To identify cross-chunk computation that can be skipped,
+ReActWAM assesses action consistency from coarse exe-
+cution cues to predicted upcoming behavior. Motion-scale
+screening identifies candidate reuse opportunities, visual
+comparison checks their relevance to the current scene, and
+action-intent prediction detects finer behavioral conflicts
+with the reference.
+Motion-scale screening.
+Robotic manipulation ranges
+from sustained approach and transport to precision-sensitive
+alignment and placement.
+ReActWAM takes changes in
+motion magnitude as a coarse cue to distinguish potentially
+redundant computation from updates needed for finer con-
+trol. With dj denoting net end-effector displacement over
+an inference cycle, the motion gate is
+Gmotion = 1
+
+dc−1 + ε
+min(dc−2, dc−3) + ε ≥1
+
+.
+(2)
+Here 1[·] is the indicator function and ε > 0 stabilizes the
+ratio. A contraction from recent motion suggests finer ad-
+justment and fails this screen.
+3
+
+
+Visual-consistency comparison. Motion contraction alone
+does not establish whether cached computation remains rel-
+evant to the current scene. For current and reference obser-
+vations oc and or, we define
+Gobs = 1
+
+max
+mean |oc −or|
+τ mean |or|
+
+≤1
+
+.
+(3)
+The maximum is taken over global and local comparisons of
+the normalized observations. Each mean is evaluated over
+the full observation and the local regions with the largest
+changes, with τ denoting the corresponding tolerance. Re-
+quiring visual comparisons to pass prevents a stable back-
+ground from masking changes near the interaction.
+Predictive action-intent checking. Recent motion and vi-
+sual consistency provide coarse redundancy evidence for
+reuse, but can miss changes in the upcoming action. We
+therefore assess action intent, to detect pronounced rever-
+sals in the predicted motion direction and changes in gripper
+state before accepting reference reuse.
+To assess upcoming action intent at low cost, we extrap-
+olate the initial denoising velocity v0
+c = fθ(ϵ, σ0; ξc) from
+noise level σ0 to zero, using initial noise ϵ shared with the
+reference. The native action decoder Da maps this clean-
+latent estimate to a coarse prediction of future actions:
+qc = Da
+ ϵ −σ0v0
+c
+
+.
+(4)
+This requires one network forward pass and no additional
+training. We further capture changes in predicted behav-
+ior by obtaining qr analogously from the cached reference
+prediction v0
+r. The operators Pc and Pr select overlapping
+time intervals, or matching relative positions when no over-
+lap exists. Using the difference between the two coarse pre-
+dictions to estimate the change in upcoming actions, ReAct-
+WAM constructs the proposal:
+bac = ar + Pcqc −Prqr.
+(5)
+The intent gate compares bac with ar and accepts reuse when
+Conflict(ar, bac) is false. This conflict indicator detects op-
+posing mean translational commands, including vertical re-
+versals obscured by similar horizontal motion, or persistent
+disagreement in gripper opening and closing over the se-
+lected action positions.
+For an available reference, the predictive intent check
+and the complete action-consistency gate are
+Gintent = 1[Conflict(ar, bac) = 0] ,
+Gc = Gmotion ∧Gobs ∧Gintent.
+(6)
+Cross-chunk reuse is enabled only when all three checks
+pass, giving Gc = 1.
+4.2. Prediction-Guided Prefix Skipping
+For chunks that pass the gate, action-consistency does not
+ensure that cached denoising states remain appropriate for
+current condition. ReActWAM therefore adapts these states
+through correction before resuming sampling at step i,
+termed the entry step, bypassing the early denoising prefix.
+Action-latent correction.
+The first-step velocity differ-
+ence, v0
+c −v0
+r, estimates the change in denoising direction
+between the current and reference chunks. We extrapolate
+this difference to the entry noise level σi, with α ∈(0, 1]
+controlling the correction magnitude. This yields
+ezi
+c,a = zi
+r,a + α(σi −σ0)(v0
+c,a −v0
+r,a).
+(7)
+This estimate replaces the repeated early denoising compu-
+tation, allowing steps 1, . . . , i −1 to be skipped.
+Spatially weighted video correction.
+For visual cross-
+chunk adaptation, we additionally introduce a spatial
+weighting map Wz, derived by comparing conditioning-
+related attention maps and visual features between the cur-
+rent and reference chunks. It emphasizes changes in task-
+relevant regions while retaining a small correction else-
+where. For a separate video branch, denoted by v, we obtain
+ezi
+c,v = zi
+r,v + (σi −σ0)Wz ⊙(v0
+c,v −v0
+r,v),
+(8)
+where ⊙denotes element-wise multiplication.
+Together,
+these corrections adapt the cached action and video latents
+to the current input, providing an entry estimate that by-
+passes the redundant denoising prefix.
+4.3. Within-Chunk Prediction Reuse
+Within-chunk redundancy concerns similar denoising pre-
+dictions under the same conditioning, independently of
+whether a reference chunk is reusable [20]. ReActWAM
+addresses it by sharing a recently computed velocity across
+nearby steps while continuing the latent updates.
+Adaptive prediction reuse. For the current step i in chunk
+c, let j < k < i denote the two most recent steps with a
+denoising-network forward pass. Their predicted velocities,
+vj
+c and vk
+c , measure the stability of the denoising direction:
+γc =
+⟨vj
+c, vk
+c ⟩
+∥vj
+c∥2∥vkc ∥2 + ε
+.
+(9)
+This cosine similarity determines a bounded number nc of
+subsequent steps that can share the latest prediction vk
+c , with
+higher similarity permitting a longer reuse interval. The
+prediction supplied to the sampler is
+evi
+c =
+(
+vk
+c ,
+1 ≤i −k ≤nc,
+fθ(zi
+c, σi; ξc),
+i −k > nc.
+(10)
+The native sampler updates the latent at every step using evi
+c.
+After nc reused predictions, a new network forward pass
+4
+
+
+Table 1. Inference efficiency and task success on RoboTwin 2.0. Bold and underlining mark the best and second-best results per
+backbone. ∗VLA-ADP prunes visual-conditioning tokens with the native denoising schedule.
+LingBot-VA
+FastWAM
+OpenWAM
+Method
+FLOPs ↓
+Latency ↓
+Speedup ↑
+SR ↑
+FLOPs ↓
+Latency ↓
+Speedup ↑
+SR ↑
+FLOPs ↓
+Latency ↓
+Speedup ↑
+SR ↑
+Native
+237.94
+2424.65
+1.000×
+86.30
+4.04
+85.04
+1.000×
+83.45
+115.52
+1036.00
+1.000×
+88.00
+VLA-ADP∗
+236.56
+2396.93
+1.012×
+86.20
+3.78
+79.40
+1.071×
+80.90
+107.58
+1025.83
+1.010×
+87.50
+C3ache
+230.05
+2246.98
+1.079×
+84.80
+3.84
+76.19
+1.116×
+81.00
+104.99
+1016.65
+1.019×
+86.30
+DiT Caching
+57.15
+546.08
+4.440×
+85.60
+3.41
+62.85
+1.353×
+83.90
+35.81
+475.30
+2.180×
+88.50
+WAMachine
+125.46
+1202.94
+2.016×
+80.75
+3.31
+58.94
+1.443×
+75.75
+70.98
+858.59
+1.207×
+85.70
+ReActWAM
+54.07
+496.34
+4.885×
+86.35
+3.39
+59.34
+1.433×
+83.95
+33.98
+409.64
+2.529×
+88.55
+refreshes the velocity, and the latest two computed predic-
+tions determine the next reuse interval. This rule reduces
+repeated network computation while preserving successive
+denoising updates. It applies to all chunks, over the remain-
+ing schedule after prefix skipping or the full schedule when
+cross-chunk reuse is rejected.
+Prediction at the corrected entry. Let Sr contain the steps
+at which the denoising network was executed for the refer-
+ence chunk, and J denote the candidate entry steps. We
+select the earliest candidate with cached computation:
+i = min(Sr ∩J ).
+(11)
+The reference latent and cached residual are taken from the
+selected step i. Following the correction principle in Eq. 7,
+we adjust the cached residual using the current–reference
+difference in step-0 feature updates. Adding this corrected
+residual to the current entry features and applying the native
+output head yields evi
+c←r without a full denoising forward
+pass. The latent update is
+zi+1
+c
+= ezi
+c + (σi+1 −σi)evi
+c←r.
+(12)
+At i + 1, we recompute the prediction with current condi-
+tioning and resume within-chunk reuse.
+5. Experiments
+5.1. Experimental Setup
+Benchmarks and backbones. We evaluate three represen-
+tative WAM architectures (LingBot-VA [6] autoregressively
+alternates video and action generation, FastWAM [21] de-
+noises actions conditioned on cached features without gen-
+erating future video, and the Cosmos family couples video
+and action denoising) on two diverse robot-manipulation
+benchmarks, LIBERO [7] and RoboTwin 2.0 [3]. The Cos-
+mos implementations are Cosmos Policy [5] on LIBERO
+and OpenWAM (based on Cosmos Predict2.5-2B and Ac-
+tionDiT) [18] on RoboTwin. Each LIBERO suite contains
+10 tasks with 50 initial states each. RoboTwin covers 50
+tasks with 20 Clean and 20 Randomized trials each. Main
+comparisons cover LIBERO-Long and RoboTwin, with ad-
+ditional Native comparisons on Spatial, Object, and Goal.
+Baselines. We compare Native full inference with four ac-
+celeration baselines: DiT-Caching [20] for within-chunk
+prediction reuse, VLA-ADP [16] for action-aware visual-
+token pruning, C3ache [22] and WAMachine [10] for cross-
+chunk residual reuse. Methods share weights and evalua-
+tion scenes, with acceleration settings frozen. Experiments
+run on an RTX PRO 6000. Adaptation and implementation
+details appear in the separate supplementary material.
+Metrics. FLOPs (TFLOPs/chunk) and Latency (ms/chunk)
+cover model inference computation from input encoding
+to action generation, averaged over all predicted chunks.
+Speedup is Native Latency divided by method Latency un-
+der same hardware and timing scope. Timing covers 500
+LIBERO-Long episodes and 200 shared RoboTwin scenes
+(two Clean and two Randomized per task). SR measures
+task success.
+5.2. Analysis of Simulation Results
+Efficiency and task success.
+Tables 1 and 2 show that
+ReActWAM achieves 1.413×–5.440× inference speedup,
+with the lowest FLOPs and Latency on LingBot-VA and
+the Cosmos family.
+It attains the highest RoboTwin SR
+across all three backbones and remains within one percent-
+age point of Native on LIBERO-Long. These results sup-
+port using stronger action-consistency evidence, including
+predicted action intent, to skip redundant denoising steps
+while retaining computation for behavioral changes. VLA-
+ADP’s visual-token pruning provides smaller gains because
+it leaves much of the repeated denoising computation intact,
+motivating acceleration beyond visual redundancy.
+Redundancy analysis.
+DiT-Caching exploits within-
+chunk redundancy to sparsify denoising-network compu-
+tation, outperforming C3ache and WAMachine in speed
+on LingBot-VA and the Cosmos family. The latter meth-
+ods emphasize cross-chunk reuse through cached resid-
+uals and retained trajectory states, respectively.
+ReAct-
+WAM addresses both scales: within-chunk reuse reduces
+repeated predictions, while action-consistent selection and
+correction enable skipping an appropriate early denoising
+5
+
+
+Table 2. Inference efficiency and task success on LIBERO-
+Long. Highlighting and ∗VLA-ADP adaptation follow Table 1.
+Method
+FLOPs ↓
+Latency ↓
+Speedup ↑
+SR ↑
+LingBot-VA
+Native
+158.29
+2083.38
+1.000×
+96.60
+VLA-ADP∗
+157.99
+1921.26
+1.084×
+95.00
+C3ache
+155.84
+1908.01
+1.092×
+94.60
+DiT-Caching
+49.07
+437.74
+4.759×
+96.00
+WAMachine
+91.70
+712.35
+2.925×
+96.60
+ReActWAM
+46.59
+383.00
+5.440×
+96.20
+FastWAM
+Native
+3.74
+73.78
+1.000×
+93.40
+VLA-ADP∗
+3.44
+60.09
+1.228×
+84.80
+C3ache
+3.53
+65.22
+1.131×
+94.80
+DiT-Caching
+3.10
+52.81
+1.397×
+94.20
+WAMachine
+2.99
+45.12
+1.635×
+92.40
+ReActWAM
+3.07
+52.23
+1.413×
+94.20
+Cosmos Policy
+Native
+169.89
+1475.86
+1.000×
+97.00
+VLA-ADP∗
+168.51
+1428.86
+1.033×
+97.00
+C3ache
+156.57
+1388.59
+1.063×
+96.20
+DiT-Caching
+74.57
+669.75
+2.204×
+96.60
+WAMachine
+92.34
+799.93
+1.845×
+97.60
+ReActWAM
+70.16
+616.89
+2.392×
+97.40
+Table 3. Task success across LIBERO suites. SR (%) for ReAct-
+WAM and Native across four suites, with their mean (Avg.).
+Method
+Long
+Spatial
+Object
+Goal
+Avg.
+LingBot-VA
+Native
+96.60
+98.40
+99.40
+96.20
+97.65
+ReActWAM
+96.20
+98.00
+99.20
+95.60
+97.25
+FastWAM
+Native
+93.40
+98.20
+99.60
+97.00
+97.05
+ReActWAM
+94.20
+96.60
+99.60
+96.80
+96.80
+Cosmos Policy
+Native
+97.00
+97.00
+99.60
+96.40
+97.50
+ReActWAM
+97.40
+97.80
+100.00
+98.80
+98.50
+prefix. It further reduces FLOPs and Latency over DiT-
+Caching and C3ache in all six configurations. This joint
+improvement supports combining within-chunk and action-
+consistent caching to reduce redundant computation while
+preserving task-relevant updates.
+Backbone-dependent acceleration. Figure 3 explains the
+architectural differences in acceleration. LingBot-VA and
+Cosmos Policy devote most computation to denoising, mak-
+ing them particularly suited to ReActWAM’s denoising re-
+ductions. FastWAM omits future-video generation, leav-
+ing a larger share of encoding and conditioning / prefill
+computation that limits overall speedup from action denois-
+ing alone. Its overlapping prediction horizons also favor
+WAMachine’s trajectory reuse, yielding higher speed, al-
+though ReActWAM retains substantially higher RoboTwin
+LingBot-VA
+FastWAM
+Cosmos Policy
+59.6
+36.2
+12.5
+59.3
+28.2
+9.5
+78.4
+8.0
+Visual encoding
+Conditioning / prefill
+Video denoising
+Action denoising
+Joint denoising
+Visual decoding
+Figure 3. Backbone-dependent computation. Estimated infer-
+ence FLOPs by stage, normalized to 100% per policy. Numbers
+indicate percentages.
+Table 4.
+Real-world task success and end-to-end efficiency.
+Task columns report SR (%), Avg. reports mean SR across tasks,
+and Time reports mean end-to-end execution time over all test
+traces. Speedup is relative to Native. Bold and underlining in-
+dicate the best and second-best values, including ties.
+Method
+Task 1 Task 2 Task 3 Avg. Time (s) Speedup
+Native
+25.0
+50.0
+75.0
+50.0
+244.8
+1.000×
+WAMachine
+20.0
+50.0
+70.0
+46.7
+186.6
+1.312×
+DiT-Caching
+25.0
+45.0
+80.0
+50.0
+178.5
+1.371×
+ReActWAM
+25.0
+45.0
+80.0
+50.0
+167.9
+1.458×
+SR. Jointly accelerating conditioning and denoising of-
+fers further research opportunities for conditioning-heavy
+WAMs such as FastWAM.
+Applicability across task suites. Table 3 extends the com-
+parison to spatial, object, and goal variations.
+ReAct-
+WAM maintains average SR close to reproduced Native on
+LingBot-VA and FastWAM and achieves a higher average
+on Cosmos Policy. These results support action-consistent
+reuse across diverse manipulation demands beyond long-
+horizon tasks.
+5.3. Real-World Experiments
+Experiment setup. We evaluate three real-world manipu-
+lation tasks on a Franka Research 3 (FR3) robot: Task 1:
+pick up a flower from the table and insert it into the vase,
+Task 2: pick up the book and place it on the bookshelf,
+Task 3: pick up the watering can and water the plant. The
+policy receives RGB observations from wrist-mounted and
+external ZED cameras. We adopt Cosmos3-Edge-Policy-
+DROID with task-specific LoRA weights and a native 20-
+step UniPC sampling schedule, running on an NVIDIA
+RTX PRO 6000. We compare Native, WAMachine, DiT-
+Caching, and ReActWAM with the same task weights, with
+20 trials per method and task.
+Main result. Table 4 shows that ReActWAM reduces mean
+end-to-end execution time from 244.8 to 167.9 s (1.458×),
+while matching Native’s 50.0% average SR. It also outper-
+forms both acceleration baselines in execution time, with
+6
+
+
+Time (s)
+In progress
+Completed
+0
+50
+100
+150
+200
+250
+Pick up a flower
+from the table
+and insert it
+into the vase.
+*
+*
+ReActWAM
+171.6 s
+*
+Native
+240.7 s
+Pick up the book
+and place it on
+the bookshelf.
+*
+*
+*
+ReActWAM
+140.5 s
+*
+Native
+221.7 s
+Pick up the
+watering can and
+water the plant.
+*
+*
+*
+ReActWAM
+131.7 s
+*
+*
+Native
+188.0 s
+Figure 4. Time-aligned real-world executions. Each task compares one successful rollout of ReActWAM (top) and Native (bottom) at
+six shared timestamps. Red and green indicate ongoing and completed execution. Completion times correspond to the recorded rollout
+endpoints, and asterisks mark final frames held for temporal alignment.
+per-task SR identical to DiT-Caching. All baselines require
+similar numbers of chunk predictions, while representative
+rollouts in Figure 4 illustrate earlier completion with Re-
+ActWAM. These results support action-consistent caching
+as a means to improve end-to-end efficiency while preserv-
+ing observed task success. Full execution videos appear in
+the supplementary material.
+5.4. Ablation Study
+Settings. Table 5 compares Native, ReActWAM, and six
+variants under the same cache-age, Amax = 1. Each single-
+gate ablation retains the other two checks, while w/o Gc
+accepts every available chunk as reference.
+The variant
+w/o ezi
+c removes both entry-latent and residual corrections,
+directly transferring zi
+r and the cached residual at step i
+with the current input and conditioning. The variant w/o evi
+c
+disables within-chunk velocity reuse while retaining cross-
+chunk gating, prefix skipping, and entry correction. The
+entry step remains unchanged, without recalibration.
+Action-consistent redundancy selection.
+Removing
+Gmotion preserves 96.2% SR but increases FLOPs and La-
+tency. Without this inexpensive initial screen, reference fil-
+tering falls to Gobs and Gintent, which are more costly. Re-
+moving Gobs or Gintent instead reduces SR to 94.8% and
+7
+
+
+0
+2
+4
+6
+8
+10
+12
+14
+16
+18
+20
+22
+24
+Motion phase
+Visual stability
+Action intent
+Chunk index
+Pass
+Reject
+Not evaluated
+Start
+Executed
+Action source
+Mean az
+Dir.
+Previous chunk
++0.163
+Up
+Current proposal
+-0.116
+Down
+Executed
+-0.121
+Down
+Start
+Executed
+Action source
+Mean az
+Dir.
+Previous chunk
+-0.121
+Down
+Current proposal
+-0.385
+Down
+Executed
+-0.385
+Down
+Rejected ꞏ C15
+Accepted ꞏ C16
+(a) Selective reuse
+Rejected
+n = 811
+Accepted
+n = 309
+Corrected
+n = 309
+0.0
+0.2
+0.4
+0.6
+0.8
+RMSE
+Entry latent
+Output action
+(b) Correction fidelity
+Figure 5. Selective reuse and correction fidelity. (a) A LIBERO-Long task-8 rollout: gate decisions above, execution snapshots and
+action comparisons below. Previous chunk, Current proposal, and Executed denote reference actions, the low-cost action-intent prediction,
+and actions actually executed. Mean az and Dir. report the mean normalized vertical command and its direction. (b) Entry-latent (blue)
+and final-action (orange) RMSE against full inference with matched inputs and noise over 50 task-8 episodes. Rejected/Accepted denote
+uncorrected reuse for chunks failing/passing the gate, and Corrected applies correction to the same accepted chunks. Dots denote chunks,
+white markers medians, thick bars interquartile ranges, and n sample counts.
+Table 5. Ablations on LingBot-VA / LIBERO-Long. Settings
+and metrics follow the main comparison. Bold and underlining
+mark the best and second-best results.
+Variant
+FLOPs ↓
+Latency ↓
+Speedup ↑
+SR ↑
+Native
+158.29
+2083.38
+1.000×
+96.6
+ReActWAM
+46.59
+383.00
+5.440×
+96.2
+w/o Gmotion
+47.63
+410.66
+5.073×
+96.2
+w/o Gobs
+45.20
+371.53
+5.608×
+94.8
+w/o Gintent
+45.03
+369.84
+5.633×
+94.6
+w/o Gc
+42.16
+313.62
+6.643×
+89.2
+w/o ezi
+c
+45.41
+364.89
+5.710×
+79.4
+w/o evi
+c
+90.84
+711.75
+2.927×
+97.2
+94.6%, respectively, supporting their complementary roles
+in checking scene relevance and upcoming behavior. Dis-
+abling all three gates yields the lowest FLOPs and Latency
+but reduces SR to 89.2%. Thus, reducing cross-chunk re-
+dundancy requires action-consistent selection to preserve
+robust execution.
+Correction beyond direct reuse. Removing entry correc-
+tion reduces Latency from 383.00 to 364.89 ms but lowers
+SR from 96.2% to 79.4%. Even after passing the action-
+consistency gate, directly transferring the reference latent
+and residual cannot fully accommodate the current input.
+The modest correction overhead therefore supports substan-
+tially more reliable prefix skipping.
+Within-chunk redundancy reduction. Cross-chunk ac-
+celeration alone achieves 2.927× speedup with 97.2% SR.
+Adding within-chunk reuse increases speedup to 5.440×
+while reducing SR by one percentage point, supporting the
+joint reduction of both forms of redundancy for a better
+efficiency–success trade-off.
+5.5. Visualization
+Figure 5 visualizes the coarse-to-fine gating process and
+representative action comparisons in a rollout, alongside the
+effect of correction on entry-latent and final-action errors.
+Predictive action-consistency assessment. In Figure 5(a),
+C15 passes motion and visual checks, but the proposal pre-
+dicts a reversal and reuse is rejected. Subsequent execu-
+tion without reuse confirms the predicted direction, while
+the remaining magnitude difference shows that adjusting an
+incompatible reference does not fully recover the required
+action. In C16, reference and proposal directions agree, al-
+lowing corrected reuse. The executed mean vertical com-
+mand then matches the proposal to three decimal places.
+These cases show that predictive intent checking detects be-
+havioral transitions missed by coarse checks.
+Adapting accepted computation. Figure 5(b) shows that
+accepted chunks have lower mean errors than rejected ones,
+yet substantial deviations remain under uncorrected reuse.
+Action consistency alone does not ensure that cached states
+fit the current input. Correcting these chunks reduces both
+entry-latent and final-action errors, indicating that entry
+corrections remain effective through subsequent denoising.
+These results support action-consistent selection and cor-
+rection for reliable prefix skipping.
+8
+
+
+6. Conclusion
+We presented ReActWAM, a training-free framework com-
+bining action-consistent reference selection, prediction-
+guided correction, and within-chunk reuse. Simulation and
+real-world experiments demonstrate faster inference and ex-
+ecution with comparable task success, supporting selective,
+corrected reuse for reducing denoising redundancy. Joint
+conditioning and denoising acceleration remains a promis-
+ing research direction.
+LLM Usage Statement
+We used large language models, including ChatGPT, for
+English-language polishing, translation, literature search,
+and assistance with experimental analysis. We also used
+general-purpose coding agents to assist with writing and de-
+bugging research code and experiment scripts. The authors
+reviewed AI-assisted text, code, and analyses, verified the
+reported results, and take full responsibility for the scien-
+tific claims and content of this paper.
+References
+[1] Hongzhe Bi, Hengkai Tan, Shenghao Xie, Zeyuan Wang,
+Shuhe Huang, Haitian Liu, Ruowen Zhao, Yao Feng, Chen-
+dong Xiang, Yinze Rong, Hongyan Zhao, Hanyu Liu,
+Zhizhong Su, Lei Ma, Hang Su, and Jun Zhu.
+Motus:
+A unified latent action world model.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 35101–35113, 2026. 2
+[2] Jiazi Bu, Pengyang Ling, Yujie Zhou, Yibin Wang, Yuhang
+Zang, Dahua Lin, and Jiaqi Wang. DiCache: Let diffusion
+model determine its own cache. In International Conference
+on Learning Representations, 2026. 1
+[3] Tianxing Chen, Zanxin Chen, Baijun Chen, Zijian Cai, Yibin
+Liu, Zixuan Li, Qiwei Liang, Xianliang Lin, Yiheng Ge,
+Zhenyu Gu, Weiliang Deng, Yubin Guo, Tian Nian, Xuan-
+bing Xie, Qiangyu Chen, Kailun Su, Tianling Xu, Guodong
+Liu, Mengkang Hu, Huan-ang Gao, Kaixuan Wang, Zhix-
+uan Liang, Yusen Qin, Xiaokang Yang, Ping Luo, and Yao
+Mu. RoboTwin 2.0: A scalable data generator and bench-
+mark with strong domain randomization for robust biman-
+ual robotic manipulation. arXiv preprint arXiv:2506.18088,
+2025. 5
+[4] Kangye Ji, Yuan Meng, Hanyun Cui, Ye Li, Jianbo Zhou,
+Shengjia Hua, Lei Chen, and Zhi Wang. Block-wise adaptive
+caching for accelerating diffusion policy. In International
+Conference on Learning Representations, 2026. 1
+[5] Moo Jin Kim, Yihuai Gao, Tsung-Yi Lin, Yen-Chen Lin,
+Yunhao Ge, Grace Lam, Percy Liang, Shuran Song, Ming-
+Yu Liu, Chelsea Finn, and Jinwei Gu. Cosmos Policy: Fine-
+tuning video models for visuomotor control and planning.
+arXiv preprint arXiv:2601.16163, 2026. 1, 2, 5
+[6] Lin Li, Qihang Zhang, Yiming Luo, Shuai Yang, Ruilin
+Wang, Fei Han, Mingrui Yu, Zelin Gao, Nan Xue, Xing Zhu,
+Yujun Shen, and Yinghao Xu. Causal world modeling for
+robot control. arXiv preprint arXiv:2601.21998, 2026. 1, 2,
+5
+[7] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu,
+Yuke Zhu, and Peter Stone. LIBERO: Benchmarking knowl-
+edge transfer for lifelong robot learning. In Advances in Neu-
+ral Information Processing Systems, 2023. 5
+[8] Feng Liu, Shiwei Zhang, Xiaofeng Wang, Yujie Wei, Haonan
+Qiu, Yuzhong Zhao, Yingya Zhang, Qixiang Ye, and Fang
+Wan. Timestep embedding tells: It’s time to cache for video
+diffusion model. In Proceedings of the IEEE/CVF Confer-
+ence on Computer Vision and Pattern Recognition, pages
+7353–7363, 2025. 1
+[9] Huanan Liu, Ye Li, Kangye Ji, Xiaoyu Chen, Hanyun Cui,
+Yutian Shen, Yuan Meng, Chenglei Wu, Jingyan Jiang, Bo
+Li, and Zhi Wang. RealtimeWAM: How fast can i run my
+world action model?
+arXiv preprint arXiv:2610.10079,
+2026. 2
+[10] Zhinan Liu, Haozhi Han, Ruge Zhang, Teng Ma, Tao
+Ma, Zheng Liu, Yifeng Chen, Yunquan Zhang, Ting Cao,
+Yunxin Liu, and Kun Li. Efficient world action model in-
+ference with adaptive intermediate states.
+arXiv preprint
+arXiv:2609.34608, 2026. 2, 5
+[11] Zhengyao Lv, Chenyang Si, Junhao Song, Zhenyu Yang, Yu
+Qiao, Ziwei Liu, and Kwan-Yee K. Wong.
+FasterCache:
+Training-free video diffusion model acceleration with high
+quality. In International Conference on Learning Represen-
+tations, 2025. 1
+[12] Jiangran Lyu, Ziming Li, Xuesong Shi, Chaoyi Xu, Yizhou
+Wang, and He Wang. DyWA: Dynamics-adaptive world ac-
+tion model for generalizable non-prehensile manipulation. In
+Proceedings of the IEEE/CVF International Conference on
+Computer Vision, 2025. 1, 2
+[13] Jing Lyu, Shuanghao Bai, Runze Xiao, Zhenyu Liao, Wenx-
+ing Tan, Zihan Tang, Ruochuan Shi, Cheng Peng, Yuheng
+Ji, Yihao Wang, Badong Chen, Pengwei Wang, Zhongyuan
+Wang, and Xiaoguang Zhao. DIDO: Distilling interaction-
+centric dynamics into one-step denoising for world action
+models. arXiv preprint arXiv:2609.15570, 2026. 1, 2
+[14] Liheng Ma, Rui Heng Yang, Amin Abyaneh, George Z.
+Xue, Behnam Rahmati, Mateo Clemente, Ziwen Hu, An-
+lin Chen, Tongtong Cao, Zhanguang Zhang, and Yingxue
+Zhang. Faster-WAM: Do world action models need deep ac-
+tion modules?
+arXiv preprint arXiv:2608.02365, 2026. 1,
+2
+[15] Xinyin Ma, Gongfan Fang, and Xinchao Wang. DeepCache:
+Accelerating diffusion models for free. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, 2024. 1
+[16] Xiaohuan Pei, Yuxing Chen, Siyu Xu, Yunke Wang, Yuheng
+Shi, and Chang Xu. Action-aware dynamic pruning for ef-
+ficient vision-language-action manipulation. arXiv preprint
+arXiv:2509.22093, 2025. 5
+[17] Rundong Su, Pengtao Chen, Haohan Geng, Sha Zhang, Zhi-
+hang Yuan, Yicheng Rong, Chong Yu, Hao Huang, and Tao
+Chen. 1Step-WAM: Your world action model but faster using
+1-step action generation. arXiv preprint arXiv:2610.15625,
+2026. 1, 2
+9
+
+
+[18] Yuran Wang, Siqiao Huang, Mingleyang Li, Chenhao Zhang,
+Jiaqi Liang, Weiyang Jin, Yue Chen, Xuemin Chi, Dong-
+hao Zhou, Qize Yu, Yu-Kai Wang, Yuhan Rui, Shenzhe Yao,
+Zhen Yuan, Zhenhao Shen, Kefei Zhu, Zijie Zhu, Ning Gao,
+Xiaowei Chi, Guanqi He, Shanghang Zhang, Hao Dong, Lin
+Shao, and Hang Zhao. OpenWAM: An open, modular ex-
+ploration towards systematic world-action model pretrain-
+ing. arXiv preprint arXiv:2609.07398, 2026. 2, 5
+[19] Guile Wu, Shuangzhi Li, Xingxin Chen, Chengjie Huang,
+Sam
+Hosseini,
+Tongtong
+Cao,
+Yingxue
+Zhang,
+and
+Dongfeng Bai.
+TurboWAM: Learning what matters for
+fast world action models. arXiv preprint arXiv:2610.33941,
+2026. 1, 2
+[20] Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan
+Gao,
+Sihyun
+Yu,
+George
+Kurian,
+Suneel
+Indupuru,
+You Liang Tan, Chuning Zhu, Jiannan Xiang, Ayaan Malik,
+Kyungmin Lee, William Liang, Nadun Ranawaka, Jiasheng
+Gu, Yinzhen Xu, Guanzhi Wang, Fengyuan Hu, Avnish
+Narayan, Johan Bjorck, Jing Wang, Gwanghyun Kim, Dan-
+tong Niu, Ruijie Zheng, Yuqi Xie, Jimmy Wu, Qi Wang,
+Ryan Julian, Danfei Xu, Yilun Du, Yevgen Chebotar, Scott
+Reed, Jan Kautz, Yuke Zhu, Linxi Jim Fan, and Joel Jang.
+World action models are zero-shot policies, 2026. 1, 2, 4, 5
+[21] Tianyuan Yuan, Zibin Dong, Yicheng Liu, and Hang Zhao.
+Fast-WAM: Do world action models need test-time future
+imagination? arXiv preprint arXiv:2603.16666, 2026. 1, 2,
+5
+[22] Weisen Zhao, Lam Nguyen, Zhicong Lu, and Yuzhang
+Shang. C3ache: Accelerating world action models with cross
+inference chunk cache.
+arXiv preprint arXiv:2606.08962,
+2026. 2, 5
+[23] Xuanlei Zhao, Xiaolong Jin, Kai Wang, and Yang You.
+Real-time video generation with pyramid attention broad-
+cast. In International Conference on Learning Representa-
+tions, 2025. 1
+[24] Pengfei Zhou, Shengcong Chen, Di Chen, Jiaxu Wang,
+Rongjun Jin, Bingwen Zhu, Yike Pan, Songen Gu, Kuanning
+Wang, Shufeng Nan, Xingyu Qiu, Chenhao Qiu, Pu Yang,
+Yunuo Cai, Jianxiong Gao, Yifan Li, Yanwei Fu, Xiangyu
+Yue, Zhi Chen, and Jianlan Luo. τ0-WM: A unified video-
+action world model for robotic manipulation. arXiv preprint
+arXiv:2606.01027, 2026. 2
+[25] Chuning Zhu, Raymond Yu, Siyuan Feng, Benjamin Burch-
+fiel, Paarth Shah, and Abhishek Gupta. Unified world mod-
+els: Coupling video and action diffusion for pretraining on
+large robotic datasets. In Proceedings of Robotics: Science
+and Systems, 2025. 1
+10

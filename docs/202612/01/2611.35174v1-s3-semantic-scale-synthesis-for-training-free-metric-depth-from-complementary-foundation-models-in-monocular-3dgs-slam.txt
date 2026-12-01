@@ -1,0 +1,1995 @@
+S3:
+SEMANTIC SCALE SYNTHESIS FOR TRAINING-
+FREE METRIC DEPTH FROM COMPLEMENTARY FOUN-
+DATION MODELS IN MONOCULAR 3DGS SLAM
+Karthik Shaji, Zelin Zhao and Yongxin Chen
+Georgia Institute of Technology
+kshaji3@gatech.edu
+ABSTRACT
+Monocular depth foundation models can predict metric depth from individual im-
+ages, but these predictions vary in scale and do not provide the multi-view geomet-
+ric consistency required for estimation of motion while building a map. We intro-
+duce S3-SLAM, a training-free monocular 3D Gaussian Splatting SLAM system
+that synthesizes two complementary foundation models: UniDepthV2, which in-
+fers single-frame metric depth, and VGGT, which infers multi-view-consistent but
+scale-free geometry. We show that their depth errors are complementary across
+spatial depth frequencies, introducing an online method of frequency-based fu-
+sion that exploits this structure while decoupling the mapping and tracking steps
+of SLAM. We use persistent semantic object landmarks to further correct frame-
+to-frame drift on short timescales, and to provide long-term geometric consistency
+when revisiting previously observed regions. By evaluating this approach across a
+range of indoor SLAM benchmarks, we recover near-metric-scale depth and tra-
+jectory estimates on most sequences, and identify the VGGT motion-degeneracy
+failure mode responsible for the sequences where tracking diverges.
+1
+INTRODUCTION
+Figure 1: Complementary Depth Fusion. Fus-
+ing two complementary foundation models yields
+geometrically-consistent metric depth.
+Monocular depth estimation aims to infer 3D
+scene structure from an individual image, but
+for a robot, this geometry must remain con-
+sistent across multiple sequential observations
+as the camera moves through the environment.
+Maintaining that consistency requires jointly
+reasoning about both the robot’s motion and
+the structure of its environment. Simultaneous
+Localization and Mapping (SLAM) (Leonard
+& Durrant-Whyte, 1991) addresses this chal-
+lenge by estimating camera motion while si-
+multaneously building a map of its surround-
+ings. This process is critical because it enables
+a robot to maintain a spatially consistent map of
+an unknown environment while simultaneously
+tracking its own motion, making it fundamental
+for autonomous robot navigation (Weiss et al.,
+2011). The resulting pose estimates and maps
+support downstream tasks including navigation,
+trajectory optimization (Lim et al., 2026) and collision avoidance (Tscholl et al., 2026). Without
+metric scale, the map can be geometrically consistent yet fail to tell the robot how far away an
+obstacle actually is.
+Recent monocular depth foundation models (DFMs) provide sources of metric information by pre-
+dicting metric depth maps from single images (Piccinelli et al., 2026). However, directly incor-
+porating these maps into SLAM is not straightforward due to variation in scale or structure across
+1
+arXiv:2611.35174v1  [cs.RO]  25 Nov 2026
+
+
+subsequent observations. SLAM additionally requires geometric consistency over a continuous cam-
+era trajectory, due to how observations from different viewpoints must be integrated into the same
+map. While the Visual Geometry Grounded Transformer (VGGT) model (Wang et al., 2025) pro-
+vides multi-view-consistent geometry and correspondence and has been used previously in SLAM
+(Maggio et al., 2025), it does not provide absolute metric scale. This motivates the problem of on-
+line synthesis of single-frame metric-level DFMs with multi-view-consistent, scale-free geometry
+foundation models (GFMs).
+The distinction between scale-free and metric-level depth information becomes particularly impor-
+tant in vision-based SLAM systems that use 3D Gaussian Splatting (3DGS) (Kerbl et al., 2023;
+Tosi et al., 2026). 3DGS uses compact Gaussian primitives to explicitly represent a scene while
+providing a continuous and differentiable map representation (Kerbl et al., 2023). In differentiable
+3DGS SLAM (Keetha et al., 2024), Gaussians and camera poses can be optimized online through
+rendering losses. As a result, errors in depth supervision not only affect an individual frame, but can
+also influence persistent map geometry and subsequent pose estimation during trajectory tracking.
+Existing monocular 3DGS SLAM approaches therefore commonly rely on photometric and relative
+geometric consistency (Matsuki et al., 2024; Yu et al., 2025; Cheng et al., 2025), rather than directly
+maintaining metrically consistent depth throughout mapping.
+We address this challenge with 3DGS SLAM by decoupling how the mapping and pose estimation
+components of SLAM consume depth information. The mapping component fuses metric depth
+from UniDepthV2 with geometrically consistent depth from VGGT through an online optimization
+process that estimates reliability of the two depth sources. Simultaneously, the tracking component
+uses a scale-free version of this same depth map, enabling pose estimation to remain geometrically
+consistent while allowing the map to retain metric scale.
+Another mechanism by which we improve geometric consistency in our map is through semantic
+object landmarks, which are identified through Segment Anything Model 2 (SAM2) (Ravi et al.,
+2024). Prior work has used semantic landmarks to improve both feature correspondence (Gan et al.,
+2023) and map consistency (Kim & Kim, 2025), as the identity of an object remains stable across
+changes in viewpoint. Once these landmarks are identified, we accumulate observations of them
+within the map over frames, which we can then compare against the current depth map, and use to
+further improve consistency via drift correction.
+Integrating these mechanisms together in a semantic monocular RGB 3DGS SLAM system, S3-
+SLAM, our contributions are fourfold:
+• We present an online, training-free fusion of two complementary monocular foundation
+models: VGGT’s multi-view-consistent but scale-free geometry and UniDepthV2’s metric
+single-frame depth.
+• We decouple the mapping and tracking, and introduce a method of online reliability opti-
+mization through spatial depth frequency analysis.
+• We show that persistent semantic object landmarks provide an additional online signal for
+correcting frame-dependent metric-depth scale error, while also supporting long-term drift
+correction.
+• We evaluate metric-level localization and mapping performance across TUM RGB-D
+(Sturm et al., 2012), 7-Scenes (Glocker et al., 2013), and ScanNet (Dai et al., 2017).
+2
+RELATED WORK
+Scene Representations:
+Dense scene representations encode geometry, color, and appearance
+throughout the observed environment. Neural Radiance Fields (Mildenhall et al., 2021), a neural-
+implicit method, use neural networks to predict density and color along a ray, but this approach
+suffers from a high computational cost due to the large number of MLP evaluations needed (Huang
+et al., 2024). 3DGS mitigates this issue through its explicit representation and avoidance of repeated
+neural-field evaluations at rendering time (Tosi et al., 2026; Zhang et al., 2023; Yan et al., 2024). Our
+method uses 3DGS because it is a method that can be updated online while directly incorporating
+and optimizing depth.
+2
+
+
+Monocular SLAM: Monocular SLAM estimates camera motion and map structure from a single
+RGB camera, causing metric scale to be ambiguous without additional information (Davison et al.,
+2007). The ORB-SLAM algorithm, introduced by Mur-Artal et al. (2015) is a well-known feature-
+based algorithm which uses Oriented FAST and Rotated BRIEF (ORB) features (Rublee et al., 2011)
+as part of the optimization process, obtaining real-time performance without GPUs. While recent
+monocular 3DGS algorithms (Matsuki et al., 2024; Zhang et al., 2025) primarily optimize relative
+geometric and photometric consistency, and others (Li et al., 2026) use reconstruction priors for
+geometric consistency, our approach focuses on maintaining metric-depth consistency during online
+optimization. ConfidentSplat (Dufera & Cai, 2025) and MyGO-Splat (Zhu et al., 2026) fuse depth
+via per-pixel confidence and closed-loop geometric feedback, respectively. We fuse per spatial-
+frequency band instead, using persistent semantic object identity rather than pixel confidence for
+scale correction, and our own confidence-weighted baseline is dataset-dependent, best on TUM and
+worst on ScanNet (Appendix A.5.6).
+Semantic SLAM: Semantic SLAM utilizes object or category-level information in localization and
+mapping, rather than treating segmentation as a separate perception output (Pu et al., 2023). Prior
+work has used semantic information to improve pose estimation, map consistency, and object-level
+mapping (Gan et al., 2017; Zhang et al., 2018). Our method instead uses semantics to provide
+persistent object-level references for the correction of temporal metric-depth variation.
+3
+BACKGROUND
+3.1
+3D GAUSSIAN SPLATTING
+Introduced by Kerbl et al. (2023), 3D Gaussian Splatting (3DGS) takes a set of images of a static
+scene, with corresponding cameras calibrated by Structure from Motion (SfM), and optimizes a set
+of Gaussian primitives to represent the scene. We follow several of the 3DGS methods used by
+Keetha et al. (2024) when integrated into a SLAM pipeline: namely the silhouette-based optimiza-
+tion and the isotropic Gaussian formulation with view-independent color, where each Gaussian is
+parameterized by a 3D center, scalar radius, color, and opacity. The key equations and components
+of this method are given in Appendix A.1.1.
+3.2
+VISUAL GEOMETRY GROUNDED TRANSFORMER (VGGT)
+VGGT, introduced by Wang et al. (2025), is a large feed-forward transformer that takes in a series of
+images as an input with the first one assumed to be the base reference frame (more formalism in A.2).
+It predicts camera parameters, depth maps, point maps, and a grid of features. The translation and
+depth estimates are represented in a shared scene coordinate system without metric scale, following
+Eq. (1)
+dim = dvggt · γvggt, mim = mvggt · γvggt.
+(1)
+Here, d is depth, m is translation, and γvggt is the unknown scale factor mapping VGGT’s internal
+scene scale to metric units; this scale factor is not output during inference. Thus, VGGT provides
+multi-view-consistent depth and translation estimates, while leaving their shared metric scale unde-
+termined.
+3.3
+FACTOR GRAPH OPTIMIZATION
+Factor graphs have been widely used in robotics and perception for SLAM and estimation (Dellaert
+& Kaess, 2017). We lay out our trajectory estimate as a nonlinear factor graph over camera poses
+X = {x0, . . . , xt}, where each xt is a camera pose in SE(3), and solve it incrementally using
+incremental Smoothing and Mapping (iSAM2) (Kaess et al., 2011), allowing us to fuse incoming
+pose estimates from VGGT in an online manner. We provide further background on factor graphs
+and iSAM2 in Appendix A.3.
+3
+
+
+Figure 2: Algorithm Overview. The architecture of our algorithm is broken down into four distinct
+parts: depth fusion, tracking, loop closure detection, and Gaussian densification.
+4
+MONOCULAR SLAM ARCHITECTURE
+4.1
+SLAM TERMINOLOGY
+We define several SLAM-specific terms that will be used in this section. First, we define a keyframe
+as a subset of frames where computationally-expensive operations (such as VGGT inference) are
+called. While several classical SLAM algorithms (Mur-Artal et al., 2015) determine them based on
+parallax or covisibility, we selected them at a fixed cadence (i.e. every n-th frame). Loop closure is
+a mechanism by which drift in pose estimation is corrected by identifying when a robot has reached
+a previously visited point (Hess et al., 2016). Several strategies can be used for correcting this drift,
+including the breaking down of a global map into locally constructed chunks called submaps which
+are then re-aligned (Maggio & Carlone, 2026; Zhu et al., 2025). The tracking component of SLAM
+refers to the estimation of the camera pose of incoming frames relative to the existing map and
+previous observations.
+4.2
+ALGORITHM ARCHITECTURE OVERVIEW
+We adopt the isotropic Gaussian and silhouette-based optimization of the RGB-D 3DGS SLAM
+system SplaTAM (Keetha et al., 2024) (given in Appendix A.1.1), but introduce four methods to
+maintain metric and geometric consistency over long monocular trajectories. They address four
+key estimation challenges: (1) combining single-view metric and multi-view-consistent scale-free
+predictions, (2) correcting frame-dependent variation from foundation model predictions, (3) recov-
+ering geometric consistency via loop closures, and (4) using VGGT to anchor pose estimates. A
+flowchart of the full system is shown in Fig. 2.
+4.3
+ONLINE DEPTH FUSION VIA SPATIAL DEPTH FREQUENCIES
+For each incoming frame, UniDepthV2 provides a single-frame metric-level depth estimate that can
+be used by the SLAM system; see Appendix A.1.2. At every keyframe kft, we additionally run
+VGGT inference over a sliding window of the most recent keyframes up to kft−1, producing multi-
+view, scale-free depth estimates. We then perform depth fusion, which consists of three sequential
+components: (1) metric alignment of VGGT, (2) computation of cross-model reliability, and (3)
+frequency-dependent depth fusion.
+VGGT infers multi-view-consistent depth maps that are scale-free, so we align this prediction to
+the current UniDepthV2 metric prediction using (2) by jointly fitting a scale factor α∗and affine
+correction b∗.
+(α∗, b∗) = arg min
+α,b ∥duni −(α · dvggt + b)∥2
+2
+(2)
+However, a single global scale factor is insufficient because the two models’ depth errors differ
+across spatial frequency. We empirically observe that UniDepthV2 has lower error at coarse spatial
+4
+
+
+Figure 3: Depth Fusion. Our algorithm breaks down the spatial depth frequencies of VGGT and
+UniDepthV2 to produce a fused depth target for the Gaussian Splatting optimizer.
+scales, while VGGT has lower error at fine spatial scales due to multi-view triangulation. Let us
+define Spatial Depth Frequency as the spatial rate of variation of a predicted depth field over image
+coordinates, and let Bk(d) denote the band-pass component of depth field d at scale k, obtained by
+differencing successive Gaussian blurs of d over Nb increasing scales (we use Nb = 7), with BNb+1
+the residual low-pass band. Our method computes cross-model reliability at each keyframe using a
+spatial depth frequency-dependent weight vector w = (w1, . . . , wNb+1). Given the aligned VGGT
+depth ˆdvggt from Eq. (2), the fused depth target is
+dfused(w) =
+Nb+1
+X
+k=1
+h
+Bk(duni) + wk
+ Bk(ˆdvggt) −Bk(duni)
+i
+.
+(3)
+wk = 0 selects UniDepthV2 for band k while wk = 1 selects aligned VGGT, with intermediate
+values interpolating between the two. We estimate w by using the tracker’s frozen pose estimate
+to reproject dfused(w) into the previous keyframe’s view and compare it against the previous com-
+mitted fused depth. Before measuring this residual, we remove the residual global scale and offset
+mismatch via an auxiliary affine fit, so that a uniform scale error is not mistaken for depth-dependent
+shape error. We regularize w towards the previous keyframe’s weight vector wt−1 so that band
+weights vary smoothly across keyframes, while still constraining them to [0, 1]:
+wt = arg
+min
+w∈[0,1]Nb+1 Lgeo(w) + λ ∥w −wt−1∥2
+2 .
+(4)
+In our implementation, we solve this optimization via zeroth-order coordinate search over Lgeo,
+without a photometric term.
+4.4
+SEMANTIC METRIC-LEVEL CORRECTION
+Depth fusion addresses differences in spatial structure between UniDepthV2 and VGGT, but it does
+not address frame-dependent scale variation in UniDepthV2’s single-frame predictions. We there-
+fore use objects already accumulated in the map as persistent references for estimating temporal
+deviations in metric scale.
+Obtaining this signal requires persistent object correspondences rather than raw semantic labels. At
+each keyframe kft, we apply Grounding DINO (Liu et al., 2024), followed by box-prompted SAM2
+(Ravi et al., 2024), to obtain scored instance masks. We associate instances across keyframes using
+VGGT point-track correspondences and a lightweight image-space Kalman tracker. A chi-square
+innovation gate rejects ambiguous associations between objects with the same semantic label.
+Each Gaussian inserted between keyframes kft−1 and kft inherits the identity of the track-validated
+instance containing its birth pixel. A semantic landmark is therefore represented by a subset of
+the map’s Gaussians rather than a separate geometric state. Gaussian additions are grouped by
+5
+
+
+Figure 4: Semantic Analysis Overview. The semantics are used in two ways: to provide more
+robust depth estimation, and for loop closure/rigid submap corrections
+keyframe, and inconsistent groups are rejected before the remaining observations are combined. For
+each visible mature landmark, we compute the median ratio between its rendered depth and the
+current UniDepthV2 prediction. This ratio measures frame-dependent scale variation relative to the
+accumulated map, and semantics provide the correspondence needed to construct the measurement,
+rather than an independent source of metric depth.
+The accumulated map also contains uncertainty from previous depth and pose estimates, so land-
+mark ratios cannot be applied directly. We assign each category a measurement variance based on
+the number and agreement of its landmark observations:
+σ2
+meas,i = κ2 MMAD2
+i
+ni
++ σ2
+floor,
+(5)
+where MMADi denotes the mean median absolute deviation for category i, κ scales this dispersion,
+and σ2
+floor is a noise floor. This gives inconsistent categories less weight. To avoid pooling category-
+dependent errors, we track each category’s log-ratio with a state-space Gaussian process using σ2
+meas,i
+as its measurement noise. Its state xt, containing Ornstein–Uhlenbeck and Mat´ern-3/2 components,
+is estimated at each keyframe by
+xt = arg min
+x (x −Axt−1)⊤Σ−1
+t (x −Axt−1) + (yt −Hx)2
+Rt
+,
+(6)
+where A and H are derived from the underlying Mat´ern kernels and Σt = APt−1A⊤+ QGP. The
+resulting category estimates and their uncertainties are fused with a scalar Kalman filter over δ (the
+log-scale correction):
+ˆδt = arg min
+δ
+(δ −ˆδt−1)2
+Pt−1 + qδ
++ (zt −δ)2
+Rt
+,
+(7)
+where zt is the fused measurement across visible categories and Rt is its variance. The semantic
+correction ηt = exp(ˆδt) is estimated at keyframes, then applied to the UniDepthV2 depth predictions
+of subsequent frames until the next keyframe update, with a gradual decay toward 1 between updates.
+Appendix A.4 provides the complete filter updates.
+4.5
+SEMANTIC LOOP CLOSURE
+At each keyframe after semantic landmarks have been updated, the persistent object-level represen-
+tation gives us a pose-independent mechanism for identifying loop closures. Each semantic land-
+mark has a corrected depth, so a revisited location stays consistent even after the estimated pose has
+drifted. Once semantic agreement, obtained through label consistency and pairwise correspondence,
+identifies candidates, we use VGGT to estimate a relative pose between the current keyframe and
+the previously observed keyframe. We then verify each candidate geometrically, accepting the can-
+didate only if VGGT triangulates the pair with sufficient confidence and its relative pose prediction
+disagrees with the current pose estimate by more than a minimum drift threshold.
+6
+
+
+When a loop closure is verified, we apply its pose correction to the previously constructed Gaussian
+submap for that region, rather than to only the current frame, similar to (Zhu et al., 2025). Each
+submap’s anchor frame is aj = j·submap size, where j is the submap index and submap size
+is a user-set parameter. The correction is a single rigid transform between that anchor’s extrinsic
+matrix before and after the factor-graph update,
+T loop
+j
+= Enew
+aj
+
+Eold
+aj
+−1
+,
+(8)
+which is applied to every Gaussian in the submap. Subsequent tracking and mapping then use this
+corrected submap geometry. We show the overall methodology of how our algorithm uses semantics
+in Fig. 4.
+4.6
+POSE ESTIMATION WITH VGGT
+VGGT provides pose information only at keyframes, while Adam tracking estimates camera mo-
+tion for every incoming frame. At each keyframe, we initialize the Adam pose optimization from
+this VGGT prediction rather than extrapolating the previous two poses. We only use it when it
+agrees with the extrapolated estimate within a fixed translation and rotation bound. Otherwise we
+fall back to the extrapolated estimate, since VGGT occasionally produces implausible predictions.
+Once tracking converges, we also add VGGT’s measured relative pose between the two most recent
+keyframes in the window as an extra edge in the factor graph (Sec. A.3), alongside the edge con-
+necting every consecutive pair of frames from Adam’s tracked motion. The pose graph then solves
+for the pose estimate using iSAM2.
+5
+EXPERIMENTAL RESULTS
+5.1
+EXPERIMENTAL SETUP
+We evaluate on TUM RGB-D (Sturm et al., 2012), ScanNet (Dai et al., 2017), and 7-Scenes (Glocker
+et al., 2013) using one NVIDIA RTX A6000 GPU and the MonoGS post-SLAM refinement conven-
+tions (Matsuki et al., 2024). TUM RGB-D provides motion-capture poses, ScanNet uses BundleFu-
+sion poses, and 7-Scenes contains handheld Kinect sequences with camera parameters following (Li
+et al., 2026). We report PSNR, SSIM, and LPIPS in Appendix A.5.4. Sim(3) Absolute Trajectory
+Error (ATE) compares against monocular baselines after global scale alignment, whereas SE(3) ATE
+preserves metric scale for comparison with RGB-D systems. Our metric-level poses support SE(3)
+evaluation without fitting another global scale. Appendix A.5.1 gives the precise formulas.
+5.2
+DEPTH MODEL FUSION VALIDATION
+Figure 5 verifies that UniDepthV2 and VGGT possess complementary error structure across spatial
+depth-frequency bands, motivating online fusion. We measure the error power spectrum of each
+model against ground truth, after affine-aligning VGGT depth, and plot the resulting ratio against
+spatial frequency on a logarithmic axis. UniDepthV2 has lower error at lower frequencies, while
+VGGT is stronger at higher frequencies. The estimated per-band weights wk follow this trend,
+crossing 0.5 near the region where the error ratio crosses 1. Importantly, these weights are estimated
+online through Eq. 4 without access to ground-truth error spectra.
+5.3
+SEMANTIC SCALE CORRECTION VALIDATION
+Table 1 reports the Pearson correlation (see Appendix A.5.1), which validates that the landmark ratio
+contains information about temporal scale variation. For each keyframe, we compute a ground-truth
+scale factor and remove slow-varying bias and drift to isolate frame-to-frame fluctuations. We then
+correlate this short-timescale variation with the raw landmark ratio, which tracks the frame-to-frame
+fluctuations at r = 0.56–0.68 on TUM and r = 0.28 on the more cluttered ScanNet scene; the
+correlation strengthens with more identified landmarks.
+7
+
+
+Figure 5: Depth error spectral analysis between foundation models.
+Ratio of VGGT’s to
+UniDepthV2’s error power spectral density vs. spatial depth frequency (cyc/px = cycles per pixel, a
+spatial-frequency measure of image sharpness), with estimated per-band weight wk overlaid (right
+axis, 1 = VGGT). Assuming independent model errors within each frequency band, the minimum-
+variance VGGT weight is w∗
+k = 1/(1 + rk).
+Table 1: Landmark ratio tracks its intended target. Pearson correlation (log space) between the
+per-keyframe landmark ratio and a ground-truth scale factor.
+Sequence
+r, raw
+r, frame-to-frame component (nlm ≥4)
+TUM fr1/desk
+0.43
+0.68
+TUM fr1/desk2
+0.42
+0.56
+ScanNet scene 0059
+0.14
+0.28
+5.4
+POSE AND DEPTH ESTIMATION PERFORMANCE
+Table 2: TUM RGB-D ATE RMSE [cm].
+SE(3) ATE compares to RGB-D base-
+lines; Sim(3) compares to monocular base-
+lines.
+Baseline values are from Splat-
+SLAM (Sandstr¨om et al., 2025) and Loop-
+Splat (Zhu et al., 2025).
+Our fitted scale
+s for Sim(3) is reported below. Best 1st ,
+2nd , 3rd .
+Table 3:
+ScanNet ATE RMSE [cm].
+SE(3) ATE compares to RGB-D baselines;
+Sim(3) ATE compares to monocular base-
+lines.
+Baseline values are from Splat-
+SLAM (Sandstr¨om et al., 2025) and Loop-
+Splat (Zhu et al., 2025). Our fitted scale s
+for Sim(3) is reported below. Ours failed on
+scene 0181. Best 1st , 2nd , 3rd .
+Method
+fr1/desk
+fr2/xyz
+fr3/office
+fr1/desk2
+fr1/room
+SE(3), vs. RGB-D
+SplaTAM
+3.4
+1.2
+5.2
+6.5
+11.1
+GS-SLAM
+1.5
+1.6
+1.7
+–
+–
+GO-SLAM (RGB-D)
+1.5
+0.6
+1.3
+–
+4.7
+MonoGS (RGB-D)
+1.4
+1.4
+1.5
+5.1
+6.3
+LoopSplat
+2.08
+1.58
+3.22
+3.54
+6.24
+Ours (SE(3))
+4.51
+2.93
+14.32
+4.87
+44.52
+Sim(3), vs. monocular
+Photo-SLAM
+1.5
+1.0
+1.3
+–
+–
+MonoGS
+3.8
+5.2
+2.9
+75.7
+76.6
+Splat-SLAM
+1.6
+0.2
+1.4
+2.8
+4.2
+Ours (Sim(3))
+4.47
+2.93
+6.64
+4.06
+41.04
+Ours: scale s
+0.9926
+1.0046
+0.9535
+1.0267
+1.1027
+Method
+0000
+0059
+0106
+0169
+0181
+0207
+SE(3), vs. RGB-D
+SplaTAM
+12.8
+10.1
+17.7
+12.1
+11.1
+7.5
+GS-SLAM
+21.2
+12.8
+13.5
+16.3
+21.0
+14.3
+GO-SLAM (RGB-D)
+–
+–
+–
+–
+–
+–
+MonoGS (RGB-D)
+16.1
+6.4
+8.1
+8.7
+26.4
+9.2
+LoopSplat
+6.2
+7.1
+7.4
+10.6
+8.5
+6.6
+Ours (SE(3))
+171.87
+16.34
+16.93
+30.17
+x
+222.46
+Sim(3), vs. monocular
+Photo-SLAM
+–
+–
+–
+–
+–
+–
+MonoGS
+149.2
+96.8
+155.5
+140.3
+92.6
+101.9
+Splat-SLAM
+5.5
+9.1
+7.0
+8.2
+8.3
+7.5
+Ours (Sim(3))
+160.07
+16.23
+15.76
+29.29
+x
+222.22
+Ours: scale s
+1.2308
+1.0147
+1.022
+0.953
+x
+1.0599
+Table 4: Depth L1 error on TUM RGB-D.
+Scene
+fr1/desk
+fr2/xyz
+fr3/office
+fr1/desk2
+fr1/room
+Avg.
+Depth L1 [cm]
+8.29
+19.67
+28.92
+12.84
+13.14
+16.57
+Tables 2 and 3 evaluate our trajectory shape against monocular baselines after allowing global scale
+alignment, while SE(3) ATE retains metric scale. The fitted scale s is reported in the bottom row
+8
+
+
+Figure 6: Drift and loop-closure corrections on ScanNet scene 0059. Per-step relative pose error
+(left axis) and cumulative Sim(3) ATE RMSE (right axis, dashed) against frame index. Red lines
+mark frames where loop closure fired.
+of each table. On TUM fr1/desk, fr2/xyz, and fr1/desk2, we obtain s = 0.9926, 1.0046, 1.02667,
+showing that the estimated trajectories are already close to metric scale. In SE(3) ATE, we report the
+second-lowest ATE on fr1/desk2. In ScanNet, tracking degrades substantially on scene 0000, scene
+0169, and scene 0207, and fails on scene 0181. However, the fitted scale remains relatively close
+to one on scene 0169 and scene 0207, indicating that these failures primarily arise from trajectory
+drift rather than global scale error. Table 4 separately reports absolute metric reconstruction error
+directly. Full 7-Scenes results are reported in Appendix A.5.7.
+5.5
+LOOP CLOSURE ANALYSIS
+Figure 6 reports the effects of loop closure corrections on the longer ScanNet scene 0059. Each
+vertical line marks a keyframe where loop closure fired. Around frame 1590, a cluster of corrections
+pulls the cumulative Sim(3) ATE RMSE down from a peak of roughly 21 cm; the final full-trajectory
+Sim(3) ATE is 16.23 cm, as reported in Table 3. We report loop closure precision and recall, and a
+stress test of the loop-closure gate against a fabricated false candidate, in Appendix A.5.13.
+5.6
+ABLATIONS
+Table 5: Ablation study. TUM RGB-D fr1/desk2 sequence. Best 1st , 2nd , 3rd .
+Configuration
+Sim(3) ATE ↓
+SE(3) ATE ↓
+Scale s
+PSNR ↑
+SSIM ↑
+LPIPS ↓
+Depth L1 ↓
+Full (Ours)
+4.06
+4.87
+1.0267
+19.44
+0.719
+0.396
+12.84
+No semantics
+10.60
+15.21
+1.0045
+17.40
+0.689
+0.441
+15.24
+Scale correction only
+9.39
+14.04
+0.9934
+17.63
+0.694
+0.431
+14.83
+LC proposals only
+4.39
+4.70
+1.0067
+19.25
+0.714
+0.399
+13.57
+No depth fusion
+4.59
+4.94
+1.0031
+19.26
+0.714
+0.402
+13.33
+No loop closure
+7.39
+8.43
+0.9954
+17.37
+0.692
+0.426
+15.19
+Table 5 isolates the contribution of each component on TUM fr1/desk2. Removing semantic process-
+ing increases trajectory error the most, from 4.06 to 10.60 cm. Removing loop closure raises Sim(3)
+ATE to 7.39 cm and reduces rendering quality. Removing frequency-dependent depth fusion pro-
+duces a smaller but consistent degradation. Disabling semantics removes both the scale-correction
+measurement and the semantic loop-closure proposals at once, so we decompose it. Scale correc-
+tion alone keeps ATE close to the fully-disabled setting at 9.39 cm. Loop-closure proposals alone
+recover ATE to near the full-system value at 4.39 cm, so the semantic subsystem’s benefit comes
+almost entirely from its loop-closure proposals. Fitted scale s stays within 3% of 1 for every con-
+figuration, including the row with the worst trajectory error, showing that global metric scale and
+trajectory shape are governed by different parts of the system.
+9
+
+
+Table 6: Online fusion vs. a frozen, GT-fitted band-weight curve. TUM RGB-D fr1/desk2, same
+protocol, same seed. The frozen curve is fit once offline against ground truth and cannot be computed
+at inference time; it is shown only as an upper-bound reference for a fixed-curve alternative. The
+online optimizer is competitive with or behind the frozen reference on every metric except Sim(3)
+ATE, where it is the only one of the two with any advantage. Best 1st .
+Fusion mechanism
+Sim(3) ATE ↓
+PSNR ↑
+SSIM ↑
+LPIPS ↓
+Depth L1 ↓
+Online optimizer (Ours, shipped)
+4.46
+19.15
+0.712
+0.398
+14.09
+Frozen GT-fitted curve
+4.69
+19.27
+0.715
+0.396
+13.50
+Table 6 compares the online per-band optimizer against a frozen band-weight curve fit offline against
+ground truth, shown only as an upper-bound reference since it cannot be computed at inference time.
+The frozen curve matches or exceeds the online optimizer on every rendering and depth metric. The
+online optimizer’s only advantage is Sim(3) ATE. A frozen GT-fitted curve is not a deployable
+baseline, so the optimization’s practical benefit over a fixed weighting is concentrated in trajectory
+accuracy, not rendering performance.
+5.7
+LIMITATIONS
+Our current implementation has substantial runtimes, largely due to expensive mapping, and tracking
+steps (see Appendix A.5.10 for detailed timings). Metric accuracy inherits frame-dependent scale
+variation from UniDepthV2, although our failure analysis in Appendix A.5.2 suggests that this is not
+the dominant source of the observed ScanNet tracking failures. VGGT can also become unreliable in
+scenes without sufficient parallax (see Appendix A.5.3), which can affect both pose estimation and
+geometric consistency in the map. Furthermore, loop closure requires repeat observations with both
+semantically and geometrically verifiable matches, so our approach weakens on scenes or position
+revisits with few objects. Our rendering quality also trails Splat-SLAM on both TUM and ScanNet.
+A backbone-only baseline (unmodified SplaTAM with raw UniDepthV2, no VGGT, semantics, or
+loop closure) beats our full system on fr1/desk, a comparatively static sequence, but on the more
+dynamic fr1/desk2 our full system pulls ahead on both Sim(3) ATE and PSNR (Appendix A.5.5).
+Our added components show viability as camera motion becomes more challenging to track.
+6
+CONCLUSION
+We introduce S3-SLAM, a training-free monocular 3DGS SLAM system that estimates multi-view-
+consistent metric-level depth on most sequences, with a characterized failure mode when VGGT’s
+motion estimate degenerates under weak parallax. Our results show that UniDepthV2 and VGGT
+possess complementary error structure across spatial depth frequencies, while semantic landmarks
+provide a mechanism to correct short-timescale metric-scale variation. Future work will focus on
+improving pose-estimation robustness and computational efficiency, extending the framework to
+dynamic SLAM, and applying similar methods to egocentric video.
+AI USE STATEMENT
+Generative AI tools were used to help generate mathematical formulations, iterate on algorithm
+design, provide feedback on hyperparameter tuning, and data analysis. We also used these tools to
+help with initial idea and paper section drafting. We have reviewed all AI-assisted work and take
+responsibility for the final content of this work, including text, claims, and artifacts produced with
+the aid of generative AI.
+REPRODUCIBILITY STATEMENT
+We plan to release our code as open source on GitHub, as well as develop a project page with a
+summary and instructions on how to run our algorithm.
+10
+
+
+ACKNOWLEDGMENTS
+This material is based upon work supported by the National Science Foundation Graduate Research
+Fellowship Program under Grant No. DGE-2039655. Any opinions, findings, and conclusions or
+recommendations expressed in this material are those of the author(s) and do not necessarily reflect
+the views of the National Science Foundation. We would also like to thank Professor Lu Gan, as
+well as Lingjun Zhao, and Julian Yoo for discussions related to this project.
+REFERENCES
+Chong Cheng, Sicheng Yu, Zijian Wang, Yifan Zhou, and Hao Wang. Outdoor monocular slam with
+global scale-consistent 3d gaussian pointmaps. arXiv preprint arXiv:2507.03737, 2025.
+Angela Dai, Angel X. Chang, Manolis Savva, Maciej Halber, Thomas Funkhouser, and Matthias
+Nießner. Scannet: Richly-annotated 3d reconstructions of indoor scenes. In Proc. Computer
+Vision and Pattern Recognition (CVPR), IEEE, 2017.
+Andrew J. Davison, Ian D. Reid, Nicholas D. Molton, and Olivier Stasse. Monoslam: Real-time
+single camera slam. IEEE Transactions on Pattern Analysis and Machine Intelligence, 29(6):
+1052–1067, 2007. doi: 10.1109/TPAMI.2007.1049.
+Frank Dellaert.
+Factor Graphs: Exploiting Structure in Robotics.
+Annual Review of Control,
+Robotics, and Autonomous Systems, 4(1):141–166, 2021.
+Frank Dellaert and Michael Kaess. Factor Graphs for Robot Perception. Now Publishers Inc.,
+Hanover, MA, USA, 2017. ISBN 168083326X.
+Amanuel T. Dufera and Yuan-Li Cai.
+Confidentsplat:
+Confidence-weighted depth fusion
+for accurate 3d gaussian splatting slam.
+In 2025 IEEE 26th China Conference on Sys-
+tem Simulation Technology and its Applications (CCSSTA), pp. 911–917. IEEE, July 2025.
+doi:
+10.1109/ieeeconf65522.2025.11137090.
+URL http://dx.doi.org/10.1109/
+IEEECONF65522.2025.11137090.
+Abdelrahman Eldesokey, Michael Felsberg, and Fahad Shahbaz Khan.
+Confidence propagation
+through cnns for guided sparse depth regression. IEEE Transactions on Pattern Analysis and
+Machine Intelligence, 42(10):2423–2436, October 2020. ISSN 1939-3539. doi: 10.1109/tpami.
+2019.2929170. URL http://dx.doi.org/10.1109/TPAMI.2019.2929170.
+Lu Gan, Maani Ghaffari Jadidi, Steven A. Parkison, and Ryan M. Eustice. Sparse bayesian inference
+for dense semantic mapping, 2017. URL https://arxiv.org/abs/1709.07973.
+Lu Gan, Youngji Kim, Jessy W. Grizzle, Jeffrey M. Walls, Ayoung Kim, Ryan M. Eustice, and
+Maani Ghaffari. Multitask learning for scalable and dense multilayer bayesian map inference.
+IEEE Transactions on Robotics, 39(1):699–717, 2023. doi: 10.1109/TRO.2022.3197106.
+Ben Glocker, Shahram Izadi, Jamie Shotton, and Antonio Criminisi. Real-time RGB-D camera
+relocalization. In Proceedings of the IEEE International Symposium on Mixed and Augmented
+Reality (ISMAR), 2013.
+Wolfgang Hess, Damon Kohler, Holger Rapp, and Daniel Andor. Real-time loop closure in 2d lidar
+slam. In 2016 IEEE International Conference on Robotics and Automation (ICRA), pp. 1271–
+1278, 2016. doi: 10.1109/ICRA.2016.7487258.
+Huajian Huang, Longwei Li, Hui Cheng, and Sai-Kit Yeung. Photo-slam: Real-time simultane-
+ous localization and photorealistic mapping for monocular, stereo, and rgb-d cameras. In 2024
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), pp. 21584–21593,
+2024. doi: 10.1109/CVPR52733.2024.02039.
+Michael Kaess, Hordur Johannsson, Richard Roberts, Viorela Ila, John Leonard, and Frank Dellaert.
+isam2: Incremental smoothing and mapping with fluid relinearization and incremental variable
+reordering. In 2011 IEEE International Conference on Robotics and Automation, pp. 3281–3288,
+2011. doi: 10.1109/ICRA.2011.5979641.
+11
+
+
+Michael Kaess, Hordur Johannsson, Richard Roberts, Viorela Ila, John J Leonard, and Frank Del-
+laert.
+isam2: Incremental smoothing and mapping using the bayes tree.
+Int. J. Rob. Res.,
+31(2):216–235, February 2012.
+ISSN 0278-3649.
+doi: 10.1177/0278364911430419.
+URL
+https://doi.org/10.1177/0278364911430419.
+Nikhil Keetha, Jay Karhade, Krishna Murthy Jatavallabhula, Gengshan Yang, Sebastian Scherer,
+Deva Ramanan, and Jonathon Luiten. SplaTAM: Splat, Track & Map 3D Gaussians for Dense
+RGB-D SLAM.
+In Proceedings of the IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), 2024. URL https://arxiv.org/abs/2312.02126. ArXiv
+preprint arXiv:2312.02126.
+B. Kerbl, G. Kopanas, T. Leimk¨uhler, and G. Drettakis. 3d gaussian splatting for real-time radiance
+field rendering. ACM Trans. Graphics, 42(4), July 2023. doi: 10.1145/3592433. URL https:
+//dl.acm.org/doi/10.1145/3592433.
+Junhyung Kim and Jinwhan Kim. Semantic loop closure for reducing false matches in slam. In
+2025 22nd International Conference on Ubiquitous Robots (UR), pp. 34–39, 2025. doi: 10.1109/
+UR65550.2025.11077984.
+J.J. Leonard and H.F. Durrant-Whyte. Mobile robot localization by tracking geometric beacons.
+IEEE Transactions on Robotics and Automation, 7(3):376–382, 1991. doi: 10.1109/70.88147.
+Kunyi Li, Michael Niemeyer, Sen Wang, Stefano Gasperini, Nassir Navab, and Federico Tombari.
+Sing3r-slam: Submap-based indoor monocular gaussian slam with 3d reconstruction priors. IEEE
+Robotics and Automation Letters, pp. 1–8, 2026. doi: 10.1109/LRA.2026.3734819.
+Seunghyun Lim, Jeyoung Park, Junmo Yang, and Dongwon Yun.
+mono-morp:
+Monocular
+traversability representation and motion planner for topological visual navigation. IEEE Robotics
+and Automation Letters, 11(10):12144–12151, 2026. doi: 10.1109/LRA.2026.3728308.
+Shilong Liu, Zhaoyang Zeng, Tianhe Ren, Feng Li, Hao Zhang, Jie Yang, Qing Jiang, Chunyuan
+Li, Jianwei Yang, Hang Su, Jun Zhu, and Lei Zhang. Grounding DINO: Marrying DINO with
+grounded pre-training for open-set object detection. In Proceedings of the European Conference
+on Computer Vision (ECCV), pp. 38–55, 2024. ArXiv preprint arXiv:2303.05499.
+Dominic Maggio and Luca Carlone. Vggt-slam 2.0: Real-time dense feed-forward scene recon-
+struction. arXiv preprint arXiv:2601.19887, 2026.
+Dominic Maggio, Hyungtae Lim, and Luca Carlone. Vggt-slam: Dense rgb slam optimized on the
+sl (4) manifold. Advances in Neural Information Processing Systems, 39, 2025.
+Hidenobu Matsuki, Riku Murai, Paul H.J. Kelly, and Andrew J. Davison. Gaussian splatting slam. In
+Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR),
+pp. 18039–18048, June 2024.
+Ben Mildenhall, Pratul P. Srinivasan, Matthew Tancik, Jonathan T. Barron, Ravi Ramamoorthi,
+and Ren Ng. Nerf: representing scenes as neural radiance fields for view synthesis. Commun.
+ACM, 65(1):99–106, December 2021. ISSN 0001-0782. doi: 10.1145/3503250. URL https:
+//doi.org/10.1145/3503250.
+Mustafa Mukadam, Jing Dong, Frank Dellaert, and Byron Boots. STEAP: simultaneous trajectory
+estimation and planning. CoRR, abs/1807.10425, 2018. URL http://arxiv.org/abs/
+1807.10425.
+Ra´ul Mur-Artal, J. M. M. Montiel, and Juan D. Tard´os.
+Orb-slam:
+A versatile and accu-
+rate monocular slam system.
+IEEE Transactions on Robotics, 31(5):1147–1163, 2015.
+doi:
+10.1109/TRO.2015.2463671.
+Luigi Piccinelli, Christos Sakaridis, Yung-Hsu Yang, Mattia Segu, Siyuan Li, Wim Abbeloos, and
+Luc Van Gool. Unidepthv2: Universal monocular metric depth estimation made simpler. IEEE
+Transactions on Pattern Analysis and Machine Intelligence, 48(3):2354–2367, 2026. doi: 10.
+1109/TPAMI.2025.3628473.
+12
+
+
+Huayan Pu, Jun Luo, Gang Wang, Tao Huang, Hongliang Liu, and Jun Luo. Visual slam integration
+with semantic segmentation and deep learning: A review. IEEE Sensors Journal, 23(19):22119–
+22138, 2023. doi: 10.1109/JSEN.2023.3306371.
+Nikhila Ravi, Valentin Gabeur, Yuan-Ting Hu, Ronghang Hu, Chaitanya Ryali, Tengyu Ma, Haitham
+Khedr, Roman R¨adle, Chloe Rolland, Laura Gustafson, Eric Mintun, Junting Pan, Kalyan Va-
+sudev Alwala, Nicolas Carion, Chao-Yuan Wu, Ross Girshick, Piotr Doll´ar, and Christoph Fe-
+ichtenhofer. SAM 2: Segment anything in images and videos, 2024. URL https://arxiv.
+org/abs/2408.00714.
+Ethan Rublee, Vincent Rabaud, Kurt Konolige, and Gary Bradski. Orb: An efficient alternative
+to sift or surf. In Proceedings of the 2011 International Conference on Computer Vision, ICCV
+’11, pp. 2564–2571, USA, 2011. IEEE Computer Society. ISBN 9781457711015. doi: 10.1109/
+ICCV.2011.6126544. URL https://doi.org/10.1109/ICCV.2011.6126544.
+Erika Sandstr¨om, Yue Li, Luc Van Gool, and Martin R. Oswald.
+Point-slam: Dense neural
+point cloud-based slam. 2023 IEEE/CVF International Conference on Computer Vision (ICCV),
+pp. 18387–18398, 2023.
+URL https://api.semanticscholar.org/CorpusID:
+258049300.
+Erik Sandstr¨om, Ganlin Zhang, Keisuke Tateno, Michael Oechsle, Michael Niemeyer, Youmin
+Zhang, Manthan Patel, Luc Van Gool, Martin R. Oswald, and Federico Tombari.
+Splat-
+slam: Globally optimized rgb-only slam with 3d gaussians.
+In 2025 IEEE/CVF Conference
+on Computer Vision and Pattern Recognition Workshops (CVPRW), pp. 1671–1682, 2025. doi:
+10.1109/CVPRW67362.2025.00156.
+J. Sturm, N. Engelhard, F. Endres, W. Burgard, and D. Cremers. A benchmark for the evaluation of
+rgb-d slam systems. In Proc. of the International Conference on Intelligent Robot Systems (IROS),
+Oct. 2012.
+Fabio Tosi, Youmin Zhang, Ziren Gong, Erik Sandstr¨om, Stefano Mattoccia, Martin R. Oswald,
+and Matteo Poggi. How nerfs and 3-d gaussian splatting are reshaping slam: A survey. IEEE
+Transactions on Robotics, 42:1405–1427, 2026. doi: 10.1109/TRO.2026.3666139.
+Dario Tscholl, Yashwanth Kumar Nakka, and Brian Gunter. Fastbridge: Closing the model-based
+realization gap in safety filters on 3d gaussian splatting for fast quadrotor flight, 2026. URL
+https://arxiv.org/abs/2607.01200.
+Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea Vedaldi, Christian Rupprecht, and David
+Novotny. Vggt: Visual geometry grounded transformer. In Proceedings of the IEEE/CVF Con-
+ference on Computer Vision and Pattern Recognition, 2025.
+Stephan Weiss, Davide Scaramuzza, and Roland Siegwart. Monocular-slam–based navigation for
+autonomous micro helicopters in gps-denied environments. Journal of Field Robotics, 28, 2011.
+URL https://api.semanticscholar.org/CorpusID:2085968.
+Chi Yan, Delin Qu, Dan Xu, Bin Zhao, Zhigang Wang, Dong Wang, and Xuelong Li. Gs-slam:
+Dense visual slam with 3d gaussian splatting, 2024.
+URL https://arxiv.org/abs/
+2311.11700.
+Sicheng Yu, Chong Cheng, Yifan Zhou, Xiaojun Yang, and Hao Wang. Rgb-only gaussian splatting
+slam for unbounded outdoor scenes. In 2025 IEEE International Conference on Robotics and
+Automation (ICRA), pp. 11068–11074, 2025. doi: 10.1109/ICRA55743.2025.11128286.
+Ganlin Zhang, Erik Sandstr¨om, Youmin Zhang, Manthan Patel, Luc Van Gool, and Martin R. Os-
+wald. Glorie-slam: Globally optimized rgb-only implicit encoding point cloud slam, 2024. URL
+https://arxiv.org/abs/2403.19549.
+Liang Zhang, Leqi Wei, Peiyi Shen, Wei Wei, Guangming Zhu, and Juan Song. Semantic slam
+based on object detection and improved octomap. IEEE Access, 6:75545–75559, 2018. doi:
+10.1109/ACCESS.2018.2873617.
+13
+
+
+Wei Zhang, Qing Cheng, David Skuddis, Niclas Zeller, Daniel Cremers, and Norbert Haala. Hi-
+slam2: Geometry-aware gaussian slam for fast monocular scene reconstruction. IEEE Transac-
+tions on Robotics, 41:6478–6493, 2025. ISSN 1941-0468. doi: 10.1109/tro.2025.3626627. URL
+http://dx.doi.org/10.1109/TRO.2025.3626627.
+Youmin Zhang, Fabio Tosi, Stefano Mattoccia, and Matteo Poggi. Go-slam: Global optimization for
+consistent 3d instant reconstruction, 2023. URL https://arxiv.org/abs/2309.02436.
+Fan Zhu, Ziyu Chen, Zhenjun Zhao, Zhisong Xu, Hui Zhu, Mingrui Li, Chunmao Jiang, and Javier
+Civera. Mygo-splat: Multi-objective closed-loop geometric feedback for rgb-only gaussian slam,
+2026. URL https://arxiv.org/abs/2606.29738.
+Liyuan Zhu, Yue Li, Erik Sandstr¨om, Shengyu Huang, Konrad Schindler, and Iro Armeni. Loop-
+splat: Loop closure by registering 3d gaussian splats. In International Conference on 3D Vision
+(3DV), 2025.
+14
+
+
+A
+APPENDIX
+A.1
+SPLATAM CONVENTIONS
+A.1.1
+3DGS IMPLEMENTATION
+SplaTAM (Keetha et al., 2024) is an RGB-D 3DGS SLAM algorithm that uses differentiable ren-
+dering via splatting for both color and depth, as shown in Eqs. (9)–(11), which define the rendered
+color (C), depth (D), and silhouette (S), respectively, of an input pixel p,
+C(p) =
+n
+X
+i=1
+cifi(p)
+i−1
+Y
+j=1
+(1 −fj(p))
+(9)
+D(p) =
+n
+X
+i=1
+difi(p)
+i−1
+Y
+j=1
+(1 −fj(p)) ,
+(10)
+S(p) =
+n
+X
+i=1
+fi(p)
+i−1
+Y
+j=1
+(1 −fj(p)) ,
+(11)
+where ci and di are the color and camera-space depth of Gaussian i, respectively, and fi(p) is its
+opacity-weighted contribution at pixel p. Under this isotropic formulation, fi(p) is computed by
+the following unnormalized Gaussian equation weighted by opacity,
+fi(p) = oi exp
+ 
+−
+p −µ2D
+i
+2
+2
+ r2D
+i
+2
+!
+,
+(12)
+with oi ∈[0, 1] being opacity, µ2D
+i
+being the projected Gaussian center, and r2D
+i
+being the projected
+scalar isotropic radius. The 3D center and radius are projected into pixel space by
+µ2D
+i
+= K Etµ3D
+i
+di
+,
+r2D
+i
+= fri
+di
+,
+where di =
+ Etµ3D
+i
+
+z ,
+(13)
+where K is the camera calibration matrix, Et is the camera extrinsic matrix, f is the focal length,
+and di is the depth of Gaussian i in camera coordinates. We use this RGB-D architecture as our base
+because it directly incorporates depth supervision into the mapping process.
+A.1.2
+DEPTH MAP INPUT AND SLAM PROCESS
+Each frame is processed through three stages: tracking, mapping, and densification, operating on
+the set of Gaussians defined in A.1.1.
+The Tracking process estimates the current camera pose by minimizing photometric and depth re-
+rendering loss via Adam optimization. In our approach, the process of how this is integrated with
+VGGT pose estimates in the factor graph at keyframes is discussed in 4.6.
+Mapping then optimizes the existing Gaussian parameters by rendering from the current pose and
+minimizing depth and photometric loss, while periodically pruning low-opacity Gaussians.
+Densification inserts new Gaussians by back-projecting the current depth map if either the rendered
+silhouette (which holds the accumulated opacity coverage) falls below a set threshold, or if the
+rendered depth significantly differs from the depth target (which is obtained from raw UniDepthV2
+in normal frames, or the fused VGGT-UniDepthV2 on keyframes). These conditions indicate that
+an occluding surface is not properly captured.
+15
+
+
+A.2
+VISUAL GEOMETRY GROUNDED TRANSFORMERS (VGGT)
+VGGT maps an image sequence to per-image predictions:
+f
+ {Ii}N
+i=1
+
+= {(gi, Di, Pi, Ti)}N
+i=1 ,
+(14)
+where gi ∈R9 contains the camera parameters, Di ∈RH×W is the depth map, Pi ∈R3×H×W is
+the point map, and Ti ∈RC×H×W is a grid of features used for point tracking.
+A.3
+FACTOR GRAPHS
+A factor graph is a bipartite graph F = (U, V, E) (Dellaert & Kaess, 2017), where ϕi ∈U represents
+a factor node, xj ∈V represents a variable node, and eij ∈E represents a dependency of factor ϕi
+on variable xj. This defines the factorization of a global function ϕ(X) as
+ϕ(X) =
+Y
+i
+ϕi(Xi),
+(15)
+where Xi ⊆X denotes the subset of variables relevant to factor ϕi.
+The iSAM2 algorithm (Kaess et al., 2012) enables this optimization problem to be updated incre-
+mentally as new measurements and variables are added. Internally, iSAM2 maintains a Bayes tree
+and recomputes only the affected cliques when new information is added. Factor-graph methods
+have been broadly applied to VIO and SLAM (Dellaert, 2021), as well as online motion planning
+(Mukadam et al., 2018).
+A.4
+SEMANTIC TRACKING
+This section gives the full update equations for the two filters used in Sec. 4.4 to estimate the se-
+mantic metric-level correction: a per-category state-space Gaussian process (SSGP), and a scalar
+Kalman filter that fuses its outputs across categories.
+A.4.1
+PER-CATEGORY LEVEL ESTIMATION WITH AN SSGP
+For each semantic category i, we track zero-mean Mat´ern-1/2 (Ornstein–Uhlenbeck) and Mat´ern-3/2
+components. The state, measurement model, and prediction over a step dt are
+xt = [OUt, M32t, M32′
+t]⊤.
+(16)
+H = [1, 1, 0].
+(17)
+yt = Hxt + ϵt.
+(18)
+Rt = σ2
+meas,i.
+(19)
+x−
+t = Axt−1.
+(20)
+P −
+t = APt−1A⊤+ QGP.
+(21)
+where Rt is given by Eq. (5). The matrices A and QGP are block-diagonal, with exact Ornstein–
+Uhlenbeck and Mat´ern-3/2 discretizations at step dt. When a measurement yt is available, the filter
+updates
+St = HP −
+t H⊤+ Rt.
+(22)
+Gt = P −
+t H⊤
+St
+.
+(23)
+xt = x−
+t + Gt(yt −Hx−
+t ).
+(24)
+Pt = (I −GtH)P −
+t (I −GtH)⊤+ GtG⊤
+t Rt;
+(25)
+otherwise xt = x−
+t , Pt = P −
+t . The per-category output consumed by the fusion filter below is
+ηOU,i = exp ([xt]1) .
+(26)
+σOU,i =
+p
+[Pt]11.
+(27)
+16
+
+
+A.4.2
+CROSS-CATEGORY SCALE FUSION (INNOVATION-GATED KALMAN FILTER)
+At each keyframe kft, categories with sufficient landmark evidence are fused using log-ratio mea-
+surements and inverse-variance weights:
+ℓi = log ηOU,i.
+(28)
+ui = nused,i
+σ2
+OU,i
+.
+(29)
+zt =
+P
+i ℓiui
+P
+i ui
+.
+(30)
+Rt =
+ X
+i
+ui
+!−1
+.
+(31)
+The filter predicts the prior variance under a constant-level model with process variance qδ, then
+forms the innovation and its variance:
+P −
+t = Pt−1 + qδ.
+(32)
+νt = zt −ˆδt−1.
+(33)
+St = P −
+t + Rt.
+(34)
+The measurement is accepted only if it is statistically consistent with the current state estimate under
+a chi-square test with one degree of freedom,
+ν2
+t
+St
+< χ2
+thr.
+(35)
+If accepted, the state and variance are updated via the standard Kalman gain,
+Gt = P −
+t
+St
+.
+(36)
+ˆδt = ˆδt−1 + Gtνt.
+(37)
+Pt = (1 −Gt)P −
+t ;
+(38)
+otherwise the measurement is rejected and the state holds, ˆδt = ˆδt−1, Pt = P −
+t . The semantic scale
+correction applied to the depth target is
+ηt = clip
+
+exp(ˆδt),
+1
+1 + ∆max
+, 1 + ∆max
+
+.
+(39)
+A.4.3
+SELF-REINFORCING BIAS CHECK
+The semantic scale correction above feeds back into the depth target the map is built from, so we
+test whether an incorrect correction compounds rather than self-corrects. We inject a fixed, incorrect
++15% bias into UniDepthV2’s raw depth for frames 0–80 of TUM fr1/desk2, then remove it for the
+remainder of the sequence, and run three configurations: a control with no injected bias, the bias
+with correction applied as shipped, and the bias with the same measurement computed and logged
+but withheld from the depth target.
+Table 7: Self-reinforcing bias check. TUM fr1/desk2, full sequence. A fixed, incorrect +15% bias
+is injected into UniDepthV2’s raw depth for frames 0–80, then removed; the remaining frames are
+unmodified. “Correction on” is the shipped semantic scale correction; “correction off” computes
+and logs the same measurement without applying it to the depth target. Best 1st .
+Configuration
+Sim(3) ATE ↓
+SE(3) ATE ↓
+PSNR ↑
+SSIM ↑
+LPIPS ↓
+Depth RMSE ↓
+Control (no injected bias)
+4.40
+5.30
+19.25
+0.715
+0.399
+23.06
+Bias injected, correction on
+6.63
+8.11
+18.74
+0.709
+0.412
+22.68
+Bias injected, correction off
+6.15
+7.17
+18.89
+0.711
+0.401
+23.31
+17
+
+
+Table 7 reports the outcome. Both bias-injected configurations are worse than the control, but the
+correction trace ηt converges back toward the control’s trace within roughly two to three keyframe
+cycles after the injected bias is removed. The configuration with correction applied and the con-
+figuration with correction withheld produce statistically indistinguishable ηt traces throughout the
+run: if the correction were self-reinforcing, applying it would make the two traces diverge from
+each other over time; instead they track together. Applying the correction during the injected bias is
+slightly worse than withholding it (Sim(3) ATE 6.63 vs. 6.15 cm, PSNR 18.74 vs. 18.89), a modest,
+non-compounding cost from reacting to a transient error, not evidence of a self-reinforcing loop.
+A.5
+RESULTS
+This section gives the metric formulas used in Sec. 5.1, along with rendering results, the full 7-
+Scenes results, detailed timing analysis, depth evaluation against Splat-SLAM’s protocol, and the
+loop closure precision/recall table.
+A.5.1
+EVALUATION METRICS
+For a trajectory of N poses, let pt and pgt
+t denote the estimated and ground-truth camera positions
+at frame t (Sturm et al., 2012). ATE RMSE aligns the estimated trajectory to ground truth and
+measures the residual translation error,
+ATE RMSE =
+v
+u
+u
+t 1
+N
+N
+X
+t=1
+pgt
+t −(sRpt + t)
+2,
+(40)
+where (s, R, t) are the scale, rotation, and translation that minimize this residual. Sim(3) ATE solves
+for s jointly with R and t. SE(3) ATE fixes s = 1.
+Following the convention in Point-SLAM (Sandstr¨om et al., 2023), the PSNR between a rendered
+image I and its ground truth Igt is
+PSNR(I, Igt) = 10 log10
+
+1
+MSE(I, Igt)
+
+,
+MSE(I, Igt) =
+1
+HW
+X
+p
+Ip −Igt
+p
+2 ,
+(41)
+with pixel values normalized to [0, 1]. SSIM is computed over local windows x, y of I and Igt,
+SSIM(x, y) =
+(2µxµy + c1)(2σxy + c2)
+(µ2x + µ2y + c1)(σ2x + σ2y + c2),
+(42)
+and LPIPS is the weighted distance between learned feature activations ϕl of a pretrained network
+at layer l,
+LPIPS(I, Igt) =
+X
+l
+1
+HlWl
+X
+p
+ωl ⊙
+ ϕl(I)p −ϕl(Igt)p
+2
+2 .
+(43)
+Following the convention in (Eldesokey et al., 2020), who correlate a predicted per-pixel confidence
+signal against ground-truth depth error, we validate the semantic scale correction in Sec. 5.3 with
+the Pearson correlation coefficient between two scalar sequences X and Y ,
+ρX,Y = cov(X, Y )
+σXσY
+.
+(44)
+The two depth sources solve different problems and therefore fail in different ways: UniDepthV2
+supplies frame-wise metric scale, while VGGT supplies multi-view geometric consistency. We
+analyze the ScanNet failures in Table 3 (scene 0000, scene 0181, and scene 0207) to determine
+which model is responsible, and whether our fusion and correction mechanisms can suppress the
+resulting error.
+18
+
+
+Figure 7: Failure examples on ScanNet. (Top) Ground-truth RGB, rasterized RGB, per-pixel depth
+error for a typical frame. (Middle) Two identified failure modes: a weak-parallax and textureless
+wall that causes degeneracy in VGGT’s motion estimate. (Bottom) Pose has diverged but the locally
+rendered depth is still accurate, while the map has become degenerate.
+A.5.2
+UNIDEPTHV2 FAILURE MODES
+We do not find UniDepthV2’s per-frame depth quality to be the dominant driver of the ScanNet
+failures. In scene 0000’s divergence window (Fig. 7, bottom), Depth L1 stays low (0.15m) even
+though the trajectory has already diverged by several meters at that point. As observed in our per-
+frame depth analysis, UniDepthV2 exhibits affine scale variation and a near-range over-prediction
+bias, which our per-band depth fusion (Sec. 4.3) and semantic scale correction (Sec. 4.4) are built
+to suppress. This error would have to be substantially larger for UniDepthV2 to drive the observed
+failure.
+A.5.3
+VGGT FAILURE MODES
+VGGT’s inter-frame motion estimate degenerates under weak parallax, such as when a large, nearby,
+textureless surface dominates the field of view and gives little multi-view triangulation signal. Fig. 7
+(middle) shows a representative case, with a narrow doorway opening onto a flat wall in scene 0207
+at t=499. The motion-derived scale ratio rmotion, which should sit near 1, spikes to 12–24× its
+normal range at this point, later up to 142× in scene 0000, and up to 710× in scene 0181, triggering
+a degenerate motion detection gate in each case. In scene 0181, tracking holds steady through frame
+320, then diverges sharply as the ratio climbs from 217.9× to 522.7× to 710.3× across frames 360–
+392. ATE rises from 5.69m to 25.6m over that window and reaches 17.23m by frame 744, with
+no loop closure firing to recover it. This failure is seed-dependent rather than deterministic, and a
+second seed under the identical configuration reaches frame 812 with ATE RMSE of only 0.48m.
+Effect on fusion.
+The per-band depth-fusion weight (Sec. 4.3) largely avoids this failure mode,
+since it reweights the depth target’s spatial-frequency content and does not depend on the motion-
+derived translation scale. The pose side has no equivalent mechanism, so a degenerate VGGT motion
+window directly corrupts tracking. Recovery then depends on loop closure: in scene 0000, semantic
+19
+
+
+loop closure fires 16 times and successfully corrects earlier drift (e.g. 0.79m →0.10m near t≈2200–
+2400), but stops firing once the pose corrupts past a point where our algorithm struggles to find
+closures. In scene 0207, loop closure never fires despite up to 87 initial loop-closure candidates per
+frame, because every candidate is rejected at the semantic verification gate, leaving a permanently
+uncorrected drift.
+A.5.4
+RENDERING PERFORMANCE
+Table 8: Rendering performance on TUM RGB-D. Keyframes only, following Splat-SLAM’s
+protocol. Baselines as reported. Best 1st , 2nd , 3rd .
+Method
+Metric
+fr1/desk
+fr2/xyz
+fr3/office
+fr1/desk2
+fr1/room
+Photo-SLAM
+PSNR↑
+20.97
+21.07
+19.59
+–
+–
+SSIM↑
+–
+–
+–
+–
+–
+LPIPS↓
+0.23
+0.17
+0.24
+–
+–
+MonoGS
+PSNR↑
+19.67
+16.17
+20.63
+19.16
+18.41
+SSIM↑
+0.73
+0.72
+0.77
+0.66
+0.64
+LPIPS↓
+0.33
+0.31
+0.34
+0.48
+0.51
+GlORIE-SLAM
+PSNR↑
+20.26
+25.62
+21.21
+19.09
+18.78
+SSIM↑
+0.79
+0.72
+0.72
+0.92
+0.73
+LPIPS↓
+0.31
+0.09
+0.32
+0.38
+0.38
+Splat-SLAM
+PSNR↑
+25.61
+29.53
+26.05
+23.98
+24.06
+SSIM↑
+0.84
+0.90
+0.84
+0.81
+0.80
+LPIPS↓
+0.18
+0.08
+0.20
+0.23
+0.24
+Ours
+PSNR↑
+18.92
+19.27
+18.97
+19.44
+19.34
+SSIM↑
+0.701
+0.665
+0.690
+0.719
+0.698
+LPIPS↓
+0.398
+0.402
+0.470
+0.396
+0.376
+Table 8 illustrates the effect of decoupling mapping from tracking: although our Sim(3) ATE on
+fr1/room is among the weakest results in Table 2, our PSNR and LPIPS rank second on that se-
+quence. Note that GLORIE-SLAM (Zhang et al., 2024) and Splat-SLAM have the same tracking,
+which is why GLORIE-SLAM wasn’t compared earlier.
+A.5.5
+BACKBONE-ONLY BASELINE
+To separate our own contribution from the capability of the UniDepthV2 backbone itself, we run
+unmodified SplaTAM with raw UniDepthV2 depth and no VGGT, semantics, or loop closure, on
+full TUM sequences fr1/desk and fr1/desk2.
+Table 9: Backbone-only baseline. Unmodified SplaTAM with raw UniDepthV2 depth and no
+VGGT, semantics, or loop closure, full sequences, TUM RGB-D. Best 1st .
+Configuration
+Sim(3) ATE ↓
+PSNR ↑
+LPIPS ↓
+fr1/desk
+Full (Ours)
+4.47
+18.92
+0.398
+SplaTAM + raw UniDepthV2
+3.48
+21.10
+0.240
+fr1/desk2
+Full (Ours)
+4.06
+19.44
+0.396
+SplaTAM + raw UniDepthV2
+6.16
+19.20
+0.330
+Table 9 shows a mixed result, not a uniform win for our full system. On fr1/desk, the backbone-only
+baseline beats us on Sim(3) ATE, PSNR, and LPIPS. On fr1/desk2, our full system wins Sim(3)
+ATE and ties PSNR, but the baseline wins LPIPS and Depth L1 by a wide margin (4.86 cm vs.
+12.84 cm). Our added components do not establish a uniform rendering-quality advantage over this
+simpler baseline.
+A.5.6
+FUSION MECHANISM ACROSS DATASETS
+Table 6 in the main text compares two fusion mechanisms on TUM fr1/desk2. Here we extend that
+comparison to five mechanisms on both TUM fr1/desk2 and ScanNet scene0059: the shipped online
+optimizer, a hand-set fixed per-band curve, the frozen ground-truth-fitted curve, a single global
+scalar, and a confidence-based per-pixel blend.
+20
+
+
+Table 10: Fusion mechanism comparison,
+TUM fr1/desk2. Full sequence, same seed
+and protocol across arms. Best 1st , 2nd ,
+3rd .
+Table 11: Fusion mechanism comparison,
+ScanNet 0059. Full sequence, same seed
+and protocol across arms. Best 1st , 2nd ,
+3rd .
+Mechanism
+Sim(3) ATE
+PSNR
+SSIM
+LPIPS
+Depth
+Online (shipped)
+4.46
+19.15
+0.712
+0.398
+14.09
+Hand-set fixed bands
+4.78
+19.16
+0.712
+0.404
+13.73
+Frozen GT-curve
+4.69
+19.27
+0.715
+0.396
+13.50
+Global scalar
+4.63
+19.23
+0.714
+0.402
+13.58
+Confidence-based
+4.301
+19.30
+0.716
+0.401
+12.91
+Mechanism
+Sim(3) ATE
+PSNR
+SSIM
+LPIPS
+Depth
+Online (shipped)
+12.03
+18.86
+0.704
+0.524
+35.51
+Hand-set fixed bands
+11.76
+18.60
+0.695
+0.533
+38.34
+Frozen GT-curve
+12.30
+18.63
+0.697
+0.533
+39.32
+Global scalar
+11.68
+18.60
+0.695
+0.534
+38.57
+Confidence-based
+13.94
+18.36
+0.688
+0.545
+40.06
+Tables 10 and 11 show the ranking does not transfer across datasets. On TUM, confidence-based
+fusion is the best mechanism on four of five metrics, including Sim(3) ATE. On ScanNet, the same
+confidence-based mechanism is the worst mechanism on every metric, and the shipped online opti-
+mizer wins or ties on PSNR, SSIM, LPIPS, and Depth RMSE. The online optimizer’s advantage over
+simpler alternatives is dataset-dependent rather than a fixed margin, narrow on TUM and clearest on
+ScanNet.
+A.5.7
+7-SCENES POSE ESTIMATION
+Table 12 gives the full per-scene pose results on 7-Scenes using the evaluation protocol described in
+Sec. 5.1.
+Table 12: Sim(3) ATE RMSE [cm] on 7-Scenes. Following the evaluation protocol of (Li et al.,
+2026). Best 1st , 2nd , 3rd .
+Method
+chess
+fire
+heads
+office
+pumpkin
+redkitchen
+stairs
+VGGT-SLAM
+3.6
+2.8
+1.8
+10.3
+13.3
+5.8
+9.3
+HI-SLAM2
+3.8
+3.1
+2.6
+8.5
+14.2
+4.0
+2.4
+SING3R-SLAM
+3.3
+2.7
+4.5
+7.2
+8.7
+3.6
+4.5
+Ours
+5.72
+3.70
+3.90
+8.45
+16.01
+5.2
+4.1
+A.5.8
+SCANNET POSE AND RENDERING PERFORMANCE
+Table 13 gives rendering results on the six ScanNet scenes reported in (Sandstr¨om et al., 2025),
+using their published baseline numbers. Scene 0181 failed for our method, root-caused in Ap-
+pendix A.5.3.
+Table 13: Rendering performance on ScanNet. Monocular baselines only, from (Sandstr¨om et al.,
+2025). †Ours excludes scene 0181 (tracking failed). Best 1st , 2nd , 3rd .
+Method
+Metric
+0000
+0059
+0106
+0169
+0181
+0207
+Avg.
+MonoGS
+PSNR↑
+16.91
+19.15
+18.57
+20.21
+19.51
+18.37
+18.79
+SSIM↑
+0.62
+0.69
+0.74
+0.74
+0.75
+0.70
+0.71
+LPIPS↓
+0.70
+0.51
+0.55
+0.54
+0.63
+0.58
+0.59
+GlORIE-SLAM
+PSNR↑
+23.42
+20.66
+20.41
+25.23
+21.28
+23.68
+22.45
+SSIM↑
+0.87
+0.87
+0.83
+0.84
+0.91
+0.76
+0.85
+LPIPS↓
+0.26
+0.31
+0.31
+0.21
+0.44
+0.29
+0.30
+Splat-SLAM
+PSNR↑
+28.68
+27.69
+27.70
+31.14
+31.15
+30.49
+29.48
+SSIM↑
+0.83
+0.87
+0.86
+0.87
+0.84
+0.84
+0.85
+LPIPS↓
+0.19
+0.15
+0.18
+0.15
+0.23
+0.19
+0.18
+Ours
+PSNR↑
+18.91
+18.86
+19.06
+19.67
+x
+20.37
+19.37†
+SSIM↑
+0.678
+0.704
+0.735
+0.731
+x
+0.747
+0.719†
+LPIPS↓
+0.611
+0.524
+0.531
+0.520
+x
+0.502
+0.538†
+A.5.9
+ABLATIONS ON SCANNET
+We repeat the main-text ablation study on ScanNet scene0059 to test whether it generalizes beyond
+TUM.
+21
+
+
+Table 14: Ablation study. ScanNet scene 0059, full sequence. “Generic correspondence” replaces
+semantic object/plane landmarks with a non-semantic persistent-correspondence tracker built on the
+same grid-based point tracking VGGT already computes, grouped by fixed image-space cell rather
+than semantic instance, feeding the identical downstream scale-correction and loop-closure pipeline.
+Best 1st , 2nd , 3rd .
+Configuration
+Sim(3) ATE ↓
+PSNR ↑
+SSIM ↑
+LPIPS ↓
+Depth RMSE ↓
+Full (Ours)
+12.03
+18.86
+0.704
+0.524
+35.51
+No semantics
+13.05
+18.25
+0.690
+0.543
+37.37
+Scale correction only
+12.12
+18.06
+0.679
+0.562
+41.37
+LC proposals only
+12.66
+18.66
+0.698
+0.526
+37.46
+No depth fusion
+12.91
+18.28
+0.687
+0.553
+40.93
+No loop closure
+35.65
+17.99
+0.691
+0.557
+51.42
+Generic correspondence
+13.78
+18.05
+0.681
+0.557
+39.61
+Table 14 does not replicate the TUM result cleanly. Removing loop closure is far more damaging
+here than on TUM (Sim(3) ATE 12.03 to 35.65 cm, roughly 3×), consistent with loop closure carry-
+ing more weight on this longer trajectory. The semantic decomposition is weaker: scale correction
+alone has the best Sim(3) ATE of the three decomposed rows (12.12 cm), ahead of loop-closure
+proposals alone (12.66 cm), the opposite of the TUM ordering. Generic correspondence still under-
+performs the full semantic subsystem on every metric, matching TUM.
+A.5.10
+COMPUTATIONAL OVERHEAD
+Figure 8 breaks per-frame wall-clock time down into mapping (60 iterations/frame) and tracking
+(200 iterations/frame, including VGGT and UniDepthV2 inference) against the number of Gaus-
+sians in the map over the ScanNet scene 0059 run. Tracking dominates at roughly 4–6 s/frame
+against mapping’s roughly 1.5–2 s/frame. Both curves spike when loop closure fires and drift up-
+ward slightly as the map grows from 0.4M to 1.8M Gaussians over the first 400 frames.
+Figure 8: Mapping vs. tracking time per frame on ScanNet scene 0059. Smoothed per-frame
+wall-clock time for mapping and tracking (left axis) against the number of Gaussians in the map
+(right axis, dashed) over the course of the run.
+Figure 9 isolates components within that tracking total.
+The tracking total includes VGGT,
+UniDepthV2, and Adam and is therefore not additive with the component bars. VGGT inference
+on a 4-frame window costs 0.42s and is essentially constant across scenes (0.40–0.43s mean across
+five ScanNet scenes), since its cost is set by window size and resolution rather than scene content.
+Semantic detection (Grounding DINO + SAM2) costs 1.97s per keyframe. VGGT and semantic
+detection run only at keyframes, whereas mapping and tracking run on every frame; consequently,
+the latter dominate total runtime.
+22
+
+
+Figure 9: Per-component wall-clock time on ScanNet scene 0059. VGGT and semantic detection
+(Grounding DINO + SAM2) run once per keyframe, whereas mapping and the tracking total run ev-
+ery frame. The tracking total includes VGGT, UniDepthV2, and Adam, so the bars are not additive.
+Error bars show one standard deviation.
+A.5.11
+DEPTH EVALUATION
+In Sandstr¨om et al. (2025), the authors do not use the ground-truth depth directly when computing
+Depth L1. Instead, they first compute a value s that scales their Sim(3) trajectory estimate to the
+ground truth, and then use
+meant
+h
+meanp: DGT
+tp >0, Drend
+tp
+>0 |sDrend
+tp
+−DGT
+tp |
+i
+.
+(45)
+Table 15 reports the same evaluation after applying Splat-SLAM’s Sim(3)-scaled depth protocol.
+Under this protocol, our average Depth L1 increases from 16.57 cm to 17.07 cm and is slightly
+higher than Splat-SLAM’s 15.78 cm.
+Table 15: Depth L1 error [cm] on TUM RGB-D. Splat-SLAM’s Sim(3)-scaled protocol. Best
+1st , 2nd , 3rd .
+Method
+fr1/desk
+fr1/desk2
+fr1/room
+fr2/xyz
+fr3/office
+Avg.
+Original
+8.29
+12.84
+13.14
+19.67
+28.92
+16.57
+Scale+mask corrected
+7.89
+11.62
+18.26
+21.06
+26.50
+17.07
+Splat-SLAM
+8.05
+15.70
+15.05
+14.53
+25.59
+15.78
+A.5.12
+IS A SINGLE GLOBAL SCALE SUFFICIENT?
+We test whether a single global metric scale is enough, or whether a frame-dependent correction is
+necessary. We clone Splat-SLAM, run it on TUM fr1/desk2, and estimate one global metric scale
+from UniDepthV2 with no ground truth anywhere in the fit: independently run UniDepthV2 at every
+keyframe pose, and fit one least-squares scalar against Splat-SLAM’s own up-to-scale depth.
+Table 16: Is a single global metric scale sufficient? Splat-SLAM keyframe trajectories on TUM
+fr1/desk2, with a single scalar metric scale estimated three ways. “GT-free global fit” independently
+runs UniDepthV2 at every keyframe pose and fits one least-squares scalar against Splat-SLAM’s
+own up-to-scale depth, with no ground truth anywhere in the fit. “Ground-truth scale” fits the single
+scalar that minimizes ATE directly against ground-truth trajectory, and upper-bounds what any sin-
+gle global scale could achieve on this sequence. Best 1st .
+Scale estimation
+Scale s
+ATE [cm] ↓
+No correction (raw, up-to-scale)
+1.0
+64.93
+GT-free global fit
+2.664
+9.76
+Ground-truth scale (upper bound)
+2.943
+2.87
+Ours (frame-dependent correction)
+–
+4.06–4.87
+23
+
+
+Table 16 gives the result. The ground-truth-free fit recovers most of the available scale (2.664 vs. the
+ground-truth-optimal 2.943) and cuts ATE from 64.93 cm to 9.76 cm, but this is still 2–2.3× worse
+than our frame-dependent correction (4.06–4.87 cm) on the same sequence. A single global scale,
+even fit well, is not sufficient here.
+A.5.13
+LOOP CLOSURE PRECISION AND RECALL
+Table 17: Loop closure precision and recall. On TUM fr1/desk and fr1/desk2. Best 1st , 2nd .
+Method
+Recall ↑
+TP density ↑
+Precision ↑
+Ours (semantics on)
+0.500
+6.00
+0.571
+No semantics (pose-proximity only)
+0.250
+2.00
+1.000
+We additionally stress-test the gate with a fabricated loop-closure candidate between two frames
+with no genuine revisit, verified via ground-truth poses, given a deliberately incorrect +0.5m / +15◦
+relative pose.
+Table 18: False loop-closure stress test. TUM fr1/desk2, full sequence. A fabricated loop-closure
+candidate between two frames with no genuine revisit (verified via ground-truth poses) is given a
+deliberately incorrect +0.5m / +15◦relative pose. “Gate evaluated” passes the candidate through
+the normal acceptance gate; “gate bypassed” forces the same candidate through unconditionally.
+Best 1st .
+Configuration
+Sim(3) ATE ↓
+SE(3) ATE ↓
+PSNR ↑
+SSIM ↑
+LPIPS ↓
+Depth RMSE ↓
+Control (no injection)
+8.26
+11.59
+17.73
+0.699
+0.425
+24.10
+False closure, gate evaluated
+16.52
+17.88
+16.21
+0.638
+0.538
+36.03
+False closure, gate bypassed
+15.43
+16.47
+16.71
+0.646
+0.519
+33.16
+On TUM fr1/desk2, the gate fires on this candidate at the same confidence and drift values a genuine
+high-drift revisit would, and Sim(3) ATE roughly doubles for the rest of the sequence, from 8.26 to
+16.52 cm, with no later closure recovering it (Table 18). The submap-rigid correction bounds the
+damage to the affected submap at the moment of the false closure, but later genuine closures operate
+against the now-incorrect baseline rather than correcting it, so the degradation persists.
+24

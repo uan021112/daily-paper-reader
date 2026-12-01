@@ -1,0 +1,2950 @@
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+Wanqi Yuan
+Clemson University
+Clemson, SC, USA
+Brendan Desjardins
+Clemson University
+Clemson, SC, USA
+Nianyi Li
+Clemson University
+Clemson, SC, USA
+Abstract
+An event camera at a second viewpoint can constrain the depth of
+moving objects, but exploiting independently recorded event and
+RGB streams is difficult: the temporal offset is unknown, the pair
+is uncalibrated, and events have no direct counterpart in RGB im-
+ages. We present EvSync4D, a framework that calibrates such a pair
+from an ordinary moving checkerboard, without a shared trigger or
+clock, and uses calibrated events to refine the metric geometry of
+moving objects. We first recover the recording offset by correlating
+cross-modal motion and refine it to sub-frame precision jointly with
+the epipolar geometry. Board poses from the RGB view then predict
+the moving grid, and aligning raw events with its projected lines
+jointly estimates the event-camera intrinsics and distortion, the met-
+ric extrinsics, and a residual offset, with no corner detection in the
+event view, intensity reconstruction, or task-specific training. On
+the calibrated static rig, sparse event correspondences correct the
+scale and local errors of a monocular depth prior, while pretrained
+RGB tracks, event-view consistency, and local shape preservation
+regularize moving-object geometry over time. Experiments on syn-
+thetic and real data demonstrate higher calibration accuracy and
+improved depth estimation accuracy for moving objects.
+1
+Introduction
+Recovering the metric 3D geometry of moving objects from RGB
+video remains challenging. Geometry foundation models such as
+Depth Anything 3 [24] and MoGe-3 [22] provide strong depth pri-
+ors, but a single RGB viewpoint leaves ambiguity in metric scale
+and in the relation between object depth and motion. Motion blur
+further weakens the image cues needed to recover local shape. An
+event camera at a second viewpoint offers complementary measure-
+ments: cross-view correspondences constrain depth through the
+calibrated baseline, while asynchronous brightness changes with
+microsecond timestamps [12] capture motion during and between
+RGB exposures. Using these measurements to refine dense RGB
+geometry requires a common metric coordinate frame and time
+axis.
+In practice, this prerequisite is mostly assumed rather than solved.
+Event–RGB methods are typically developed on hybrid sensors,
+which deliver frames and events through the same low-resolution
+pixels (e.g., 346 × 260 for the DAVIS346 [12]), or on rigs synchro-
+nized and calibrated in advance [6, 14], and take temporally aligned
+events as given [45]. Pairing an event camera with an ordinary
+high-resolution RGB camera provides neither shared pixels nor a
+shared clock, and poses two problems. In time, the recordings start
+independently, so their timestamps differ by an unknown offset
+that can span many frames, whereas calibration methods assume
+synchronized data [28] or refine the offset starting from zero [42].
+In space, a moving target produces sparse, asynchronous events
+Spatiotemporally calibrated event–RGB pair
+Dynamic 3D Reconstruction with refined depth
+Event 
+Camera
+RGB 
+Camera
+te
+tc
+A Moving regular 
+checkerboard
+Event and RGB cameras with 
+no trigger, no synchronized clock
+Figure 1: EvSync4D takes an event camera and an RGB cam-
+era that record without a shared trigger or clock, together
+with a moving checkerboard (top), calibrates the pair in time
+and space (middle), and uses the calibrated events to refine
+depth for dynamic 3D reconstruction (bottom).
+along its edges rather than an image with detectable corners, so
+existing methods depend on intensity reconstruction [28], active
+targets [15, 18, 43], or dedicated patterns or corners detected in
+the event stream [19, 34]. The two problems are coupled: spatial
+calibration needs simultaneous observations of a target, whereas
+precise temporal alignment needs geometric constraints between
+views.
+We present EvSync4D, which synchronizes and calibrates an
+event–RGB pair from two independently started recordings of an
+ordinary printed checkerboard, then uses calibrated events to re-
+fine the metric depth and local geometry of moving objects. Our
+key observation is that a moving checkerboard addresses both
+problems: it is a motion signal shared by the two modalities and a
+geometric reference for raw events. Our contributions are:
+• Coarse-to-fine temporal alignment. As a motion signal,
+the board yields the recording offset before any correspon-
+dence exists: we correlate the image motion tracked in the
+RGB video and in event frames, then match and track points
+arXiv:2611.41686v1  [cs.CV]  30 Nov 2026
+
+
+Yuan et al.
+across the modalities and refine the offset to sub-frame pre-
+cision jointly with the epipolar geometry.
+• RGB-anchored raw-event calibration. As a geometric
+reference, the board needs no detection in the event view:
+its poses in the RGB frames predict where each grid line
+projects in the event camera at any instant, i.e., where the
+moving board triggers events, and we fit every raw event
+to the predicted line at its own timestamp. This jointly
+estimates the event-camera intrinsics and distortion, the
+metric extrinsics, and a residual offset, with no intensity
+reconstruction, active target, or task-specific training.
+• Event-constrained dynamic 3D geometry. On a static
+rig with one RGB camera and an event camera at a sec-
+ond viewpoint, we use sparse event correspondences to
+correct the scale and local errors of a dense monocular
+depth prior. We refine moving-object geometry over time
+using pretrained RGB tracks, event-view consistency, and
+local shape preservation, without task-specific training. As
+a downstream application, the refined geometry and event-
+view tracks support novel-view slow-motion visualization
+between RGB frames.
+2
+Related Work
+Event Camera Calibration. Checkerboard calibration [46] does
+not transfer to event cameras, where a static target produces no
+events and a moving one no image [38]. Prior methods use blinking
+LEDs or flashing screens as targets [3, 15, 18, 43], which are well
+localized but require an active device; calibrate on images recon-
+structed by a learned network [28, 32], whose artifacts propagate
+into the detected corners [47]; or detect printed patterns in the
+event stream: circle grids [8, 19, 35], whose centers are biased un-
+der lens distortion [37], and recently checkerboard corners and
+tags in images of warped events [13, 34]. All of them localize target
+features in the event view; we detect the checkerboard only in the
+RGB camera and fit raw events to the board edges predicted by its
+pose.
+Spatiotemporal Calibration. Continuous-time trajectories make
+the temporal offset between sensors a differentiable parameter [11,
+33, 36] and suit asynchronous events [27]. EF-Calib [42] jointly
+calibrates the intrinsics, extrinsics, and temporal offset of an event–
+frame pair, and eKalibr-Stereo [7] extends continuous-time bundle
+adjustment to event-based stereo rigs; both rely on target features
+detected in the event view. Without a target, unsynchronized videos
+can be aligned by matching point trajectories across cameras [5, 29].
+We extend this idea across modalities with modern point trackers
+and matchers [21, 25], which recover offsets of many frames before
+any spatial calibration, and refine the remaining sub-frame offset
+with raw events.
+Event-Based Dynamic 3D Geometry. Events, long used for de-
+blurring [30] and frame interpolation [26, 40], now also serve dy-
+namic 3D reconstruction: EAG3R [45] and Weerakoon et al. [44]
+augment feed-forward geometry models with events, Interp3R [16]
+interpolates geometry between frames, ERF-GS [1] optimizes dy-
+namic Gaussians from events and frames with disjoint viewpoints,
+ARES [23] estimates metric scene flow from asymmetric event–RGB
+stereo, and MER-Tracker [6] learns high-speed 3D point tracking
+from a synchronized multi-view rig. We calibrate a single, inde-
+pendently recorded event–RGB pair and use its events as sparse
+metric constraints on moving-object depth and local geometry, with
+pretrained tracks providing temporal correspondences.
+3
+Method
+3.1
+Problem Setup and Overview
+Setup. A rigid, static rig holds an RGB camera and an event camera
+that record independently, without a shared trigger or clock. The
+RGB camera has known intrinsics K𝑐and distortion d𝑐[46] and
+delivers frames {𝐼𝑘} with period𝑇𝑐at the times 𝑡𝑘= 𝑘𝑇𝑐on its own
+clock. The event camera delivers a stream E of events (x𝑛,𝑡𝑛, 𝑝𝑛)
+with pixel location x𝑛, timestamp 𝑡𝑛on its own clock, and polarity
+𝑝𝑛∈{−1, +1}. We relate the two readings 𝑡𝑐and 𝑡𝑒of the same
+instant by a constant, unknown recording offset Δ𝑡,
+𝑡𝑐= 𝑡𝑒+ Δ𝑡,
+(1)
+which neglects clock drift and the exposure and rolling shutter of
+the RGB camera; their effect is bounded for recordings of a few
+seconds. Besides Δ𝑡, we estimate the intrinsics K𝑒and distortion
+d𝑒= (𝑘1,𝑘2, 𝑝1, 𝑝2) of the event camera and the rigid transformation
+X𝑒= R X𝑐+ t from RGB- to event-camera coordinates, using only
+an ordinary printed checkerboard with square size 𝑎, moved by
+hand.
+Overview. EvSync4D proceeds from coarse to fine in time and uses
+the events at increasing temporal granularity (Fig. 2). (1) Temporal
+pre-alignment (Sec. 3.2) recovers Δ𝑡up to a fraction of a frame
+from motion that is visible in both views, together with sparse
+cross-modal correspondences. (2) RGB-anchored raw-event cal-
+ibration (Sec. 3.3) registers the raw events to the grid lines of the
+moving board, which are predicted from the RGB frames, and esti-
+mates K𝑒, d𝑒, R, t, and a residual offset 𝜀. (3) Event-constrained
+dynamic 3D geometry (Sec. 3.4) uses the calibrated rig to correct
+a monocular depth prior and refine moving-object geometry along
+pretrained tracks; sub-frame visualization is a downstream appli-
+cation. All learned components are pretrained and frozen. Before
+calibration, polarity frames 𝐼𝐸
+𝑗encode each pixel’s last-event polar-
+ity for tracking, matching, and re-seeding; 𝑗indexes event frames.
+After calibration, count frames 𝐼𝐸,cnt
+𝑘
+count events per pixel around
+RGB time 𝑡𝑘. Section A.1 details both renderings and the error of
+Eq. (1); Sec. E adds a block diagram.
+3.2
+Motion-Based Temporal Pre-Alignment
+The offset can span many frames, so correspondences cannot be
+trusted before a rough alignment. We first align a correspondence-
+free motion signal, then establish correspondences, and finally
+refine the offset to sub-frame precision jointly with the epipolar
+geometry (Fig. 2, top left).
+Coarse lag from motion correlation. CoTracker3 [21] indepen-
+dently tracks RGB frames {𝐼𝑘} from checkerboard corners and
+polarity frames {𝐼𝐸
+𝑗} from a regular grid; these points need not
+correspond. Mean displacements of visible tracks yield motion sig-
+nals 𝑣𝑐[𝑘] and 𝑣𝑒[𝑘] on the RGB period 𝑇𝑐, after resampling event
+tracks. For an integer lag ℓ, i.e., Δ𝑡= ℓ𝑇𝑐, let NCC(ℓ) be the normal-
+ized cross-correlation of 𝑣𝑐[𝑘+ ℓ] and 𝑣𝑒[𝑘] over their 𝑁ℓcommon
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+(1) Temporal pre-alignment (Sec. 3.2)
+(2) Event camera calibration (Sec. 3.3)
+(3) Dynamic 3D geometry (Sec. 3.4)
+Tracking
+both streams
+Score S(ℓ)
+(Eq. 2)
+(Supp. Eq. 14)
+Matching
+paired tracks
++ score
+Epipolar + Lag
+refinement &
+re-seeding (Eq. 3)
+ℓ(0)
+ℓ(1)
+Planar calibration
+Init. + refinement
+(Eq. 4-6)
+Δtpre
+{!k}
+Bk
+Bk, Ḃk
+Θ(0)
+Δtpre
+{!k}
+B(t),  rn
+Event-to-line
+Refinement
+(Eq. 7)
+re-associate
+{Ik}
+ℰk: |tn − τk(ε)| ≤ Δτ
+Depth 
+    prior
+Zkpri
+Disparity
+update
+(Eq. 8-9)
+Dynamic 3D
+geometry refinement
+(Eq. 10)
+Zk
+χk
+Θ⋆
+Δt⋆
+{Ik}, {#!
+"}
+vc ve
+Camera 
+parameters
+ Refined 
+temporal offset
+Temporal 
+offset
+{Ik}
+RGB/event tracks
+object masks
+Coarsely 
+aligned 
+frames
+{Ik}, {##
+",%&'}
+Board PnP
+RGB frames
+ICP
+Independent recordings:
+RGB {Ik} (period Tc);
+Raw Events ℰ = {(xn, tn, pn)};  Polarity Frames ℰ→{#!
+"}; 
+tc = te + Δt  (Eq. 1)
+raw ℰk  near tk
+mean track speed
+NCC(ℓ)
+lag ℓ
+top-3 peak
+Motion correlation
+Ik
+!!
+"
+Seeds & paired tracking
+ve
+vc
+Δtpre
+Projected
+grid line 
+from RGB
+Events
+rn distance
+Event-to-line distance
+!#
+",%&'
+Ik
+Dynamic 3D refinement and reconstruction
+Depth errors
+After Refinement
+Before Refinement
+Figure 2: Overview of EvSync4D. Temporal pre-alignment (Sec. 3.2) aligns the two independent recordings up to a fraction of a
+frame. Raw-event calibration (Sec. 3.3) registers raw events to the grid lines predicted from the board poses in the RGB frames
+and estimates K𝑒, d𝑒, R, t, and the final offset Δ𝑡★. The calibrated rig supports event-guided metric depth and temporal geometry
+refinement, with sub-frame visualization as a downstream application (Sec. 3.4). Snowflakes mark means frozen pretrained
+networks.
+samples. Since a short overlap can produce a high correlation by
+chance, we score a lag by the Fisher 𝑧-statistic [10],
+𝑆(ℓ) = artanh NCC(ℓ) √︁
+𝑁ℓ−3,
+(2)
+which measures the significance of a correlation rather than its
+size, and take ℓ(0) = arg maxℓ𝑆(ℓ). A board waved back and forth
+produces side peaks of 𝑆at multiples of its period, so the next step
+validates the lag geometrically.
+Cross-modal matching and paired tracks. Given ℓ(0), we pair 𝐼𝐸
+𝑗
+with the RGB frame nearest its time shifted by ℓ(0)𝑇𝑐. We render the
+RGB frame such that it resembles a polarity frame: as a crop around
+the detected board and as an event-like image of the signed log-
+intensity difference between its two neighboring frames. We match
+keypoints with SuperPoint [9] and LightGlue [25] and filter the
+matches with a RANSAC homography, as the board is planar. Frame
+pairs with the most and best-spread inliers seed CoTracker3 queries
+in {𝐼𝑘} and the same {𝐼𝐸
+𝑗}, yielding paired tracks {(x𝑐
+𝑖[𝑘], x𝑒
+𝑖[𝑘])}𝑀
+𝑖=1
+whose common index denotes the same scene point. Evaluating 𝑆
+on them, where both signals now measure the same points, gives
+the lag ℓ(1), which we accept if a fundamental matrix fitted at this
+lag has enough RANSAC inliers: at a lag off by one period of the
+motion, the tracks of a pair show the board in different poses and
+violate the epipolar constraint.
+Joint epipolar–temporal refinement. Because the rig is static,
+simultaneous observations of any scene point satisfy ˜x𝑐⊤F ˜x𝑒=
+0, in homogeneous coordinates, for a single fundamental matrix
+F [17]. For a moving point, an error in the lag displaces the RGB
+observation along its image trajectory and violates this constraint,
+so the epipolar residual is a continuous function of the lag. We
+relax ℓto a real number, interpolate the RGB tracks linearly, and
+minimize
+Lepi(F, ℓ) =
+1
+|Ωℓ|
+∑︁
+(𝑖,𝑘)∈Ωℓ
+𝑑S
+ x𝑐
+𝑖(𝑘+ ℓ), x𝑒
+𝑖[𝑘]; F
+(3)
+over F and ℓ, where 𝑑S is the squared Sampson distance [17] and Ωℓ
+contains the track–sample pairs (𝑖,𝑘) visible in both views at lag
+ℓ; a hinge penalty keeps this overlap from shrinking. We initialize
+F with RANSAC at ℓ(1) and optimize with Adam; the minimizer
+ℓ(2) ∈R gives the pre-aligned offset Δ𝑡pre = ℓ(2) 𝑇𝑐. As all frames
+share the same F, the planar board is not degenerate if it changes
+depth and orientation; it should move in several directions, since
+only motion across epipolar lines constrains the lag.
+Per-frame correspondences. Paired tracks end when points be-
+come occluded or leave the field of view. When few pairs remain,
+we re-match 𝐼𝑘with the closest 𝐼𝐸
+𝑗under Δ𝑡pre, retain epipolar in-
+liers, and re-track both sequences, yielding for every RGB frame 𝑘
+the cross-modal pairs C𝑘= {(x𝑐
+𝑘,ℎ, x𝑒
+𝑘,ℎ)}ℎ: pair ℎlinks a point in 𝐼𝑘
+to the same scene point in the closest polarity frame. Section A.2
+details all steps and shows a real example.
+3.3
+RGB-Anchored Raw-Event Calibration
+Event frames blur time over their accumulation window, and F,
+which is estimated without a distortion model, is projective rather
+than metric. We therefore return to raw events and let the RGB
+camera, where the checkerboard is easy to detect, anchor the geom-
+etry: the board poses in the RGB frames predict where every grid
+line projects in the event camera at any instant, and the events of
+the moving board must lie on these lines at their own timestamps
+(Fig. 2, top middle). Calibration thus becomes a registration of raw
+events to predicted lines over Θ = {K𝑒, d𝑒, R, t,𝜀} and needs no
+corner detection in the event view.
+
+
+Yuan et al.
+Continuous-time board model. For each RGB frame 𝑘with de-
+tected corners, planar PnP gives the first two columns r1
+𝑘, r2
+𝑘of the
+board rotation and the board origin o𝑘in RGB-camera coordinates.
+A board point with the in-plane coordinates u = (𝑢, 𝑣)⊤, homoge-
+neously ˜u = (𝑢, 𝑣, 1)⊤, then lies at X𝑐= B𝑘˜u with B𝑘= [ r1
+𝑘r2
+𝑘o𝑘],
+and central differences give the board velocity ¤B𝑘. On the event
+clock, frame 𝑘was captured at 𝜏𝑘(𝜀) = 𝑡𝑘−Δ𝑡pre + 𝜀, where the
+residual offset 𝜀absorbs the sub-frame error left in Δ𝑡pre. Around
+it, we use the first-order motion model
+B(𝑡) = B𝑘+  𝑡−𝜏𝑘(𝜀) ¤B𝑘,
+|𝑡−𝜏𝑘(𝜀)| ≤Δ𝜏,
+(4)
+with a half-width Δ𝜏of a few milliseconds. A board point u observed
+at the event time 𝑡then has the event-camera coordinates H(𝑡) ˜u
+and the predicted pixel location
+ˆx(u,𝑡; Θ) = 𝜋𝑒
+ H(𝑡) ˜u,
+H(𝑡) = R B(𝑡) + t e⊤
+3 ,
+(5)
+where e3 = (0, 0, 1)⊤and 𝜋𝑒is the pinhole projection with intrinsics
+K𝑒and radial–tangential distortion d𝑒. Changing 𝜀slides every
+predicted line along its image velocity, so 𝜀is observable whenever
+the board moves.
+Coarse initialization. Registering events to a periodic grid re-
+quires an initial guess within half a square. We obtain it from C𝑘:
+the viewing ray of an RGB point x𝑐
+𝑘,ℎintersects the board plane
+given by B𝑘at the board coordinates u𝑘,ℎ, so the pairs (u𝑘,ℎ, x𝑒
+𝑘,ℎ)
+act as planar 3D–2D correspondences for the event camera. Zhang’s
+closed-form solution [46] then gives an initial K𝑒and the board
+pose in the event camera for every frame; composing these poses
+with the board poses in the RGB camera gives R and t, i.e., the initial
+Θ(0).
+Event-to-line residual. For each RGB frame 𝑘, we select the raw
+events E𝑘= {𝑛: |𝑡𝑛−𝜏𝑘(𝜀)| ≤Δ𝜏} inside the detected board
+region, which excludes the events of the hand that holds the board.
+A moving checkerboard triggers events along its interior grid lines
+G, where black and white squares meet. We back-project each event
+onto the board plane at its own timestamp, ˜u𝑛∼H(𝑡𝑛)−1 𝜋−1
+𝑒(x𝑛),
+and associate it with the nearest grid line 𝑔𝑛∈G, on which q𝑛is
+the foot point of u𝑛. The residual of event 𝑛is its signed distance,
+in the event image, to the projected line,
+𝑟𝑛(Θ) = n⊤
+𝑛
+ x𝑛−ˆx(q𝑛,𝑡𝑛; Θ),
+(6)
+where n𝑛is the unit normal of the projection of 𝑔𝑛at ˆx(q𝑛,𝑡𝑛; Θ).
+Each event thus contributes one scalar constraint at its own times-
+tamp, without an accumulation window and regardless of its po-
+larity, since the ON and OFF events of an edge lie on the same
+line. As in ICP [2], we alternate between associating the events and
+optimizing Θ, and reject events with large residuals.
+Spatiotemporal refinement. We estimate Θ in three stages 𝑠=
+1, 2, 3 of increasing complexity, each minimizing
+L(𝑠)
+cal (Θ) =
+∑︁
+𝑘
+∑︁
+𝑛∈E𝑘
+𝜌𝜎𝑠
+ 𝑟𝑛(Θ)
++ 𝛽𝑠
+∑︁
+𝑘
+∑︁
+ℎ∈C𝑘
+𝜌𝜎𝑠
+ ∥ˆx(u𝑘,ℎ,𝜏𝑘; Θ) −x𝑒
+𝑘,ℎ∥,
+(7)
+where 𝜌𝜎(𝑟) = 𝜎2 log(1 +𝑟2/𝜎2) is the Cauchy loss, whose scale 𝜎𝑠
+decreases over the stages. The first term registers the raw events
+to the predicted grid lines; the second reuses the sparse correspon-
+dences, which are less accurate but not periodic and thus keep the
+solution from shifting by an entire square while the registration
+is still coarse. The first stage optimizes K𝑒, R, and t with 𝛽1 > 0;
+the second adds the radial coefficients (𝑘1,𝑘2), and the third the
+tangential coefficients (𝑝1, 𝑝2) and 𝜀, both with 𝛽𝑠= 0. Since the
+square size 𝑎is known, t is metric, and the final recording offset is
+Δ𝑡★= Δ𝑡pre −𝜀★, with the final estimate 𝜀★. Section A.3 details all
+steps.
+3.4
+Event-Constrained Dynamic 3D Geometry
+With events aligned to the RGB clock by Δ𝑡★, the calibrated rig
+supplies sparse metric constraints to correct a dense depth prior
+and refine moving-object geometry over time. Pretrained tracks
+provide temporal correspondences for this refinement, and we can
+use the refined geometry for sub-frame visualization.
+Event-guided metric depth. Rectification relates RGB depth 𝑍
+to disparity 𝑑= 𝑓𝑏/𝑍, with focal length 𝑓and baseline 𝑏= ∥t∥.
+We refine the depth priors from 3D foundation models (e.g. DA3
+[24]) 𝑍pri
+𝑘
+through 𝑑pri
+𝑘
+= 𝑓𝑏/𝑍pri
+𝑘. From frame 𝑘’s log intensity 𝐿𝑘
+and flow w𝑘to the next frame [39], the predicted change Δ𝐿𝑘≈
+−(2Δ𝐿/𝑇𝑐) ∇𝐿⊤
+𝑘w𝑘over a centered window of half-width Δ𝐿identi-
+fies event edges P𝑘(large |Δ𝐿𝑘|) and polarity sign Δ𝐿𝑘[12]. Same-
+row, same-polarity event–edge pairs vote for a disparity scale 𝛼𝑚
+per prior inference chunk𝑚, selected for consistency across chunks.
+Nearest-edge matches under this scaled prior yield disparity 𝑑𝑞at
+pixel x𝑞and log error 𝑐𝑞= log 𝑑𝑞/(𝛼𝑚𝑑pri
+𝑘(x𝑞)) for match 𝑞. We
+propagate these corrections to RGB pixels x:
+𝑑𝑘(x) = 𝛼𝑚𝑑pri
+𝑘(x) exp
+ Í
+𝑞𝜅𝑞(x) 𝑐𝑞
+𝑤0 + Í
+𝑞𝜅𝑞(x)
+
+,
+(8)
+𝜒𝑘(x) =
+Í
+𝑞𝜅𝑞(x)
+𝑤0 + Í
+𝑞𝜅𝑞(x) ∈[0, 1).
+(9)
+Here 𝜅𝑞(x) weights spatial and prior-depth proximity, the prior
+weight 𝑤0 retains the scaled prior away from matches, and event
+confidence 𝜒𝑘(x) is the relative event weight. Metric depth is 𝑍𝑘=
+𝑓𝑏/𝑑𝑘; blurred surfaces select disparity by event-based deblur-
+ring [30], and static background uses temporal-median disparity
+(Sec. A.4).
+Temporal geometry refinement. CoTracker3 tracks a dense RGB
+grid, giving image tracks x𝑖[𝑘] lifted as X0
+𝑖[𝑘] = 𝑍𝑘(x𝑖[𝑘]) 𝜋−1
+𝑐(x𝑖[𝑘]),
+where 𝜋−1
+𝑐
+back-projects to a unit-depth RGB ray. Following
+Stereo4D [20], we optimize offsets 𝜁𝑖[𝑘] along unit bearings b𝑖[𝑘],
+X𝑖[𝑘] = X0
+𝑖[𝑘] + 𝜁𝑖[𝑘] b𝑖[𝑘], by minimizing
+L4D =
+∑︁
+𝑖
+
+𝜇𝑖L𝑖
+sta + (1 −𝜇𝑖) L𝑖
+acc
+
++ 𝜆dep Ldep
++ 𝜆shp Lshp + 𝜆evt Levt.
+(10)
+Stereo4D’s L𝑖
+sta and L𝑖
+acc penalize positional spread and ray
+acceleration, balanced by the static-track indicator 𝜇𝑖∈[0, 1];
+𝜆dep, 𝜆shp, 𝜆evt weight our three additions. The source-aware depth
+term Ldep anchors inverse ranges to those of X0
+𝑖[𝑘], weighted by
+𝜔1−𝜒
+pri
+𝜔𝜒
+evt, 𝜒= 𝜒𝑘(x𝑖[𝑘]), on moving surfaces and 𝜔bg on static
+background, with 𝜔evt > 𝜔bg > 𝜔pri. The shape term Lshp applies
+a Cauchy loss to deviations of 𝐷𝑖𝑗[𝑘] = ∥X𝑖[𝑘] −X𝑗[𝑘]∥from
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+its temporal median, over track pairs (𝑖, 𝑗) ∈N on the same
+SAM 3-segmented object [4]. The event-view term Levt penalizes
+temporal variation of each moving point’s distance to its partner’s
+event-camera ray; partners are initialized by projection and tracked
+through {𝐼𝐸,cnt
+𝑘
+} with CoTracker3. Allowing nonzero distances
+accommodates imperfect initialization (Sec. A.5).
+Application: sub-frame visualization. Between consecutive
+RGB frames, event-view tracks at sub-frame times fix each moving
+point’s event-camera ray (supplement video), while the refined
+geometry at both frames and local shape preservation regularize its
+range along the ray. Rendering these sub-frame trajectories yields
+novel-view 4D slow motion (Sec. A.6).
+4
+Experiments
+Further details, the complete result tables, and additional results,
+including dynamic 3D reconstructions and 4D slow motion, can be
+found in the appendix.
+4.1
+Experimental Setup
+Synthetic data. We render recordings in Blender and simulate
+noise-free events with an ESIM-style simulator [31]. A 60 fps RGB
+camera (1920×1080) and an event camera (640×512), both without
+distortion, observe a checkerboard moved at a distance of about 3 m.
+From a default configuration (20 cm baseline, parallel optical axes,
+no temporal offset), we vary one factor at a time: the temporal offset
+Δ𝑡∈{−0.637, +0.283, +0.912} s, the baseline (5, 20, and 50 cm), and
+the rotation of the event camera toward the RGB camera (5◦, 10◦,
+and 20◦).
+Real data. We mount an event camera (LUCID Triton2 EVS, 640 ×
+512) and a Nikon COOLPIX P1100 (1920 × 1080, 59.94 fps, rolling
+shutter, auto-exposure) on a rigid rig without a shared trigger, at
+baselines of approximately 10 and 25 cm, and record a hand-held
+checkerboard; the recording offset amounts to several seconds. An
+Intel RealSense D457 depth camera registered to the RGB camera
+provides the ground truth for depth.
+Baselines. For the event-camera intrinsics, we compare with
+E2Calib [28], which calibrates on images reconstructed from the
+events with E2VID [32], and Corner2Tag [34], which detects the
+checkerboard corners in images of accumulated events. As its code
+was not public at the time of writing, we use our reimplementation
+of Corner2Tag, whose results may differ from the original (Sec. F).
+For the temporal offset and the extrinsics, we compare with EF-
+Calib [42], which estimates them jointly with the intrinsics from a
+dedicated pattern, and with E2Calib, which assumes synchronized
+recordings and therefore receives the offset Δ𝑡pre of our temporal
+pre-alignment (Sec. 3.2).
+Metrics. On synthetic data, we report errors with respect to the
+ground truth: the relative focal-length error 𝑒𝑓, the principal-point
+error 𝑒𝑐, and the projection error 𝑒𝜋, i.e., the mean pixel distance
+between the projections of a grid of viewing rays under the esti-
+mated and the ground-truth camera model, which covers intrinsics
+and distortion jointly; the rotation error 𝑒𝑅, the translation error
+𝑒𝑡, and the baseline-length error of the extrinsics; and the absolute
+error 𝑒Δ𝑡of the temporal offset. On real data, without ground truth,
+we repeat the calibration on 40 random subsets of 24 frames of
+each recording, the same for all methods, and report the mean and
+the standard deviation of the estimates; as the event camera is the
+same in all settings, its intrinsics should agree across trials and
+settings. For depth, we report the RMSE, the MAE, and the absolute
+relative error (AbsRel) on the moving regions, without rescaling
+any prediction to the ground truth.
+Implementation details. All learned components are used with
+their public weights and kept frozen, and the parameter values are
+the same for all recordings (Secs. B and C list all values and the full
+protocols).
+4.2
+Event-Camera Intrinsics
+Synthetic data. In all nine configurations of Tab. 1, EvSync4D
+estimates the focal length to within 0.13% and the principal point
+to within 1.61 px, and its projection error stays below 1.63 px. Its
+median errors are 0.08%, 0.66 px, and 1.15 px, compared with 0.19%,
+3.98 px, and 4.85 px for E2Calib and 1.93%, 12.35 px, and 18.59 px
+for our reimplementation of Corner2Tag. EvSync4D has the lowest
+error in every configuration except for the rotation of 20◦, where
+E2Calib is on par in the principal point and the projection error. Its
+focal length and principal point are as accurate with a recording
+offset or a different baseline as in the default configuration; the
+principal-point error grows mildly with the relative rotation, from
+1.26 px at 5◦to 1.61 px at 20◦, and a recording offset raises the
+projection error from 0.60 px to 1.07–1.29 px through a small error
+in the radial distortion (Tab. 8).
+Real data. Table 2 reports the statistics over the repeated trials on
+the real recordings. EvSync4D yields a more repeatable principal
+point than E2Calib, with a standard deviation of 1.09–5.26 px in
+𝑐𝑥against 8.36–9.76 px. Its focal length, in contrast, varies more
+between trials (1.2–5.3% against 0.7–0.9%), and so do its radial
+distortion coefficients (Tab. 9). With only 24 frames per trial, the
+depth of the board varies by less than 0.25 m, so the focal length
+is the least constrained parameter and a trial can settle in a local
+minimum of the periodic event-to-line objective; the full recording,
+as used in Tab. 1, covers a wider range of depths and orientations
+(Sec. C).
+4.3
+Temporal Offset and Extrinsics
+Synthetic data. Table 3 evaluates the temporal offset and the extrin-
+sics of the pair on temporally misaligned synthetic recordings. As
+EF-Calib refines the temporal offset starting from zero, we use three
+offsets below 50 ms, Δ𝑡∈{−0.037, +0.013, +0.044} s. EvSync4D re-
+covers the three offsets with an error of 0.38–0.41 ms, i.e., less than
+2.5% of the frame period, a rotation error below 0.1◦, and a trans-
+lation error below 2 mm for a baseline of 200 mm. E2Calib, which
+receives the offset of our temporal pre-alignment (errors of 2.3–
+7.9 ms), has rotation errors of 0.35–0.41◦and translation errors of
+3.2–7.5 mm, while its baseline length is as accurate as ours (errors
+below 0.7 mm for both methods). EF-Calib estimates the offset to
+within 4 ms, but its translation is off by 14–21 mm, mostly along
+the baseline direction (baseline-length errors of 12–20 mm).
+Real data. On the real recordings, neither the temporal offset nor
+the extrinsics have a reference, so we check them in two indirect
+ways. First, we compare the estimated baseline (Tab. 2) with the
+distance between the centre lines of the two cameras measured
+with a tape, about 10 and 25 cm. EvSync4D estimates 12.08 and
+
+
+Yuan et al.
+Table 1: Event-camera intrinsics on synthetic data. Relative focal-length error 𝑒𝑓(%), principal-point error 𝑒𝑐(px), and projection
+error 𝑒𝜋(px) with respect to the ground truth. One factor is varied at a time around the default configuration (20 cm baseline,
+parallel cameras, no temporal offset), which is the 20 cm row. Dark and light blue mark the best and second-best results for each
+metric within each case and each summary row, respectively. Summary statistics include all 9 cases. The estimated parameters
+are listed in Tab. 8. †Our reimplementation, as the official code is not yet available.
+E2Calib [28]
+Corner2Tag† [34]
+EvSync4D (ours)
+Factor
+Value
+𝑒𝑓↓
+𝑒𝑐↓
+𝑒𝜋↓
+𝑒𝑓↓
+𝑒𝑐↓
+𝑒𝜋↓
+𝑒𝑓↓
+𝑒𝑐↓
+𝑒𝜋↓
+Temporal offset Δ𝑡
+−0.637 s
+0.18
+4.37
+5.11
+0.07
+25.41
+27.33
+0.04
+0.31
+1.07
++0.283 s
+0.22
+4.62
+5.53
+1.21
+19.00
+23.24
+0.09
+0.43
+1.15
++0.912 s
+0.12
+4.13
+5.21
+0.19
+1.12
+8.68
+0.02
+0.81
+1.29
+Baseline
+5 cm
+0.26
+4.16
+5.06
+1.93
+8.97
+10.63
+0.08
+0.49
+0.77
+20 cm
+0.18
+3.30
+3.94
+2.41
+11.22
+12.55
+0.13
+0.58
+0.60
+50 cm
+0.37
+3.71
+4.50
+0.93
+5.63
+6.49
+0.06
+0.66
+0.70
+Rotation
+5◦
+0.40
+3.98
+4.85
+2.60
+25.49
+35.79
+0.10
+1.26
+1.30
+10◦
+0.09
+3.63
+4.09
+7.10
+31.85
+35.12
+0.02
+1.47
+1.46
+20◦
+0.19
+1.57
+1.62
+3.65
+12.35
+18.59
+0.12
+1.61
+1.63
+Median over the 9 common cases
+0.19
+3.98
+4.85
+1.93
+12.35
+18.59
+0.08
+0.66
+1.15
+Mean over the 9 common cases
+0.22
+3.72
+4.43
+2.23
+15.67
+19.82
+0.07
+0.85
+1.11
+Table 2: Event-camera calibration on real data: mean ± sample standard deviation over the trials. We report two approximate
+baselines using the same event camera paired with a Nikon RGB camera; the recordings are not synchronized. Each method is
+run on 40 random draws of the training frames per setting. Est. baseline is the estimated distance between the two cameras.
+The distortion coefficients are listed in Tab. 9.
+Baseline
+Method
+𝑓𝑥(px)
+𝑓𝑦(px)
+𝑐𝑥(px)
+𝑐𝑦(px)
+Est. baseline (cm)
+≈10 cm
+E2Calib [28]
+1228.60 ± 8.41
+1228.28 ± 8.71
+338.38 ± 9.76
+249.74 ± 6.63
+15.47 ± 1.36
+EvSync4D (ours)
+1231.47 ± 15.38
+1229.94 ± 14.66
+322.07 ± 1.09
+252.53 ± 2.70
+12.08 ± 0.51
+≈25 cm
+E2Calib [28]
+1255.49 ± 11.21
+1252.46 ± 10.88
+337.00 ± 8.36
+246.40 ± 10.78
+32.31 ± 2.13
+EvSync4D (ours)
+1196.91 ± 51.07
+1190.28 ± 62.76
+319.63 ± 5.26
+254.99 ± 4.66
+26.39 ± 1.17
+Figure 3: Qualitative comparison on real data. Events are warped into RGB frames with the intrinsics, extrinsics, and temporal
+offset estimated by each method; red and green denote the two polarities, and the insets enlarge the marked regions. With
+EvSync4D, the events coincide with the boundaries between the squares.
+26.39 cm, with a standard deviation of 0.51–1.17 cm over the trials,
+i.e., within 1.4–2.1 cm of the tape measurement, whereas E2Calib
+gives 15.47 and 32.31 cm (standard deviation of 1.36–2.13 cm), i.e.,
+5.5–7.3 cm off. Second, Fig. 3 warps the events on the board into the
+RGB frames with the calibration of each method, through the board
+plane given by the RGB pose at the time of each event; E2Calib
+uses the offset of our temporal pre-alignment. With EvSync4D, the
+events fall on the boundaries between the squares, where a moving
+checkerboard triggers them, whereas with E2Calib they are visibly
+displaced.
+4.4
+Dynamic 3D Geometry and Applications
+Event-guided metric depth. We evaluate the event-guided depth
+of Sec. 3.4 on a real recording with a moving person and board
+against the depth camera, with three 3D foundation models as the
+prior: Depth Anything 3 (DA3) [24], MoGe [22], and VGGT-Ω [41]
+(Tab. 4 and Fig. 4). The refinement reduces the error for both models
+that predict metric depth: the AbsRel drops from 0.222 to 0.038 for
+MoGe and from 0.636 to 0.442 for DA3. As Fig. 4 shows, the error
+of the initial depth is nearly constant over the moving region, i.e.,
+the models recover the shape of the scene but not its metric scale,
+which the events observed from the second viewpoint constrain.
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+Table 3: Event–RGB co-calibration on synthetic data with
+temporal offsets Δ𝑡. We report the estimated temporal offset
+and the rotation, translation, and baseline errors of the ex-
+trinsics. EF-Calib is evaluated on sequences rendered with its
+own pattern along the same trajectory and with the same off-
+sets. Within each case, dark and light blue mark the best and
+the second-best result for each metric; estimated offsets are
+ranked by their absolute errors with respect to the ground
+truth.
+Offset
+Method
+Est. Offset (s) Rot. (◦) ↓Trans. (mm) ↓Baseline (mm) ↓
+−0.037 s
+E2Calib [28]
+-0.034749
+0.367
+3.674
+0.467
+EF-Calib [42]
+-0.040765
+0.370
+18.080
+15.660
+EvSync4D (ours)
+-0.037381
+0.084
+1.179
+0.623
++0.013 s
+E2Calib [28]
+0.018580
+0.406
+7.515
+0.501
+EF-Calib [42]
+0.013503
+0.260
+13.640
+11.980
+EvSync4D (ours)
+0.012614
+0.051
+1.879
+0.441
++0.044 s
+E2Calib [28]
+0.051916
+0.346
+3.172
+0.313
+EF-Calib [42]
+0.041771
+0.480
+21.420
+19.860
+EvSync4D (ours)
+0.043588
+0.065
+1.329
+0.580
+Table 4: Event-guided depth refinement with different 3D
+foundation models on a real recording with depth-camera
+ground truth: errors of the predicted (Initial) and the refined
+depth (Sec. 3.4) on the moving region, without rescaling to the
+ground truth; RMSE and MAE in metres. VGGT-Ω predicts
+depth only up to scale, so its initial depth has no metric error.
+Initial
+Refined
+Model
+RMSE↓MAE↓AbsRel↓RMSE↓MAE↓AbsRel↓
+DA3
+1.071
+1.068
+0.636
+0.764
+0.741
+0.442
+MoGe
+0.381
+0.374
+0.222
+0.117
+0.065
+0.038
+VGGT-Ω
+–
+–
+–
+0.256
+0.151
+0.090
+For VGGT-Ω, which predicts depth only up to scale, the refinement
+recovers metric depth with an AbsRel of 0.090.
+Dynamic 3D reconstruction and slow motion. Building on
+this depth, the temporal geometry refinement and the sub-frame
+trajectories of Sec. 3.4 yield dynamic 3D reconstructions and 4D
+slow motion. These results, on real and synthetic scenes, can be
+found in Sec. G and in the accompanying videos.
+4.5
+Ablation Studies
+Calibration components. Table 5 isolates the contribution of each
+stage of Secs. 3.2 and 3.3 on the synthetic recordings with temporal
+offsets. In the upper part, the paired-track score yields an integer lag
+with an error of 8.45 ms, i.e., half of the frame period; the epipolar–
+temporal refinement reduces it to 3.86 ms, and the residual offset
+estimated from the raw events to 0.40 ms. In the lower part, this last
+step and the board motion matter most. Without the residual offset,
+the remaining 3.86 ms, a quarter of a frame, increase the projection
+error from 1.18 to 6.09 px and the translation error from 2.24 to
+51.34 mm; without the board motion within the event window, the
+residual offset is not observable and the errors grow to 9.51 px
+and 120.31 mm, which is no better than the coarse initialization
+(10.19 px and 46.48 mm). Removing the correspondence term or the
+staged optimization changes the offset error by less than 0.01 ms
+and the projection error by at most 0.3 px, while the focal-length
+Figure 4: Event-guided depth refinement on real and syn-
+thetic data. The first row shows a frame of the recording of
+Tab. 4, the second row shows Blender synthetic data, each
+with DA3 and MoGe. From left to right: RGB frame, ground-
+truth depth, initial depth of the model, refined depth, and the
+absolute relative errors of the initial and the refined depth
+with respect to the ground-truth depth. Only the moving
+region is shown.
+Table 5: Ablation of the calibration on synthetic recordings
+with temporal offsets −0.637, +0.283, and +0.912 s. We report
+the mean error over the three recordings. The upper part
+follows the temporal offset through the stages of the method;
+the lower part evaluates coarse initialization and removes
+individual components from the full method. Dark and light
+blue mark the best and second-best results for each metric,
+respectively, with ties highlighted equally.
+Variant
+𝑒Δ𝑡(ms) ↓𝑒𝑓(%) ↓𝑒𝜋(px) ↓𝑒𝑅(◦) ↓𝑒𝑡(mm) ↓
+Paired-track score, ℓ(1)
+8.445
+n/a
+n/a
+n/a
+n/a
++ epipolar–temporal refinement, Δ𝑡pre
+3.860
+n/a
+n/a
+n/a
+n/a
+Full EvSync4D
+0.404
+0.049
+1.177
+0.062
+2.242
+Coarse initialization only, Θ(0)
+5.470
+1.336
+10.191
+0.880
+46.476
+w/o correspondence term (𝛽= 0)
+0.396
+0.134
+0.876
+0.065
+4.984
+w/o board motion (¤B𝑘= 0)
+5.470
+3.693
+9.508
+0.216
+120.308
+w/o residual offset (𝜀fixed)
+3.860
+1.559
+6.089
+0.170
+51.340
+w/o staged optimization
+0.402
+0.078
+1.107
+0.071
+3.045
+Full EvSync4D
+0.404
+0.049
+1.177
+0.062
+2.242
+and translation errors increase from 0.05% to 0.08–0.13% and from
+2.24 mm to 3.05–4.98 mm; the full method has the lowest error in
+three of the five metrics and is close to the best variant in the other
+two.
+5
+Conclusion
+We presented EvSync4D, a spatiotemporal calibration method for
+event–RGB cameras that record without a shared trigger or clock,
+which detects the calibration target only in the RGB camera and
+requires no task-specific training. Its temporal pre-alignment recov-
+ers the recording offset from the motion observed in both views and
+
+
+Yuan et al.
+from the epipolar geometry between them, and its raw-event cali-
+bration fits individual events to the grid lines of a checkerboard that
+moves in continuous time, which jointly estimates the event-camera
+parameters, the metric extrinsics, and a residual temporal offset.
+Building on the calibrated rig, we use sparse event constraints to
+correct the scale and local errors of a monocular depth prior and
+refine moving-object geometry along pretrained tracks.
+Limitations. The method relies on board poses estimated by PnP in
+the RGB frames, so heavily blurred frames do not contribute to the
+calibration. It models the timing discrepancy as a constant offset:
+clock drift, exposure changes, and the rolling shutter of the RGB
+camera are bounded but not estimated. The geometry refinement
+currently assumes a static rig and retains the learned depth prior
+where event constraints are weak. Extending the calibration to
+natural scenes without a target and the reconstruction to moving
+rigs are promising directions for future work.
+References
+[1] Xiaoyang Bai, Zhenyang Li, Weiwei Xu, Edmund Y Lam, and Yifan Peng. 2026.
+ERF-GS: Reconstructing fast motion from disjoint event-RGB viewpoints. Com-
+putational Visual Media (2026).
+[2] Paul J Besl and Neil D McKay. 1992. Method for registration of 3-D shapes. In
+Sensor fusion IV: control paradigms and data structures, Vol. 1611. Spie, 586–606.
+[3] Bolin Cai, Ami Zi, Jun Yang, Guoliang Li, Yang Zhang, Qiujie Wu, Chenen Tong,
+Wenxiang Liu, and Xiangcheng Chen. 2024. Accurate event camera calibration
+with fourier transform. IEEE Transactions on Instrumentation and Measurement
+73 (2024), 1–12.
+[4] Nicolas Carion, Laura Gustafson, Yuan-Ting Hu, Shoubhik Debnath, Ronghang
+Hu, Didac Suris Coll-Vinent, Chaitanya Ryali, Kalyan Vasudev Alwala, Haitham
+Khedr, Andrew Huang, et al. 2026. Sam 3: Segment anything with concepts. In
+International conference on learning representations, Vol. 2026. 138846–138923.
+[5] Yaron Caspi and Michal Irani. 2002. Spatio-temporal alignment of sequences.
+IEEE Transactions on Pattern Analysis and Machine Intelligence 24, 11 (2002),
+1409–1424.
+[6] Yiqian Chang, Qinghong Ye, Haoran Xu, Jianing Li, Dongyang Ma, Xuan Wang,
+Wei Zhang, Yonghong Tian, and Peixi Peng. 2026. MER-Tracker: Towards High-
+Speed 3D Point Tracking via Multi-View Event-RGB Hybrid Cameras. In Pro-
+ceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition.
+37032–37042.
+[7] Shuolong Chen, Xingxing Li, and Liu Yuan. 2025. eKalibr-Stereo: Continuous-
+time spatiotemporal calibration for event-based stereo visual systems. IEEE
+Robotics and Automation Letters (2025).
+[8] Shuolong Chen, Xingxing Li, Liu Yuan, and Ziao Liu. 2025. eKalibr: Dynamic
+intrinsic calibration for event cameras from first principles of events. IEEE
+Robotics and Automation Letters 10, 7 (2025), 7094–7101.
+[9] Daniel DeTone, Tomasz Malisiewicz, and Andrew Rabinovich. 2018. Superpoint:
+Self-supervised interest point detection and description. In 2018 IEEE/CVF con-
+ference on computer vision and pattern recognition workshops (CVPRW). IEEE,
+337–33712.
+[10] Ronald A Fisher. 1921. On the" probable error" of a coefficient of correlation
+deduced from a small sample. Metron 1 (1921), 3–32.
+[11] Paul Furgale, Joern Rehder, and Roland Siegwart. 2013. Unified temporal and
+spatial calibration for multi-sensor systems. In 2013 IEEE/RSJ International Con-
+ference on Intelligent Robots and Systems. IEEE, 1280–1286.
+[12] Guillermo Gallego, Tobi Delbrück, Garrick Orchard, Chiara Bartolozzi, Brian
+Taba, Andrea Censi, Stefan Leutenegger, Andrew J Davison, Jörg Conradt, Kostas
+Daniilidis, et al. 2020. Event-based vision: A survey. IEEE transactions on pattern
+analysis and machine intelligence 44, 1 (2020), 154–180.
+[13] Guillermo Gallego, Henri Rebecq, and Davide Scaramuzza. 2018. A unifying
+contrast maximization framework for event cameras, with applications to motion,
+depth, and optical flow estimation. In 2018 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition. IEEE, 3867–3876.
+[14] Mathias Gehrig, Willem Aarents, Daniel Gehrig, and Davide Scaramuzza. 2021.
+Dsec: A stereo event camera dataset for driving scenarios. IEEE Robotics and
+Automation Letters 6, 3 (2021), 4947–4954.
+[15] Thomas Gossard, Andreas Ziegler, Levin Kolmar, Jonas Tebbe, and Andreas
+Zell. 2024. ewand: An extrinsic calibration framework for wide baseline frame-
+based and event-based camera systems. In 2024 IEEE International Conference on
+Robotics and Automation (ICRA). IEEE, 14534–14540.
+[16] Shuang Guo, Filbert Febryanto, Lei Sun, Luc Van Gool, and Guillermo Gallego.
+2026. Interp3R: Continuous-time 3D Geometry Estimation with Frames and
+Events. arXiv preprint arXiv:2603.14528 (2026).
+[17] Richard Hartley, Andrew Zisserman, et al. 2003. Multiple view geometry in
+computer vision. Vol. 2. Cambridge university press, Cambridge.
+[18] Nico Hessenthaler, Adam T Müller, and Nicolaj C Stache. 2026. Simplified Cross-
+Modal Calibration for Heterogeneous Event-RGB Stereo Systems. arXiv preprint
+arXiv:2608.22965 (2026).
+[19] Kun Huang, Yifu Wang, and Laurent Kneip. 2021. Dynamic event camera calibra-
+tion. In 2021 IEEE/RSJ International Conference on Intelligent Robots and Systems
+(IROS). IEEE, 7021–7028.
+[20] Linyi Jin, Richard Tucker, Zhengqi Li, David Fouhey, Noah Snavely, and Alek-
+sander Holynski. 2025. Stereo4d: Learning how things move in 3d from internet
+stereo videos. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition. 10497–10509.
+[21] Nikita Karaev, Yuri Makarov, Jianyuan Wang, Natalia Neverova, Andrea Vedaldi,
+and Christian Rupprecht. 2025. CoTracker3: Simpler and Better Point Tracking
+by Pseudo-Labeling Real Videos. In 2025 IEEE/CVF International Conference on
+Computer Vision (ICCV). IEEE, 1–10.
+[22] Lingyu Kong, Ruicheng Li, Ruicheng Wang, Sicheng Xu, Chengtang Yao, Jian-
+feng Xiang, and Jiaolong Yang. 2026. MoGe-3: Fine-detail monocular geometry
+estimation with self-guided sparse volumetric refinement. arXiv e-prints (2026),
+arXiv–2607.
+[23] Jie Long Lee and Gim Hee Lee. 2026. ARES: Unifying Asymmetric RGB-Event
+Stereo for Probabilistic Scene Flow Estimation. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition. 37022–37031.
+[24] Haotong Lin, Sili Chen, Junhao Liew, Donny Y Chen, Zhenyu Li, Guang Shi,
+Jiashi Feng, and Bingyi Kang. [n. d.]. Depth Anything 3: Recovering the visual
+space from any views,(2025). arXiv preprint arXiv:2511.10647 5 ([n. d.]).
+[25] Philipp Lindenberger, Paul-Edouard Sarlin, and Marc Pollefeys. 2023. Lightglue:
+Local feature matching at light speed. In 2023 IEEE/CVF international conference
+on computer vision (ICCV). IEEE, 17581–17592.
+[26] Yongrui Ma, Shi Guo, Yutian Chen, Tianfan Xue, and Jinwei Gu. 2024. Timelens-xl:
+Real-time event-based video frame interpolation with large motion. In European
+Conference on Computer Vision. Springer, 178–194.
+[27] Elias Mueggler, Guillermo Gallego, Henri Rebecq, and Davide Scaramuzza. 2018.
+Continuous-time visual-inertial odometry for event cameras. IEEE Transactions
+on Robotics 34, 6 (2018), 1425–1440.
+[28] Manasi Muglikar, Mathias Gehrig, Daniel Gehrig, and Davide Scaramuzza. 2021.
+How to calibrate your event camera. In 2021 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition Workshops (CVPRW). IEEE, 1403–1409.
+[29] Flavio Padua, Rodrigo Carceroni, Geraldo Santos, and Kiriakos Kutulakos. 2008.
+Linear sequence-to-sequence alignment. IEEE Transactions on Pattern Analysis
+and Machine Intelligence 32, 2 (2008), 304–320.
+[30] Liyuan Pan, Cedric Scheerlinck, Xin Yu, Richard Hartley, Miaomiao Liu, and
+Yuchao Dai. 2019. Bringing a blurry frame alive at high frame-rate with an event
+camera. In 2019 IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR). IEEE, 6813–6822.
+[31] Henri Rebecq, Daniel Gehrig, and Davide Scaramuzza. 2018. ESIM: an Open
+Event Camera Simulator. Conf. on Robotics Learning (CoRL) (Oct. 2018).
+[32] Henri Rebecq, René Ranftl, Vladlen Koltun, and Davide Scaramuzza. 2019. High
+speed and high dynamic range video with an event camera. IEEE transactions on
+pattern analysis and machine intelligence 43, 6 (2019), 1964–1980.
+[33] Joern Rehder, Roland Siegwart, and Paul Furgale. 2016. A general approach to
+spatiotemporal calibration in multisensor systems. IEEE Transactions on Robotics
+32, 2 (2016), 383–398.
+[34] Taehun Ryu, Changwoo Kang, and Kyungdon Joo. 2026. From Corners to Fidu-
+cial Tags: Revisiting Checkerboard Calibration for Event Cameras. In IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR).
+[35] Mohammed Salah, Abdulla Ayyad, Muhammad Humais, Daniel Gehrig, Ab-
+delqader Abusafieh, Lakmal Seneviratne, Davide Scaramuzza, and Yahya Zweiri.
+2024. E-Calib: A fast, robust, and accurate calibration toolbox for event cameras.
+IEEE Transactions on Image Processing 33 (2024), 3977–3990.
+[36] Christiane Sommer, Vladyslav Usenko, David Schubert, Nikolaus Demmel, and
+Daniel Cremers. 2020. Efficient derivative computation for cumulative b-splines
+on lie groups. In 2020 IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR). IEEE, 11145–11153.
+[37] Chaehyeon Song, Dongjae Lee, Jongwoo Lim, and Ayoung Kim. 2025. Camera
+calibration via circular patterns: A comprehensive framework with measurement
+uncertainty and unbiased projection model. arXiv e-prints (2025), arXiv–2506.
+[38] Varun Sundar, Matthew Dutson, Andrei Ardelean, Claudio Bruschini, Edoardo
+Charbon, and Mohit Gupta. 2024. Generalized event cameras. In 2024 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR). IEEE, 25007–
+25017.
+[39] Zachary Teed and Jia Deng. 2020. Raft: Recurrent all-pairs field transforms for
+optical flow. In European conference on computer vision. Springer, 402–419.
+[40] Stepan Tulyakov, Daniel Gehrig, Stamatios Georgoulis, Julius Erbach, Mathias
+Gehrig, Yuanyou Li, and Davide Scaramuzza. 2021. Time lens: Event-based video
+frame interpolation. In 2021 IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR). IEEE, 16150–16159.
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+[41] Jianyuan Wang, Minghao Chen, Shangzhan Zhang, Nikita Karaev, Johannes
+Schönberger, Patrick Labatut, Piotr Bojanowski, David Novotny, Andrea Vedaldi,
+and Christian Rupprecht. 2026. VGGT-𝑂𝑚𝑒𝑔𝑎. arXiv preprint arXiv:2605.15195
+(2026).
+[42] Shaoan Wang, Zhanhua Xin, Yaoqing Hu, Dongyue Li, Mingzhu Zhu, and Junzhi
+Yu. 2024. EF-Calib: Spatiotemporal calibration of event-and frame-based cameras
+using continuous-time trajectories. IEEE Robotics and Automation Letters 9, 11
+(2024), 10280–10287.
+[43] Yongqing Wang, Shiyu He, Yufan Fei, and Xingjian Liu. 2024. Motion-error-free
+calibration of event camera systems using a flashing target. Optics express 32, 15
+(2024), 26833–26845.
+[44] Dulanga Weerakoon, Darshana Rathnayake, Van Minh Do, Hemanth Sabbella,
+Kaichen Zhou, Fangneng Zhan, Alok Prakash, Sanjay E Sarma, Archan Misra,
+and Paul Pu Liang. 2026. 4D Reconstruction with Events & RGB. arXiv preprint
+arXiv:2610.36610 (2026).
+[45] Xiaoshan Wu, Yifei Yu, Xiaoyang Lyu, Yihua Huang, Bo Wang, Baoheng Zhang,
+Zhongrui Wang, and Xiaojuan Qi. 2026. EAG3R: Event-augmented 3D geom-
+etry estimation for dynamic and extreme-lighting scenes. Advances in Neural
+Information Processing Systems 38 (2026), 73314–73342.
+[46] Zhengyou Zhang. 2000. A flexible new technique for camera calibration. IEEE
+Transactions on pattern analysis and machine intelligence 22, 11 (2000), 1330–1334.
+[47] Zelin Zhang, Anthony J Yezzi, and Guillermo Gallego. 2022. Formulating event-
+based image reconstruction as a linear inverse problem with deep regularization
+using optical flow. IEEE transactions on pattern analysis and machine intelligence
+45, 7 (2022), 8372–8389.
+
+
+Yuan et al.
+This appendix provides the details of the method that are omitted
+from the main text (Sec. A), the implementation details with all
+parameter values (Sec. B), the details of the experimental setup
+(Sec. C), the complete calibration results (Sec. D), block diagrams
+of the three stages of the pipeline (Sec. E), the corner detections of
+our Corner2Tag reimplementation (Sec. F), and additional results,
+including dynamic 3D reconstructions and sub-frame motion for
+4D slow motion (Sec. G).
+A
+Method Details
+This section completes the description of the method in Sec. 3 and
+follows its order. Symbols that are defined there are used with-
+out being introduced again. Concept illustrations of Sec. A.1 and
+Sec. A.2 are shown in Fig. 5; Sec. A.3 is shown in Fig. 7; Sec. A.4,
+Sec. A.5 and Sec. A.6 are shown in Fig. 8.
+A.1
+Problem Setup and Event Frames
+Time model behind the constant offset. Equation (1) relates the
+two clocks by a constant offset, which neglects the drift between the
+two clocks and the exposure and rolling shutter of the RGB camera.
+Over the recordings that we process, which last a few seconds, the
+resulting timing error is bounded. Let row 𝑦∈[0, 𝐻) of RGB frame
+𝑘be observed at the middle of its exposure. On the event clock, this
+instant is
+𝜏𝑘(𝑦) = (1 + 𝜉) 𝑡𝑘−Δ𝑡0 + 1
+2𝑇exp
+𝑘
++𝑇rs
+𝑦
+𝐻
+= 𝑡𝑘−Δ𝑡+ 𝑒𝑘(𝑦),
+(11)
+where Δ𝑡0 is the offset between the starts of the two recordings,
+𝜉the relative drift of the clocks, which includes the deviation of
+the frame rate from its nominal value, 𝑇exp
+𝑘
+the exposure time of
+frame 𝑘, and𝑇rs the readout time of the rolling shutter. All constant
+contributions are absorbed into Δ𝑡, and the time-varying remainder
+is bounded by
+|𝑒𝑘(𝑦)| ≤
+1
+2 |𝜉| 𝐿+ 1
+2
+ 𝑇exp
+max −𝑇exp
+min
+ + 1
+2 ℎ𝑇rs,
+(12)
+where 𝐿is the duration of the processed recording andℎthe fraction
+of the image height that the board covers. For our recordings, 𝐿=
+9.6 s, so a drift of |𝜉| ≤100 ppm contributes at most 0.48 ms. The
+exposure term vanishes for a fixed exposure and is at most half
+the range of the exposure times under auto-exposure. The rolling-
+shutter term is below 1
+2ℎ𝑇𝑐, because the readout finishes within
+one frame period. We therefore estimate only Δ𝑡, whose sub-frame
+part also absorbs the mean of 𝑒𝑘(𝑦), and treat the remainder as a
+bounded model error; if required, 𝜉and 𝑇rs can be estimated jointly
+with the calibration parameters of Sec. 3.3.
+Event frames. To apply pretrained image-domain trackers and
+matchers to the event stream, we render it as a sequence of event
+frames by accumulating the events of short time windows into
+images. We use two renderings, one before and one after the cali-
+bration. Before the offset is known (Sec. 3.2), we use polarity frames
+𝐼𝐸
+𝑗: on a gray background, each pixel is set to white or black accord-
+ing to the polarity of the last event that it received in the window.
+Here 𝑗indexes the native event-frame sequence: 𝐼𝐸
+𝑗accumulates
+events in [𝑗𝑇𝑒, 𝑗𝑇𝑒+ 𝑊) on the event clock. The windows have
+length 𝑊, and a new window starts every 𝑇𝑒< 𝑊, so consecutive
+windows overlap. A polarity frame is time-stamped with the start
+of its window, so its content is centered 𝑊/2 later; this constant
+shift is not corrected here and is absorbed by the residual offset 𝜀of
+Sec. 3.3. The period𝑇𝑒is not tied to the RGB frame period𝑇𝑐; where
+the two streams have to be compared, we resample the event tracks
+in time (Sec. A.2). The same sequence {𝐼𝐸
+𝑗} is reused for indepen-
+dent motion tracking, cross-modal matching, paired tracking, and
+re-seeding; refining the offset changes the frame associations, not
+the rendering. After the calibration (Sec. 3.4), we use count frames:
+each stores the number of events per pixel, regardless of polarity,
+within a short window centered at a target time on the RGB clock
+using Δ𝑡★. We write 𝐼𝐸,cnt
+𝑘
+for a count frame centered at RGB time
+𝑡𝑘, and 𝐼𝐸,cnt
+𝑘,𝑠
+for one at the sub-frame time 𝑡𝑘,𝑠defined in Sec. A.6;
+their window widths are specified in Tabs. 6 and 7. Because the
+calibrated offset places the window exactly at the target time, and
+because a count image does not invert its appearance when the
+motion reverses, count frames are easier to track. Event frames are
+used only where a pretrained network needs an image.
+A.2
+Temporal Pre-Alignment
+Query points and motion signals. We run CoTracker3 [21] inde-
+pendently on the RGB frames {𝐼𝑘} and polarity frames {𝐼𝐸
+𝑗}. The
+query points are chosen separately for each modality and are not
+assumed to correspond, since the coarse alignment compares only
+the amount of motion in the two views. In the RGB video, the
+queries are the checkerboard corners detected in the middle frame
+among the frames with a detection. In {𝐼𝐸
+𝑗}, where no corner can
+be detected, a regular 𝐺× 𝐺grid covers the image region in which
+events occur; because a track on event frames rarely survives more
+than a few seconds, the grid is placed at four frames spread evenly
+over the recording. All queries are tracked forward and backward
+in time, and a point counts as visible in a frame if the visibility
+predicted by the tracker exceeds 0.5. Since 𝑇𝑒differs from 𝑇𝑐in
+general, we resample the event tracks to the RGB frame period by
+linear interpolation in time; a resampled point counts as visible
+only if it is visible at both neighboring samples. Only the tracks are
+resampled; 𝑗still indexes native polarity frames, while 𝑘indexes
+the common-period track samples used below. Let x𝑐
+𝑖[𝑘] denote
+the position of RGB track 𝑖in frame 𝑘, and x𝑒
+𝑖[𝑘] the resampled
+position of event track 𝑖at the event time 𝑘𝑇𝑐, so that both are
+sampled with period 𝑇𝑐. We summarize the motion in each view by
+the mean displacement of its visible points,
+𝑣𝑐[𝑘] =
+1
+|V𝑐
+𝑘|
+∑︁
+𝑖∈V𝑐
+𝑘
+x𝑐
+𝑖[𝑘+ 1] −x𝑐
+𝑖[𝑘]
+
+2,
+(13)
+where V𝑐
+𝑘contains the tracks visible at both samples 𝑘and 𝑘+ 1;
+𝑣𝑒[𝑘] is defined analogously. A sample without any visible track
+is marked as unmeasured and excluded from all statistics below,
+instead of being counted as zero motion. Both signals are driven
+by the same scene motion, mainly that of the hand-held board,
+and differ by the unknown time shift and, approximately, by a
+view-dependent gain.
+Correlation score. For an integer lag ℓ, measured in RGB frames,
+we compare event sample 𝑘with RGB sample 𝑘+ ℓ, which by
+Eq. (1) corresponds to the hypothesis Δ𝑡= ℓ𝑇𝑐. Let Iℓbe the set of
+indices 𝑘for which both samples are measured, and 𝑁ℓ= |Iℓ|. The
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+Figure 5: Concept of the temporal pre-alignment (Sec. 3.2). (a) Independently tracked points give two motion signals that agree
+only at the correct lag, the peak of 𝑆(ℓ); circles mark side peaks at the waving period. (b) Matched seeds are tracked in both
+streams, and the paired score is validated by the epipolar constraint. (c) A wrong lag moves the RGB observation off its epipolar
+line; minimizing the residual over a real-valued lag gives Δ𝑡pre.
+normalized cross-correlation of the two signals at this lag is
+NCC(ℓ) = 1
+𝑁ℓ
+∑︁
+𝑘∈Iℓ
+𝑣𝑐[𝑘+ ℓ] −𝜇𝑐
+ℓ
+𝜎𝑐
+ℓ
+· 𝑣𝑒[𝑘] −𝜇𝑒
+ℓ
+𝜎𝑒
+ℓ
+,
+(14)
+where 𝜇𝑐
+ℓ, 𝜎𝑐
+ℓand 𝜇𝑒
+ℓ, 𝜎𝑒
+ℓare the mean and standard deviation of
+the two signals over the overlap Iℓ. Standardizing over the overlap
+makes the correlation invariant to the gain and bias between the
+signals, and hence to the different resolutions and focal lengths
+of the two cameras. The size of the overlap, however, changes
+with the lag, and a short overlap can produce a high correlation
+by chance. This is why we score a lag by the Fisher 𝑧-statistic
+of its correlation, 𝑆(ℓ) in Eq. (2), which is approximately standard
+normal for uncorrelated signals and thus measures how significant a
+correlation is instead of how large it is. Since the samples of a motion
+signal are correlated in time,𝑆overstates the significance in absolute
+terms, and we use it only to rank lags. The coarse lag is ℓ(0) =
+arg maxℓ∈Λ 𝑆(ℓ), where Λ contains the lags with ℓ𝑇𝑐∈[−5 s, 𝐿𝑐−
+𝐿𝑒+ 1 s] and 𝑁ℓ≥max(8, 𝑛/4); 𝐿𝑐and 𝐿𝑒are the durations of the
+RGB and the event recording, and 𝑛is the number of measured
+samples of the shorter signal.
+Periodic motion. A hand-held board is typically waved back and
+forth, which makes the motion signals roughly periodic and pro-
+duces side peaks of 𝑆at multiples of the waving period (Fig. 6). The
+motion is never strictly periodic, however: its amplitude, pauses,
+and tempo vary, and only the correct lag aligns all of these varia-
+tions. In the example of Fig. 6, the highest side peak reaches about
+half the score of the correct lag. We therefore move the board
+irregularly, and we validate the selected lag geometrically with
+the paired tracks introduced next; strictly periodic motion would
+remain ambiguous for any motion-based alignment.
+Cross-modal matching: frame pairs, filtering, and ranking. Given
+ℓ(0), we pair 𝐼𝐸
+𝑗with the RGB frame 𝐼𝑘whose timestamp is nearest
+𝑗𝑇𝑒+ ℓ(0)𝑇𝑐, accounting for the different frame periods. To narrow
+this gap before matching, we render each candidate RGB frame
+in two ways that resemble a polarity frame: as a crop around the
+detected board, which removes the static background that triggers
+no events, and as an event-like image of the signed log-intensity
+difference between its two neighboring frames. We then detect and
+describe keypoints with SuperPoint [9] and match them with Light-
+Glue [25] between 𝐼𝐸
+𝑗and the rendered RGB frame. Each rendering
+is matched separately and yields its own candidate, with the event-
+like image rendered in both signs; the candidates of all renderings
+are ranked together. Because the board is planar, correct matches
+on it are related by a homography; for each frame pair, we fit one
+with RANSAC, keep a spatially well-distributed subset of its inliers,
+and rank the frame pairs by the number, the inlier ratio, and the
+spatial spread of these matches. In detail, we sample one polarity
+frame every 0.1 s over the overlap given by ℓ(0) and match it against
+the RGB frames at the lags ℓ(0) + {−6, −3, 0, 3, 6}, which gives about
+480 frame pairs for a recording of 9.6 s. The board crop is enlarged
+by 25% and resized to at most 800 px, and the homography of a
+frame pair is fitted with RANSAC at a threshold of 3 px. Among its
+
+
+Yuan et al.
+Figure 6: Motion-based temporal alignment on a real record-
+ing with a nominal baseline of 10 cm. (A) RGB and event
+motion signals, extracted independently, before alignment.
+(B) The same signals after shifting the event signal by the
+coarse lag ℓ(0) = 641 RGB frames (10.694 s). The shaded re-
+gion marks the temporal overlap, on which NCC = 0.647. Both
+panels use the same per-modality normalization. (C) Score
+𝑆(ℓ) of Eq. (2) for the independent tracks (coarse) and for
+the paired tracks, over all candidate lags ℓ(left) and around
+the dominant peak (right). Stars and open circles mark the
+highest and the second-highest distinct local peak. The side
+peaks are spaced by the waving period of the board, about
+37 frames. The paired tracks widen the margin between the
+correct lag and the best side peak, from 18.4 against 9.9 to
+21.3 against 10.1.
+inliers, we keep matches in the order of decreasing LightGlue score
+and skip every match that lies within 4 px of an already kept one in
+the event image, until at most 120 matches are kept. A frame pair
+with 𝑛s kept matches and a homography inlier ratio 𝑟H is ranked
+by
+𝑅= 𝑛s 𝑟H
+
+1
+2 + 1
+2
+√︁
+min(1, 4𝑠A)
+ 
+1
+2 + 1
+2
+√𝑠I
+ 
+1
+2 + 1
+2 𝑠O
+
+,
+(15)
+where 𝑠A is the area of the convex hull of the kept matches relative
+to the image area, 𝑠I the ratio of the smaller to the larger eigenvalue
+of their covariance, and 𝑠O the fraction of occupied cells of a 4 × 4
+grid; each of the three is computed in both images, and the smaller
+value is used. The three best-ranked frame pairs that are at least 0.5 s
+apart are validated in turn, as described next. If the highest peak of
+𝑆yields no frame pair with at least 8 kept matches, the matching is
+repeated at the second-highest peak. If none of the validated frame
+pairs is accepted, the alignment is reported as failed.
+Paired tracks and validation of the lag. The best-ranked frame
+pairs are validated in turn. The matches of a frame pair seed 𝑀query
+pairs, which CoTracker3 tracks forward and backward through {𝐼𝑘}
+and the same {𝐼𝐸
+𝑗} from their respective query frames. This yields
+paired tracks {(x𝑐
+𝑖[𝑘], x𝑒
+𝑖[𝑘])}𝑀
+𝑖=1, in which a common index now
+denotes the same scene point. Evaluating Eqs. (2), (13) and (14) on
+the paired tracks, where both signals measure the same points, gives
+the lag ℓ(1), still at frame resolution. This second search is again
+global over Λ: ℓ(0) only selects the frames that are matched and
+does not constrain ℓ(1), and if the two disagree, we keep ℓ(1). We
+accept the frame pair if a fundamental matrix fitted with RANSAC
+to its paired tracks at the lag ℓ(1) has an inlier ratio of at least 0.2
+and if at least four pairs are visible in both views in at least 5% of
+the overlapping frames. At a lag that is off by one period of the
+motion, the two tracks of a pair observe the board in different poses
+and violate the epipolar constraint, so this test also guards against
+the side peaks of 𝑆.
+Joint epipolar–temporal refinement. The fundamental matrix F
+maps a point of the event image to its epipolar line in the RGB
+image. For a moving point, an error in the lag displaces the RGB
+observation along its image trajectory and violates the epipolar
+constraint in proportion to the velocity component normal to the
+epipolar line. We evaluate the RGB tracks at non-integer indices by
+linear interpolation, x𝑐
+𝑖(𝑘+ℓ) = (1−𝛼) x𝑐
+𝑖[⌊𝑘+ℓ⌋]+𝛼x𝑐
+𝑖[⌊𝑘+ℓ⌋+1]
+with 𝛼= 𝑘+ ℓ−⌊𝑘+ ℓ⌋. The complete objective adds a coverage
+term to the mean epipolar residual Lepi of Eq. (3):
+min
+F, ℓ
+Lepi(F, ℓ) + 𝜆cov max  0, 𝜂−|Ωℓ|/|Ω|,
+(16)
+where the squared Sampson distance 𝑑S [17] in Lepi is measured
+in px2, Ω is the set of all track–sample pairs, and Ωℓ⊆Ω contains
+those visible in both views at lag ℓ. The hinge term prevents the
+residual from being reduced trivially by shrinking the temporal
+overlap below a fraction 𝜂. We initialize F with RANSAC on all
+paired points at lag ℓ(1) and minimize Eq. (16) over F and ℓwith
+Adam; after every step, F is rescaled to unit Frobenius norm and
+projected onto the rank-two matrices. The minimizer ℓ(2) ∈R gives
+the pre-aligned offset Δ𝑡pre = ℓ(2) 𝑇𝑐. The distances are computed
+on the raw pixel coordinates of the tracks, because the distortion
+of the event camera is still unknown at this stage. F is therefore an
+approximation of the epipolar geometry: it serves for the sub-frame
+pre-alignment and for gating correspondences, whereas the final
+offset is estimated from raw events with the full camera model in
+Sec. 3.3.
+Two properties make this problem well-posed. A single view
+of the planar board is degenerate for F, but all frames share the
+same F, and the correspondences accumulated while the board
+changes depth and orientation are not coplanar. Moreover, the lag
+is constrained only by motion across the epipolar lines, so the board
+should be moved in more than one direction.
+Per-frame correspondences. The calibration of Sec. 3.3 is initial-
+ized from cross-modal correspondences in as many frames as pos-
+sible, whereas paired tracks end when points become occluded or
+leave the field of view. Whenever fewer than 𝑀min pairs remain
+visible, we therefore re-match 𝐼𝑘with the polarity frame 𝐼𝐸
+𝑗min-
+imizing |𝑗𝑇𝑒+ Δ𝑡pre −𝑡𝑘|, keep the matches within 𝜃epi pixels of
+their epipolar lines under F, and track them as new pairs through
+the same RGB and polarity sequences. For every RGB frame 𝑘, this
+yields a set C𝑘= {(x𝑐
+𝑘,ℎ, x𝑒
+𝑘,ℎ)}ℎof pairs that are visible in frame
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+𝑘and in its closest polarity frame: x𝑐
+𝑘,ℎis the position of pair ℎin
+𝐼𝑘, and x𝑒
+𝑘,ℎis its position in that polarity frame. These pairs are
+not interpolated in time. The closest polarity frame differs from
+the RGB frame by up to 𝑇𝑒/2, in addition to the stamp shift of 𝑊/2
+(Sec. A.1), which displaces a point on the moving board by a few
+pixels. This is sufficient for their purpose: the pairs only initialize
+the event camera and anchor the first stage of the calibration, both
+of which require an accuracy of half a board square, and the precise
+timing is left to the residual offset 𝜀, which is estimated from raw
+events.
+A.3
+Raw-Event Calibration
+Continuous-time board model. The unknowns Θ = {K𝑒, d𝑒, R, t,𝜀}
+comprise four intrinsic, four distortion, six pose, and one temporal
+parameter, while K𝑐and d𝑐stay fixed. We attach a coordinate frame
+to the board such that the pattern lies in the plane 𝑍= 0, and denote
+by u = (𝑢, 𝑣)⊤the metric in-plane coordinates of a board point and
+by ˜u = (𝑢, 𝑣, 1)⊤their homogeneous form. For each RGB frame 𝑘in
+which the corners are detected, planar PnP gives the board rotation,
+with columns r1
+𝑘, r2
+𝑘, r3
+𝑘, and the board origin o𝑘in RGB-camera
+coordinates. Since board points have zero height, the third column
+does not enter the 3 × 3 matrix B𝑘= [ r1
+𝑘
+r2
+𝑘
+o𝑘]. We estimate
+the board velocity by the central difference of the two adjacent
+frames, ¤B𝑘= (B𝑘+1 −B𝑘−1)/(2𝑇𝑐); if only one neighbor has a valid
+pose, we use the one-sided difference, and frames without a valid
+neighbor are skipped. The residual offset 𝜀in the capture time
+𝜏𝑘(𝜀) = 𝑡𝑘−Δ𝑡pre + 𝜀absorbs the sub-frame error that remains in
+Δ𝑡pre, including the stamp shift of the polarity frames (Sec. A.1). The
+half-width Δ𝜏of the motion model in Eq. (4) is a few milliseconds,
+much shorter than the frame period. The model extrapolates the
+rotation columns linearly instead of on SO(3). Within Δ𝜏, a hand-
+held board rotates by a fraction of a degree, and the deviation from
+the exact rotation is of second order in this angle, i.e., far below
+a pixel. In Eq. (5), H(𝑡) ˜u are the event-camera coordinates of the
+board point, and H(𝑡) is the time-varying homography from the
+board plane to the normalized image plane of the event camera.
+The residual offset enters Eq. (5) through 𝜏𝑘(𝜀).
+Coarse initialization: steps, selection, and rejection rules. Regis-
+tering events to a periodic grid requires an initial guess that is
+accurate to within half a square, which we obtain from the corre-
+spondences C𝑘. For each pair whose RGB point lies on the board,
+we back-project x𝑐
+𝑘,ℎwith K𝑐and d𝑐, intersect its viewing ray with
+the board plane given by B𝑘, and obtain its board coordinates u𝑘,ℎ.
+The pairs (u𝑘,ℎ, x𝑒
+𝑘,ℎ) are planar 3D–2D correspondences for the
+event camera, as if it had observed known target points. Zhang’s
+closed-form solution [46], without distortion, then gives an ini-
+tial K𝑒and the board pose in the event camera for every frame.
+Composing each of these poses with the inverse RGB board pose
+of the same frame gives per-frame estimates of (R, t), which we
+fuse robustly by averaging the rotations after outlier removal and
+taking the median translation. A robust reprojection refinement of
+K𝑒, R, and t over all correspondences completes the initial estimate
+Θ(0). A matched RGB point is considered to lie on the board if it
+back-projects into the printed pattern, extended by half a square,
+and if the pair is an inlier of a per-frame homography from the
+board plane to the event image (RANSAC, 4 px). A frame is used if
+it has at least 6 such pairs, and at least 3 frames are required. Before
+the rotations are averaged, we discard the frames whose rotation
+deviates from the median rotation by more than 3◦or three times
+the median deviation, whichever is larger. The final refinement uses
+a Cauchy loss with a scale of 2 px.
+Event selection. For each RGB frame 𝑘used for calibration, we
+select the raw events E𝑘= {𝑛: |𝑡𝑛−𝜏𝑘(𝜀)| ≤Δ𝜏}. To reject events
+that are not caused by the board, such as those of the hand that holds
+it, we keep only the events inside the intersection of a quadrilateral
+fitted to the densest event cluster and the projected board outline;
+we also remove hot pixels and keep at most 𝑁max events per frame.
+To find the board region of a frame, we accumulate the events of a
+10 ms window into an image, remove hot and isolated pixels, dilate
+the image so that the board forms a single blob, fit a quadrilateral
+to the largest blob, and intersect it with the board outline projected
+with the current parameters. A pixel is considered hot if its event
+count over the whole recording exceeds 20 times the median count.
+Frames with fewer than 150 selected events are skipped, and frames
+with more than 𝑁max events are subsampled uniformly at random.
+The sets E𝑘are selected at the beginning of each optimization stage,
+with the current value of 𝜀, and are kept fixed within the stage.
+Association rules. A moving checkerboard triggers events along
+its interior grid lines G, where black and white squares meet, i.e.,
+along the lines 𝑢= 𝑖𝑎and 𝑣= 𝑗𝑎in board coordinates. We back-
+project each event onto the board plane at its own timestamp,
+˜u𝑛∼H(𝑡𝑛)−1 𝜋−1
+𝑒(x𝑛),
+(17)
+where 𝜋−1
+𝑒
+returns the undistorted normalized homogeneous coor-
+dinates of a pixel, and associate it with the nearest grid line 𝑔𝑛∈G.
+Let q𝑛be the foot point of u𝑛on 𝑔𝑛. Events that fall outside the
+pattern or close to an X-junction, where two crossing lines make
+the association ambiguous, are discarded: an event is dropped if it
+back-projects outside the printed pattern or if it lies within 0.08𝑎
+of a junction along both board axes. The outer border of the pattern
+is not used: events near it lie about one square from the nearest
+interior line and are removed by the rejection threshold below.
+During a solve, only the association of an event, i.e., its line 𝑔𝑛
+and its foot point q𝑛on the board, is fixed; the normal n𝑛in the
+residual of Eq. (6) is recomputed from the current projection of the
+line at every evaluation of the residual. The residual does not use
+the polarity: an edge triggers ON or OFF events depending on its
+direction of motion, but in both cases the events lie on the same
+line. Because the grid is periodic, an association is correct only if
+the current prediction error is below half a square, which the coarse
+initialization ensures. As in ICP [2], we alternate: the associations
+(𝑔𝑛, q𝑛) are fixed while Θ is optimized and are recomputed between
+solves, and events with |𝑟𝑛| above a threshold 𝜃𝑟are rejected.
+Spatiotemporal refinement: schedule of the stages. Each stage min-
+imizes Eq. (7) with a trust-region least-squares solver. The first stage
+optimizes K𝑒, R, and t and keeps 𝜀at its initial value; its weight is
+𝛽1 = 𝛽𝑁𝐸/(2𝑁𝐶), where 𝑁𝐸and 𝑁𝐶are the numbers of associated
+events and of correspondences, so that the correspondence term
+weighs 𝛽times the event term irrespective of their sizes. The second
+stage adds the radial coefficients (𝑘1,𝑘2), and the third adds the
+tangential coefficients (𝑝1, 𝑝2) and the residual offset, constrained
+
+
+Yuan et al.
+Figure 7: Concept of the raw-event calibration (Sec. 3.3). (a) RGB board poses, extended by a first-order motion model, predict
+each grid line at any event time; a wrong residual offset 𝜀shifts the prediction off the events. (b) Each event is back-projected
+to the board, assigned to its nearest grid line, and scored by its image distance 𝑟𝑛; the periodic grid requires an initialization
+within half a square. (c) Over three stages, the predicted lines converge onto the events.
+to |𝜀| ≤𝑇𝑐; both use 𝛽2 = 𝛽3 = 0, i.e., the correspondences anchor
+only the first stage. The loss scale 𝜎𝑠and the rejection threshold
+𝜃𝑟decrease from stage to stage, and each stage runs a few ICP
+rounds. The distortion is initialized at zero and 𝜀at +𝑇𝑐/2. The final
+recording offset combines both temporal stages, Δ𝑡★= Δ𝑡pre −𝜀★,
+where 𝜀★is the estimate of the last stage.
+A.4
+Event-Guided Depth
+The calibrated rig is a metric stereo pair with a common time
+axis, using Δ𝑡★to map events to the RGB clock. Its views remain
+heterogeneous: events encode brightness changes only where the
+scene moves, so dense intensity-based stereo matching does not
+apply. We instead use them as sparse metric constraints on a dense
+RGB depth prior, first correcting its scale and then its local errors.
+Prior and predicted event edges. The rig remains static while it
+observes the dynamic scene. The depth prior 𝑍pri
+𝑘
+is predicted by
+a pretrained 3D foundation model. Its metric scale is approximate,
+and its errors vary locally. We rectify the calibrated pair such that
+a pixel x of the rectified RGB image with depth 𝑍appears in the
+rectified event image on the same row, displaced by the disparity
+𝑑= 𝑓𝑏/𝑍. All corrections are applied to 𝑑, i.e., in inverse depth,
+starting from the prior disparity 𝑑pri
+𝑘
+= 𝑓𝑏/𝑍pri
+𝑘. Let 𝐿𝑘be the log
+intensity of frame 𝑘and w𝑘its optical flow to the next frame,
+estimated with RAFT [39]. Over a window of half-width Δ𝐿around
+the frame time, the linearized event generation model [12] predicts
+the brightness change
+Δ𝐿𝑘(x) ≈−2Δ𝐿
+𝑇𝑐
+∇𝐿𝑘(x)⊤w𝑘(x).
+(18)
+The edge pixels of frame 𝑘with |Δ𝐿𝑘(x)| > 𝜃𝐿form the predicted
+event edges P𝑘, each with the expected polarity sign Δ𝐿𝑘(x). We
+take the logarithm of the gamma-encoded intensity; since gamma
+encoding is a power law, this only rescales 𝜃𝐿and changes neither
+the location nor the polarity of the predicted edges. The events with
+|𝑡𝑛−𝑡𝑘| ≤Δ𝐿must coincide with P𝑘displaced by the disparity,
+which we enforce at two levels.
+Depth scale: voting and consistency across chunks. First, we esti-
+mate one global scale 𝛼𝑚of the prior disparity for each temporal
+chunk T𝑚of the video by epipolar voting: every event, paired with
+every predicted edge pixel of the same polarity on its rectified row,
+votes for the scale 𝛼= 𝑑/𝑑pri
+𝑘(x) that their disparity 𝑑implies, and
+the scale is taken from the peaks of the resulting histogram. The
+chunks are the inference chunks of the depth prior, whose scales
+can differ, and we choose the scales of all chunks jointly such that
+they agree at the chunk boundaries. The votes for the scale are col-
+lected in a histogram over log𝛼; a pair of an event and a predicted
+edge pixel votes only if its disparity corresponds to a depth between
+0.5 and 10 m and each event votes at most once per bin. We take
+up to four peaks of the smoothed histogram as candidates, fit a
+few frames of the chunk with each of them, and record the support
+𝜈𝑚(𝛼) of a candidate, i.e., the number of events that it associates,
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+Figure 8: Concept of the event-constrained dynamic 3D geometry (Sec. 3.4). (a) Same-row, same-polarity pairs of predicted edges
+and events vote for the prior scale 𝛼𝑚; event matches then correct the disparity locally. (b) Per-frame lifted depths are weighted
+by their source, so that the refined track follows the event-constrained ones. (c) Between two RGB frames, event tracks fix the
+ray of each point, and shape preservation determines its range.
+normalized by that of the best candidate of the chunk. A chunk
+comprises 24 frames and overlaps its successor by 8 frames. At each
+boundary, we measure the ratio 𝑟𝑚between the prior disparities
+of chunks 𝑚and 𝑚+ 1 on the moving pixels, so that consistent
+scales satisfy 𝛼𝑚+1 = 𝛼𝑚𝑟𝑚, and select one candidate per chunk by
+dynamic programming,
+min
+{𝛼𝑚}
+∑︁
+𝑚
+−log𝜈𝑚(𝛼𝑚) +
+∑︁
+𝑚
+  log𝛼𝑚+1 −log𝛼𝑚−log𝑟𝑚
+2
+2𝜎2𝛼
+, (19)
+with 𝜎𝛼= 0.07.
+Local depth correction: matching, regions, and kernels. Second, we
+correct the scaled prior locally. Starting from the disparity that the
+scaled prior predicts, we match every event to the nearest predicted
+edge pixel of the same polarity on its row, within regions bounded
+by depth and motion discontinuities, and refine the matches in a
+few ICP-style rounds with a decreasing gate. Each match 𝑞provides
+a measured disparity 𝑑𝑞at a pixel x𝑞and thus the relative error 𝑐𝑞
+of the scaled prior that enters Eq. (8). The weight in Eqs. (8) and (9)
+is 𝜅𝑞(x) = 𝑤𝑞𝜅s
+ ∥x−x𝑞∥ 𝜅d(x, x𝑞); it combines a spatial kernel 𝜅s,
+a kernel 𝜅d that compares the prior depths of x and x𝑞, and the reli-
+ability 𝑤𝑞of the match. A match therefore influences only nearby
+pixels of similar prior depth, so corrections do not leak across depth
+discontinuities. The prior weight 𝑤0 makes the correction fade to
+the scaled prior away from matches. The event confidence 𝜒𝑘(x)
+in Eq. (9) measures the relative influence of the events in this cor-
+rection and supplies the source-aware depth weights of Sec. A.5.
+We set 𝑤𝑞to the squared horizontal component of the unit normal
+of the matched edge, because a nearly horizontal edge constrains
+the horizontal disparity only weakly. A match is searched within
+max(6 px, 18%) of the disparity predicted by the scaled prior, and
+the three rounds use gates of 4, 2.5, and 1.5 px. The regions are
+the connected components, of at least 400 px, that are bounded
+by jumps of the prior above 6% and by flow discontinuities; they
+separate static from moving surfaces, and within each region an
+affine mapping of the prior is fitted to the event matches. The spa-
+tial kernel 𝜅s is a Gaussian with a standard deviation of 12 px, and
+𝜅d(x, x𝑞) = 1 if the prior inverse depths of x and x𝑞fall into the
+same or into adjacent bins of 5% width, and 0 otherwise. The dense
+correction of Eq. (8) does not use the region boundaries, because
+𝜅d already keeps corrections from crossing depth discontinuities.
+Photometric disparity on fast-moving surfaces. On fast-moving
+surfaces, the RGB edges are motion-blurred and P𝑘becomes unre-
+liable. There we estimate the disparity photometrically. Events that
+are warped into the RGB view with the correct disparity explain
+the blur, so the event-based double integral (EDI) [30] recovers a
+sharp image. We apply this test on tiles of 32 × 32 pixels, with a
+stride of 16, that are mostly moving, contain events, and have a blur
+length ∥w𝑘∥𝑇exp/𝑇𝑐of at least 3 px, where𝑇exp is the exposure time.
+For each such tile Γ, we search a small range around the current
+estimate 𝑑0 for the disparity that gives the sharpest reconstruction,
+𝑑Γ = arg min
+|𝑑−𝑑0| ≤Δ𝑑
+∇ˆ𝐼(𝑑)
+𝑘
+
+1,Γ
+∇ˆ𝐼(𝑑)
+𝑘
+
+2,Γ
+,
+(20)
+
+
+Yuan et al.
+where ˆ𝐼(𝑑)
+𝑘
+is the EDI reconstruction of frame 𝑘from the events
+displaced by 𝑑. The ratio of the 𝐿1 to the 𝐿2 norm of its gradients
+over the tile is small for a sharp image and does not depend on the
+image contrast. Each 𝑑Γ replaces the edge matches inside its tile
+and enters Eq. (8) in their place. EDI needs the exposure time of
+the RGB camera and the contrast threshold 𝐶of the event camera,
+and we estimate both from the data:𝑇exp maximizes the correlation
+between the signed event count in an exposure window centered at
+the frame time and the brightness change predicted from the flow,
+and 𝐶is the slope of this fit.
+Static background and sources of depth. Finally, since the rig is
+static, the static background triggers no events and cannot be cor-
+rected by them. We identify it as those regions of the local correction
+whose median flow magnitude is below 0.4 px per frame, and set
+its disparity to the temporal median of the per-frame estimates.
+The median replaces the current estimate only where the two dif-
+fer by less than 25%, so that an object that pauses keeps its own
+depth. Every pixel thus has one of three sources of depth: the static
+background, a moving surface that is constrained by events, with
+𝜒𝑘(x) ≥1
+2, or a moving surface that relies on the prior.
+A.5
+Persistent 3D Trajectories
+Query grid and occlusion boundaries. We track a dense grid of
+points through the RGB video with CoTracker3, adding new queries
+where tracks are lost, and lift each visible track point with the
+depth of its frame, discarding the points on occlusion boundaries.
+The query grid has a spacing of 1/128 of the image width, as in
+Stereo4D [20]. Every 10 frames, new queries are added in the grid
+cells that contain no visible track. A pixel is considered to lie on an
+occlusion boundary if the range of the depth in its 3 × 3 neighbor-
+hood exceeds 30% of its depth.
+The two terms adopted from Stereo4D.. In Eq. (10), L𝑖
+sta penalizes
+the spread of the positions of track 𝑖over time, L𝑖
+acc penalizes its
+acceleration along the ray, and 𝜇𝑖∈[0, 1], a soft indicator of a static
+track computed from its 2D motion, balances them. Both terms and
+𝜇𝑖follow Eqs. (1)–(3) of Stereo4D [20]. The acceleration is evaluated
+with time steps of 1, 3, and 5 frames, and 𝜇𝑖decreases as a sigmoid
+of the 90th percentile of the largest 2D displacement of the track
+within 16 frames, with the threshold of Stereo4D, 20 px at an image
+width of 512 px, scaled to our resolution. We deviate in two details:
+each term is normalized by the mean squared range of the track
+and by its number of summands, and the acceleration is evaluated
+only where all three frames are observed.
+Source-aware depth term. Stereo4D regularizes all offsets equally
+toward the measured depth, whereas our depth comes from sources
+of different reliability. As in Stereo4D, the regularizer acts on the
+inverse range, but we weight it by the source of each lifted point,
+Ldep =
+∑︁
+𝑖
+∑︁
+𝑘
+𝜔𝑖[𝑘]
+
+1
+∥X𝑖[𝑘]∥−
+1
+∥X0
+𝑖[𝑘]∥
+2
+,
+(21)
+𝜔𝑖[𝑘] =
+(
+𝜔bg
+on the static background,
+𝜔1−𝜒
+pri
+𝜔𝜒
+evt
+otherwise, with 𝜒= 𝜒𝑘(x𝑖[𝑘]),
+(22)
+with 𝜔evt > 𝜔bg > 𝜔pri. The measured depth is thus trusted most
+where it is constrained by events and least where it relies on the
+prior alone, and the geometric interpolation by the event confidence
+avoids a hard switch between the two.
+Shape term and its track pairs. We segment the moving objects
+with SAM 3 [4], prompted automatically by the moving tracks, and
+penalize changes in the 3D distance 𝐷𝑖𝑗[𝑘] = ∥X𝑖[𝑘] −X𝑗[𝑘]∥of
+track pairs on the same object,
+Lshp =
+∑︁
+(𝑖,𝑗)∈N
+∑︁
+𝑘
+𝜌𝜎
+ 𝐷𝑖𝑗[𝑘] −¯𝐷𝑖𝑗
+,
+(23)
+where N is the set of such pairs and ¯𝐷𝑖𝑗= med𝑘𝐷𝑖𝑗[𝑘] is the
+median distance of a pair over time. The median is recomputed
+from the current positions at every iteration, so the term penalizes
+only changes of a distance over time and not the distance itself. The
+Cauchy loss tolerates deviations from rigidity, such as articulated
+or deforming objects. The set N is built every 10 frames: each track
+on an object is paired with its 6 nearest neighbors in 3D and with
+4 randomly chosen tracks of the same object, and a pair is kept if
+both tracks are visible together in at least 5 frames. The random
+pairs link distant parts of an object, which nearest neighbors alone
+would leave unconstrained with respect to each other.
+Event-view term and its partner tracks. Each moving RGB track 𝑖
+receives a partner track y𝑖[𝑘] in the event camera: we project the
+lifted point into the event image at one frame and track it with
+CoTracker3 through count frames {𝐼𝐸,cnt
+𝑘
+} (Sec. A.1) centered at
+the RGB frame times. A partner track is initialized at the frame in
+which the 2D speed of its RGB track is closest to 6 px per frame,
+among the frames with a valid depth whose lifted point projects
+into the event image. At this speed, the point moves fast enough
+to trigger events and slowly enough for a sharp RGB frame and
+a reliable depth. Let ℎ𝑖[𝑘] be the distance between X𝑖[𝑘] and the
+viewing ray of y𝑖[𝑘], and ¯ℎ𝑖its mean over the track. We penalize
+its variation over time,
+Levt =
+∑︁
+𝑖
+∑︁
+𝑘∈K𝑖
+𝜌𝜎
+ℎ𝑖[𝑘] −¯ℎ𝑖
+𝑏
+
+,
+(24)
+where K𝑖contains the frames in which the partner lies within 2 px
+of the epipolar line of x𝑖[𝑘], and ¯ℎ𝑖is eliminated in closed form
+at every iteration. We ask for a constant rather than a zero dis-
+tance because the partner track is initialized with the current, still
+inaccurate depth and may therefore follow a neighboring surface
+point; a constant distance remains consistent with a correct tra-
+jectory, whereas depth errors that vary over time change ℎ𝑖[𝑘].
+The constancy is an approximation: if the partner follows a point
+at a distance Δ from the tracked one, a rotation of the surface by
+an angle 𝜃changes ℎ𝑖[𝑘] by about Δ𝜃. The epipolar gate and the
+Cauchy loss limit the influence of such observations. We minimize
+Eq. (10) jointly over all offsets with Gauss–Newton iterations.
+A.6
+Sub-Frame Trajectories
+The optimized trajectories are sampled at RGB frame times, while
+events constrain the motion between them (Fig. 2, top right). As
+a downstream application of the refined geometry, the following
+steps construct event tracks through both endpoint projections and
+recover the remaining range along each event ray; the resulting
+sub-frame trajectories are rendered as novel-view 4D slow motion,
+the application mentioned in Sec. 3.4.
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+Count frames and event tracks between two RGB frames. Between
+the RGB frames 𝑘and 𝑘+ 1, we render count frames 𝐼𝐸,cnt
+𝑘,𝑠
+at the
+sub-frame times 𝑡𝑘,𝑠= 𝑡𝑘+ (𝑠/𝑆)𝑇𝑐, 𝑠= 0, . . . ,𝑆. The upsampling
+factor 𝑆is adaptive: it is chosen for each interval such that the
+moving points advance by about one pixel per sample, up to 𝑆= 64.
+We project every moving point at both end frames into the event
+image, y𝑖[𝑘, 0] = 𝜋𝑒(R X𝑖[𝑘] +t) and y𝑖[𝑘,𝑆] = 𝜋𝑒(R X𝑖[𝑘+1] +t),
+and track it with CoTracker3 through the count frames {𝐼𝐸,cnt
+𝑘,𝑠
+}𝑆
+𝑠=0,
+forward from the first projection and backward from the second.
+We blend the two tracks linearly, with the weights 1 −𝑠/𝑆and
+𝑠/𝑆, so that the resulting event track y𝑖[𝑘,𝑠] passes through both
+projections. The window of 𝐼𝐸,cnt
+𝑘,𝑠
+spans twice the spacing of the
+samples, clipped to the range of 1 to 10 ms, so the windows of
+consecutive samples overlap by about half. A point has a valid
+event track if its forward and its backward track each end within
+2 px of the opposite projection.
+Range along the event rays. Each y𝑖[𝑘,𝑠] defines a viewing ray of
+the event camera, with origin at the event-camera center c𝑒= −R⊤t
+and unit direction g𝑖[𝑘,𝑠] in RGB-camera coordinates, so that
+X𝑖[𝑘,𝑠] = c𝑒+ 𝜆𝑖[𝑠] g𝑖[𝑘,𝑠].
+(25)
+The events thus determine the rays, i.e., they measure the motion
+orthogonal to the viewing direction directly, whereas the range
+𝜆𝑖[𝑠] cannot be observed from a single view. We resolve it with the
+same shape prior as above: each point should keep its distances to
+the neighboring points on the same object. We recover the unknown
+ranges by minimizing
+Lsub =
+∑︁
+(𝑖,𝑗)∈N
+𝑆−1
+∑︁
+𝑠=1
+𝜌𝜎
+ ∥X𝑖[𝑘,𝑠] −X𝑗[𝑘,𝑠]∥−𝐷𝑖𝑗[𝑘,𝑠]
++ 𝛾
+∑︁
+𝑖
+𝑆−1
+∑︁
+𝑠=1
+¥𝜆𝑖[𝑠]2,
+(26)
+with the end ranges 𝜆𝑖[0] and 𝜆𝑖[𝑆] fixed by X𝑖[𝑘] and X𝑖[𝑘+ 1].
+Here 𝜌𝜎is the Cauchy loss, 𝐷𝑖𝑗[𝑘,𝑠] interpolates linearly between
+the distances 𝐷𝑖𝑗[𝑘] and 𝐷𝑖𝑗[𝑘+1] measured at the two RGB frames,
+and ¥𝜆𝑖[𝑠] = 𝑆2 𝜆𝑖[𝑠−1] −2𝜆𝑖[𝑠] + 𝜆𝑖[𝑠+ 1] is the acceleration
+along the ray with time measured in frame periods, so that the
+weight 𝛾does not depend on 𝑆. The weight is small, 𝛾= 10−4 for
+lengths in meters: an acceleration of 0.1 m per squared frame period
+costs as much as a distance error of 1 mm, so the second term only
+decides what the shape term leaves open.
+Points without a valid event track. A point without a valid event
+track takes the deviation from the straight segment between X𝑖[𝑘]
+and X𝑖[𝑘+1] of up to 8 validly tracked neighbors on the same object
+within 5 cm, averaged with inverse-distance weights; without such
+neighbors, it follows the straight segment. Each point keeps the
+color of the RGB frame at which it was queried, and rendering the
+points at the instants 𝑡𝑘,𝑠from novel viewpoints yields 4D slow
+motion.
+B
+Implementation Details and Parameters
+Implementation details. All learned components are used with
+their public weights and are kept frozen; the parameter values are
+the same for all synthetic and real recordings. For the RGB camera,
+we use two radial distortion coefficients and iteratively remove
+views with large reprojection errors. Polarity frames use windows
+of 𝑊= 15 ms that start every 𝑇𝑒= 1/90 s, and count frames accu-
+mulate 10 ms at the RGB frame times. In the pre-alignment, the
+event queries form a grid with 𝐺= 10, placed at the frames 0, 𝑁/4,
+𝑁/2, and 3𝑁/4 of the 𝑁polarity frames. We estimate the initial
+fundamental matrix with a RANSAC threshold of 3 px and optimize
+Eq. (16) for 800 Adam iterations with a cosine learning-rate sched-
+ule, 𝜆cov = 10, and 𝜂= 0.15. New pairs are seeded when fewer than
+𝑀min = 4 pairs are visible, with an epipolar threshold of 𝜃epi = 3 px.
+In the calibration, we discard RGB frames with a PnP reprojection
+RMS above 1.5 px and use every second remaining frame, up to 160
+frames, with every fifth frame held out for validation. The event-
+to-line residuals use Δ𝜏= 2 ms and at most 𝑁max = 1500 events
+per frame. The three stages use Cauchy scales 𝜎𝑠of 3, 1.5, and 1 px,
+rejection thresholds 𝜃𝑟of 10, 5, and 3 px, and 4, 3, and 3 ICP rounds,
+with 𝛽= 0.3. The depth module uses Δ𝐿= 2.5 ms and 𝜃𝐿= 0.12; its
+remaining parameters and those of the trajectory optimization are
+listed in Tab. 7. All experiments are run on a single NVIDIA A100
+GPU.
+Tables 6 and 7 list all parameters of EvSync4D; the same values
+are used for all synthetic and real recordings.
+C
+Experimental Details
+This section gives the details of the experiments that Sec. 4 summa-
+rizes.
+Synthetic data. We render synthetic recordings in Blender and
+simulate noise-free events from the rendered frames with an ESIM-
+style simulator [31]. The RGB camera records 1920×1080 frames at
+60 fps, and the event camera has a resolution of 640×512. Both cam-
+eras follow an ideal pinhole model without distortion, and a checker-
+board with 7 × 5 inner corners and 18 cm squares is moved in front
+of them at a distance of about 3 m. Starting from a default configu-
+ration with a 20 cm baseline, parallel optical axes, and no temporal
+offset, we vary one factor at a time. For the temporal misalignment,
+we shift the event recording by Δ𝑡∈{−0.637, +0.283, +0.912} s
+relative to the RGB recording, with the sign convention of Eq. (1).
+We further use baselines of 5, 20, and 50 cm and rotate the event
+camera toward the RGB camera by 5◦, 10◦, and 20◦. For the com-
+parison with EF-Calib [42] (Tab. 3), we render the recordings with
+the offsets Δ𝑡∈{−0.037, +0.013, +0.044} s a second time with its
+circle pattern on the same board, so that both patterns follow the
+same trajectory. Every recording provides the ground-truth camera
+parameters, temporal offset, per-frame depth of both views, and
+object poses.
+Real data. We pair an event camera (LUCID Triton2 EVS
+TRT003S-EC with a Sony IMX637 sensor, 640 × 512 pixels) with
+a Nikon COOLPIX P1100, which records 1920 × 1080 video at
+59.94 fps with a rolling shutter and auto-exposure, at two baselines
+of approximately 10 and 25 cm. The cameras are mounted on
+a rigid rig without a shared trigger. In each setting, the event
+camera records for 9.6 s within an RGB video of 24–26 s, so the
+recording offset amounts to several seconds. The calibration target
+is a hand-held checkerboard with 9 × 9 inner corners and a square
+
+
+Yuan et al.
+Table 6: Parameters of EvSync4D: event frames, temporal pre-alignment, and calibration.
+Stage
+Parameter
+Symbol
+Value
+Event frames
+Window of a polarity frame
+𝑊
+15 ms
+Period of the polarity frames
+𝑇𝑒
+1/90 s
+Window of a count frame (centered)
+–
+10 ms at the RGB frame times; see Tab. 7 between frames
+Pre-alignment
+RGB queries
+–
+board corners of the middle frame with a detection
+(Sec. 3.2)
+Event query grid; frames
+𝐺
+10 × 10; frames 0, 𝑁/4, 𝑁/2, 3𝑁/4
+Visibility threshold
+–
+0.5
+Lag search range; minimum overlap
+Λ
+ℓ𝑇𝑐∈[−5 s, 𝐿𝑐−𝐿𝑒+ 1 s]; 𝑁ℓ≥max(8, 𝑛/4)
+Frame pairs for matching
+–
+every 0.1 s; lags ℓ(0) + {−6, −3, 0, 3, 6}
+Board crop
+–
+enlarged by 25%, at most 800 px
+Homography RANSAC threshold
+–
+3 px
+Match spacing; maximum; minimum number
+–
+4 px; 120; 8
+Validated frame pairs; temporal spacing
+–
+3; at least 0.5 s
+Acceptance: inlier ratio of F; co-visible pairs
+–
+≥0.2; ≥4 in ≥5% of the frames
+RANSAC threshold for the initial F
+–
+3 px
+Adam iterations; schedule; learning rate
+–
+800; cosine; 10−2 for ℓ, 10−6 for F
+Coverage weight; minimum coverage
+𝜆cov, 𝜂
+10; 0.15
+Re-seeding threshold; epipolar gate
+𝑀min, 𝜃epi
+4; 3 px
+Calibration
+PnP reprojection RMS for a valid frame
+–
+≤1.5 px
+(Sec. 3.3)
+Frame stride; maximum; validation split
+–
+2; 160; every fifth frame
+On-board margin; homography RANSAC
+–
+half a square; 4 px
+Minimum pairs per frame; minimum frames
+–
+6; 3
+Rotation outlier threshold
+–
+3◦or 3× the median deviation, whichever is larger
+Cauchy scale of the initial refinement
+–
+2 px
+Half-width of the raw-event window
+Δ𝜏
+2 ms
+Window for the board region; hot-pixel factor
+–
+10 ms; 20 times the median count
+Events per frame: minimum; maximum
+–, 𝑁max
+150; 1500
+Junction exclusion radius
+–
+0.08𝑎
+Cauchy scales of the three stages
+𝜎𝑠
+3, 1.5, 1 px
+Rejection thresholds of the three stages
+𝜃𝑟
+10, 5, 3 px
+ICP rounds of the three stages
+–
+4, 3, 3
+Weight of the correspondence term
+𝛽
+0.3 (first stage only)
+Residual offset: initial value; bound
+𝜀
++𝑇𝑐/2; |𝜀| ≤𝑇𝑐
+size of 3.1 cm. For the evaluation of the event-guided depth, we ad-
+ditionally record a hand-held checkerboard with an Intel RealSense
+D457 depth camera registered to the RGB camera, whose depth
+serves as the ground truth.
+Baselines. For the intrinsic calibration of the event camera, we
+compare with E2Calib [28] and Corner2Tag [34]. E2Calib recon-
+structs grayscale images from the events with E2VID [32] and
+calibrates on the reconstructed images, whereas Corner2Tag de-
+tects the checkerboard corners in images of accumulated events.
+Since the code of Corner2Tag was not publicly available at the
+time of writing, we reimplemented it following the paper; Sec. F
+shows the corner detections of our reimplementation. Its results
+may therefore differ from those of the original implementation,
+and its errors in Tab. 1 are higher than those in its original pa-
+per; we will update them once the official code is released. For the
+spatiotemporal calibration of the pair, we compare with E2Calib
+and EF-Calib [42]. E2Calib calibrates the stereo pair on the recon-
+structed images and assumes synchronized recordings, whereas
+EF-Calib jointly estimates the intrinsics, the extrinsics, and the tem-
+poral offset with a dedicated pattern recognized in the event stream.
+Since E2Calib assumes synchronized recordings, we provide it with
+the offset Δ𝑡pre from our temporal pre-alignment (Sec. 3.2) on the
+temporally misaligned recordings and reconstruct its images at the
+correspondingly shifted RGB frame times.
+Metrics on synthetic data. We report errors with respect to the
+ground truth. For the intrinsics, these are the relative focal-length
+error 𝑒𝑓(in %, averaged over 𝑓𝑥and 𝑓𝑦), the principal-point error
+𝑒𝑐= ∥ˆc −c∥2 (in pixels), and the projection error 𝑒𝜋, i.e., the mean
+pixel distance between the projections of a regular grid of viewing
+rays that covers the field of view, with a spacing of 20 px, under
+the estimated and the ground-truth camera model. The projection
+error summarizes the joint effect of intrinsics and distortion, whose
+individual coefficients are strongly correlated. For the extrinsics,
+we report the geodesic rotation error 𝑒𝑅(in degrees), the translation
+error 𝑒𝑡= ∥ˆt −t∥2, and the baseline-length error 𝑒𝑏=
+∥ˆt∥−∥t∥
+
+(in mm); for the temporal offset, the absolute error 𝑒Δ𝑡= |Δ𝑡★−Δ𝑡|
+(in ms).
+Protocol on real data. On real data, where the ground truth is
+unavailable, we repeat the calibration on 40 random subsets of each
+recording. The temporal pre-alignment, the RGB intrinsics, and
+the board poses are computed once from the full recording; each
+trial then draws 24 frames at random from the frames in which all
+compared methods obtain a valid observation, and every method is
+calibrated on the same frames. We report the mean and the standard
+deviation of the estimated parameters. Since the same event camera
+is used in all settings, its intrinsics should agree across trials and
+settings. We also report the estimated baseline ∥ˆt∥.
+Depth metrics. For depth, we report the root-mean-square error
+(RMSE) and the mean absolute error (MAE), both in metres, and
+the absolute relative error (AbsRel), i.e., the mean of |𝑍−𝑍∗|/𝑍∗,
+where 𝑍and 𝑍∗are the estimated and the ground-truth depth. The
+errors are computed on the moving regions, over the pixels where
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+Table 7: Parameters of EvSync4D, continued: depth and 4D reconstruction (Sec. 3.4).
+Stage
+Parameter
+Symbol
+Value
+Depth
+Half-width of the event window
+Δ𝐿
+2.5 ms
+Threshold on the brightness change
+𝜃𝐿
+0.12
+Chunk length; overlap
+–
+24 frames; 8 frames
+Scale candidates per chunk; smoothness
+–, 𝜎𝛼
+up to 4; 0.07
+Search range of a match
+–
+max(6 px, 18%) of the predicted disparity
+Gates of the three rounds
+–
+4, 2.5, 1.5 px
+Regions: prior jump; minimum size
+–
+6%; 400 px
+Spatial kernel; depth bins
+𝜅s, 𝜅d
+Gaussian, 12 px; 5%
+Prior weight
+𝑤0
+0.5
+EDI tiles: size; stride; minimum blur
+Γ
+32 × 32 px; 16 px; 3 px
+EDI search range
+Δ𝑑
+6 px
+Exposure time; contrast threshold
+𝑇exp, 𝐶
+estimated from the data, once per recording
+Static background: median flow of a region
+–
+below 0.4 px per frame
+Background median accepted
+–
+within 25% of the current estimate
+Event-constrained pixel
+𝜒𝑘
+≥0.5
+Trajectories
+Query grid spacing; re-query interval
+–
+1/128 of the image width; 10 frames
+Occlusion boundary
+–
+depth range in the 3 × 3 neighborhood above 30%
+Time steps of the acceleration term
+–
+1, 3, 5 frames
+Static indicator
+𝜇𝑖
+sigmoid of the 90th percentile of the largest 2D displacement
+within 16 frames; threshold 20 px at a width of 512 px
+Source weights
+𝜔evt,𝜔bg,𝜔pri
+20, 1, 0.1; 𝜔evt = 5 for tracks on a segmented object
+Term weights
+𝜆dep, 𝜆shp, 𝜆evt
+1, 20, 20
+Track pairs: nearest; random; interval; co-visible
+N
+6; 4; 10 frames; at least 5 frames
+Partner track: initial speed; epipolar gate
+–
+closest to 6 px per frame; 2 px
+Scales of the Cauchy losses
+𝜎
+2 cm (shape); 1.5 px of disparity (event view)
+Sub-frame
+Upsampling factor
+𝑆
+about 1 px of motion per sample, at most 64
+Window of a count frame (centered)
+–
+twice the sample spacing, clipped to 1–10 ms
+Blending of forward and backward track
+–
+linear, 1 −𝑠/𝑆and 𝑠/𝑆
+Valid event track
+–
+both tracks end within 2 px of the opposite projection
+Acceleration weight
+𝛾
+10−4 (lengths in m, time in frame periods)
+Fallback: neighbors; radius
+–
+up to 8; 5 cm
+the ground truth and all compared depth maps are valid, without
+rescaling any prediction to the ground truth.
+Event warping in the qualitative comparison. In Fig. 3, each event
+is back-projected to its viewing ray, intersected with the board
+plane given by the RGB pose at the time of the event, and projected
+into the RGB frame; only the events on the board are shown. As
+E2Calib does not estimate the temporal offset, its events are warped
+with the offset of our temporal pre-alignment.
+Spread of the focal length on real data. In Tab. 2, the focal length
+of EvSync4D varies more between trials than that of E2Calib. This
+larger spread stems from the small number of frames per trial. With
+24 frames, the depth of the board varies by less than 0.25 m, so a
+longer focal length and a more distant camera produce almost the
+same image of the board, and the focal length becomes the least
+constrained parameter. Since the event-to-line residual is periodic in
+the grid, the objective is non-convex, and with so few frames a trial
+can settle in a local minimum along this direction. The parameters
+that do not lie on it remain stable: the principal point varies by
+1.1–5.3 px and the estimated baseline by 0.5–1.2 cm, against 8.4–
+9.8 px and 1.4–2.1 cm for E2Calib. With the full recording, the board
+covers a wider range of depths and orientations and several times
+as many events constrain the solution, so the optimization reaches
+the correct minimum; this is the setting of Tab. 1, where the focal
+length is within 0.13% of the ground truth.
+D
+Full Calibration Results
+The main text reports the intrinsic calibration on synthetic data
+as errors with respect to the ground truth (Tab. 1). Tab. 8 lists
+the estimated parameters of every case, from which these errors
+are computed. For the real data, Tab. 9 extends the statistics over
+repeated trials (Tab. 2) by the distortion coefficients. Table 10 lists
+the raw estimates behind Tab. 3.
+E
+Block Diagrams of the Pipeline
+Figure 2 gives an overview of EvSync4D; this section adds one
+concept diagram for each of its three stages. Fig. 5, 7 and 8 introduce
+concept illustrations of Sec. 3.2, Sec. 3.3 and Sec. 3.4 respectively.
+Each diagram has three panels that follow the steps of its stage in
+the order of Sec. 3, from the inputs of the stage to its output. Sec. A
+gives the full description of every step.
+F
+Corner2Tag Reimplementation
+Reimplementation of Corner2Tag. As no official implementation
+of Corner2Tag was publicly available at the time of writing, we
+reimplemented the detector following the description in Ryu et
+al. [34]. A paper cannot specify every implementation detail, so
+for the steps below we adopted the following settings. (1) Motion
+compensation: events are warped to the midpoint of each time
+window, and the motion parameters are estimated by maximizing
+the variance of the unsigned image of warped events (IWE), using
+a coarse grid search followed by Powell optimization. (2) Candidate
+corner patches: the polarity pattern is evaluated on concentric rings
+
+
+Yuan et al.
+Table 8: Event-camera calibration on synthetic data: estimated parameters (single run per case). Misaligned: temporal offset Δ𝑡
+between the two recordings. Baseline: distance between the two cameras. Rotation: rotation of the event camera toward the
+RGB camera. Unless varied, the recordings use a 20 cm baseline, parallel cameras, and no temporal offset. Within each case,
+dark and light blue mark the best and the second-best result, ranked by the absolute error with respect to the ground truth; ties
+share a rank.
+Setting
+Case
+Method
+Intrinsic Parameters
+Distortion Coefficients
+𝑓𝑥
+𝑓𝑦
+𝑐𝑥
+𝑐𝑦
+𝑘1 (×10−1)
+𝑘2 (×10−1)
+𝑝1 (×10−3)
+𝑝2 (×10−3)
+Ground truth
+620.00
+620.00
+320.00
+256.00
+0.00
+0.00
+0.00
+0.00
+Misaligned
+Δ𝑡= −0.637 s
+E2Calib [28]
+618.91
+618.85
+315.65
+256.45
+−0.24
+2.10
+0.79
+−2.73
+Corner2Tag [34]
+619.57
+619.59
+338.26
+273.67
+−0.96
+3.11
+7.23
+6.85
+EvSync4D (ours)
+619.75
+619.81
+319.83
+255.74
+−0.09
+1.32
+−0.05
+0.01
+Δ𝑡= +0.283 s
+E2Calib [28]
+618.61
+618.61
+315.39
+256.27
+−0.27
+2.67
+0.82
+−2.94
+Corner2Tag [34]
+613.43
+611.52
+338.65
+252.38
+1.48
+−11.63
+−0.03
+11.76
+EvSync4D (ours)
+619.41
+619.44
+319.61
+256.18
+−0.11
+1.50
+−0.07
+0.00
+Δ𝑡= +0.912 s
+E2Calib [28]
+619.23
+619.23
+315.93
+256.72
+−0.34
+3.21
+0.80
+−2.67
+Corner2Tag [34]
+618.58
+620.90
+318.96
+255.58
+0.72
+−10.88
+−2.03
+1.05
+EvSync4D (ours)
+619.87
+619.88
+319.26
+255.67
+−0.04
+0.99
+−0.08
+0.04
+Baseline
+5 cm
+E2Calib [28]
+618.41
+618.31
+315.99
+257.10
+−0.29
+2.82
+1.09
+−2.58
+Corner2Tag [34]
+632.34
+631.53
+321.91
+247.24
+0.34
+−6.48
+−2.52
+2.74
+EvSync4D (ours)
+619.48
+619.47
+319.69
+255.62
+0.00
+0.58
+−0.02
+0.02
+20 cm
+E2Calib [28]
+618.88
+618.88
+317.07
+257.52
+−0.25
+1.97
+1.16
+−2.15
+Corner2Tag [34]
+635.09
+634.76
+315.71
+266.37
+0.78
+−5.37
+5.16
+−0.21
+EvSync4D (ours)
+619.17
+619.25
+319.44
+255.84
+0.01
+0.15
+−0.09
+0.02
+50 cm
+E2Calib [28]
+617.62
+617.79
+316.38
+256.79
+−0.24
+1.16
+0.86
+−3.49
+Corner2Tag [34]
+614.14
+614.36
+325.17
+253.77
+0.19
+−1.70
+−0.05
+1.86
+EvSync4D (ours)
+619.63
+619.66
+319.34
+256.03
+0.08
+−0.40
+−0.15
+0.05
+Rotation
+5◦
+E2Calib [28]
+617.62
+617.38
+316.16
+257.06
+0.02
+−1.22
+1.01
+−2.14
+Corner2Tag [34]
+635.33
+636.96
+343.69
+265.41
+2.05
+−26.45
+9.60
+16.32
+EvSync4D (ours)
+619.39
+619.40
+320.15
+254.75
+0.02
+0.27
+0.06
+0.01
+10◦
+E2Calib [28]
+619.59
+619.27
+316.47
+256.83
+0.08
+−0.64
+0.88
+−1.88
+Corner2Tag [34]
+575.28
+576.64
+348.34
+270.54
+0.26
+0.79
+8.35
+5.77
+EvSync4D (ours)
+619.84
+619.95
+320.04
+254.53
+−0.01
+0.16
+0.11
+−0.03
+20◦
+E2Calib [28]
+618.83
+618.80
+318.59
+256.69
+−0.14
+0.20
+0.58
+1.08
+Corner2Tag [34]
+595.29
+599.46
+328.67
+264.80
+−1.27
+1.25
+3.21
+20.61
+EvSync4D (ours)
+620.91
+620.52
+321.55
+255.55
+0.00
+0.11
+0.15
+−0.02
+Table 9: Event-camera calibration on real data: all estimated parameters.
+RGB Camera
+Baseline
+Method
+Intrinsic Parameters
+Distortion Coefficients
+Est. Baseline (cm)
+𝑓𝑥
+𝑓𝑦
+𝑐𝑥
+𝑐𝑦
+𝑘1 (×10−1)
+𝑘2 (×10−1)
+𝑝1 (×10−3)
+𝑝2 (×10−3)
+Nikon
+≈10 cm
+E2Calib [28]
+1228.60 ± 8.41
+1228.28 ± 8.71
+338.38 ± 9.76
+249.74 ± 6.63
+−2.64 ± 0.28
+−2.19 ± 2.65
+1.37 ± 0.80
+−0.76 ± 1.74
+15.47 ± 1.36
+EvSync4D (ours)
+1231.47 ± 15.38
+1229.94 ± 14.66
+322.07 ± 1.09
+252.53 ± 2.70
+−3.32 ± 2.40
+1.21 ± 75.55
+0.24 ± 0.24
+−0.18 ± 0.10
+12.08 ± 0.51
+≈25 cm
+E2Calib [28]
+1255.49 ± 11.21
+1252.46 ± 10.88
+337.00 ± 8.36
+246.40 ± 10.78
+−2.94 ± 0.29
+5.10 ± 2.66
+1.26 ± 0.83
+0.33 ± 2.02
+32.31 ± 2.13
+EvSync4D (ours)
+1196.91 ± 51.07
+1190.28 ± 62.76
+319.63 ± 5.26
+254.99 ± 4.66
+−4.19 ± 2.67
+0.55 ± 79.74
+0.13 ± 0.35
+0.10 ± 0.15
+26.39 ± 1.17
+with radii of 3, 6, and 9 pixels, and a candidate is kept if the response
+is consistent at two or more radii. (3) Corner initialization: seeds
+are selected as local intensity maxima within a two-pixel-wide
+band along each patch boundary; when the propagation yields four
+clusters at more than one step, the last such step is used to fit the two
+lines whose intersection gives the initial corner. These settings are
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+Table 10: Raw temporal offsets and extrinsics for synthetic Event–RGB co-calibration. The test cases correspond to Tab. 3.
+Ground truth, E2Calib, and EvSync4D use RGB-to-event transforms with axis–angle rotation vectors. EF-Calib reports event-to-
+RGB transforms with roll, pitch, and yaw angles, for which the ground-truth translation is (200, 0, 0) mm. The baseline is the
+Euclidean norm of the translation.
+GT offset (s)
+Method
+Est. offset (s)
+Rotation (◦)
+Translation (mm)
+Baseline (mm)
+−0.037
+GT
+−0.037000
+(0, 0, 0)
+(−200.00, 0, 0)
+200.00
+E2Calib [28]
+−0.034749
+(0.067050, 0.361096, −0.000079)
+(−200.433455, 0.583424, −3.601533)
+200.47
+EF-Calib [42]
+−0.040765
+(−0.078, 0.357, 0.023)
+(184.133, −2.289, −8.367)
+184.34
+EvSync4D (ours)
+−0.037381
+(0.084243, −0.000226, −0.002263)
+(−200.620062, 0.829911, −0.563403)
+200.62
++0.013
+GT
++0.013000
+(0, 0, 0)
+(−200.00, 0, 0)
+200.00
+E2Calib [28]
++0.018580
+(0.151766, 0.376056, −0.001981)
+(−200.360070, 1.669508, −7.318758)
+200.50
+EF-Calib [42]
++0.013503
+(0.102, −0.242, −0.004)
+(211.869, 3.510, 5.722)
+211.98
+EvSync4D (ours)
++0.012614
+(0.049270, −0.011871, −0.003840)
+(−200.432612, 0.497137, −1.760109)
+200.44
++0.044
+GT
++0.044000
+(0, 0, 0)
+(−200.00, 0, 0)
+200.00
+E2Calib [28]
++0.051916
+(0.145814, 0.314105, −0.005377)
+(−200.287898, 2.580962, −1.820540)
+200.31
+EF-Calib [42]
++0.041771
+(0.181, −0.443, 0.001)
+(219.702, 6.659, −5.120)
+219.86
+EvSync4D (ours)
++0.043588
+(0.063676, −0.014580, −0.003566)
+(−200.576336, 0.139390, −1.188835)
+200.58
+our own and may differ from those of the original implementation,
+so all Corner2Tag results in this paper should be read as results
+of our reimplementation rather than of the authors’ original code.
+Fig. 9 shows the corners detected by our reimplementation on a
+synthetic checkerboard sequence and on the E2Calib Prophesee
+Gen3 sequence.
+G
+Additional Results
+This section shows the results that Sec. 4.4 refers to: dynamic 3D
+reconstructions on real and synthetic scenes (Fig. 10) and the sub-
+frame motion that underlies the 4D slow motion (Figs. 11 and 12).
+The supplementary package also contains the corresponding videos.
+
+
+Yuan et al.
+Figure 9: Corner2Tag reproduction results. From Prophesee[28] and one of our synthetic scene.
+Figure 10: Dynamic 3D reconstruction on real and synthetic scenes. For each scene, from left to right: an RGB frame and the
+events around it, the reconstructed geometry of one instant rendered from two novel viewpoints, the reconstructions of several
+instants accumulated in one view, and the 3D trajectories of tracked points.
+
+
+No Trigger, No Clock:
+Calibrating Event–RGB Cameras for Dynamic 3D Geometry
+Figure 11: Motion between keyframes on the synthetic scenes. Circles mark the RGB keyframes; all curves pass through the
+same keyframe reconstructions and differ only in between. (a) Image height of the beach-ball centre while the ball bounces
+between two keyframes that are 11 frames (183 ms) apart. (b) Image-plane orientation of the hammer while it is raised, strikes
+(60 ms), and rebounds; the impact falls between two keyframes that are 5 frames (83 ms) apart. Linear and cubic interpolation
+of the keyframes cut through the bounce and start the strike too early, and cubic interpolation overshoots after the impact.
+The event-driven trajectory (ours) follows the ground truth.
+Figure 12: Sub-frame reconstruction of fast motion on real data. A fast-moving arm is blurred in the RGB frames between
+the keyframes in which it is sharp (left). We reconstruct the geometry at the sharp keyframes and carry it to the instants in
+between with the events (middle), and compare with the reconstruction obtained from the blurred frame itself (right).

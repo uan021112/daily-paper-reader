@@ -1,0 +1,2475 @@
+GTR-Mesh: Geometry-Texture-Ready Mesh Reconstruction
+from Multiview Images
+David Berger*
+Simon Niedermayr*
+R¨udiger Westermann
+Technical University of Munich
+Abstract
+We present GTR-Mesh, a fully differentiable pipeline that
+directly reconstructs watertight, adaptive, textured triangle
+meshes of unbounded scenes from multiview images. We
+tetrahedralize a point-based SDF representation and em-
+ploy multiple implicit surfaces to induce non-local gradient
+flow for shape and appearance optimization. Surfaces are
+rendered with a novel differentiable triangle rasterizer with
+analytic anti-aliasing and progressively collapsed into a
+single opaque, watertight surface free of self-intersections.
+Gradient-driven refinement of the point cloud adds geome-
+try only where the scene demands it. Appearance is mod-
+eled by a volumetric multi-resolution hash grid, which de-
+couples view-independent color details from geometric res-
+olution. After optimization, the hash grid is baked into a 2D
+texture atlas, yielding textured meshes in a shared-vertex
+representation.
+GTR-Mesh represents scenes with up to
+3.7× fewer vertices than other watertight mesh reconstruc-
+tion methods while achieving higher quality and rendering
+speed in novel view synthesis.
+1. Introduction
+Novel view synthesis (NVS) has progressed rapidly with
+the move from implicit volumetric representations such as
+NeRF [33] and Instant-NGP [34] to explicit, primitive-
+based ones such as 3D Gaussian Splatting (3DGS) [26].
+However, these representations model the radiance field of
+a scene but do not describe its geometry. Textured meshes,
+in contrast, are directly usable in applications that require
+well-defined surfaces, such as physics simulation and colli-
+sion detection, and they can be efficiently edited, animated,
+and rendered with industry-standard tools such as game en-
+gines and 3D modeling software. Because neighboring tri-
+angles share vertices and fine appearance detail is stored in
+textures rather than additional geometry, meshes are also
+compact, and hardware rasterization renders them at high
+frame rates on a wide range of devices.
+*Both authors contributed equally to the paper.
+LPIPS
+GTR
+0.216
+3DGS 0.214
+FPS
+GTR
+223
+3DGS
+32
+Figure 1. GTR-Mesh collapses multiple semi-transparent SDF
+shells into a watertight and textured triangle mesh. It achieves
+higher quality in novel view synthesis with fewer vertices than
+other watertight mesh methods, and directly produces a textured
+shared-vertex mesh. Frame rates measured on a MacBook Air M3.
+Several recent methods therefore reconstruct meshes
+with different optimization strategies.
+Triangle Splat-
+ting [20] optimizes freely floating triangles and produces
+a self-intersecting triangle soup. Both MeshSplatting by
+Held et al. [19] and the similarly named Mesh Splatting by
+Zhang et al. [61] optimize a connected mesh, but the ex-
+ported meshes can still contain non-manifold structures and
+self-intersections. MILo [16] and Blobs to Spokes [13] ex-
+tract watertight meshes from 3D Gaussians, but the Gaus-
+sians remain the primitive that is rendered and supervised
+during training, and the mesh only serves as a geometric
+constraint or as the extraction target. All of these meth-
+ods store appearance in the geometry itself, either as per-
+vertex attributes or in the primitives from which the mesh
+is derived. To reproduce fine texture detail, they need many
+1
+arXiv:2611.37259v1  [cs.CV]  27 Nov 2026
+
+
+Blobs to Spokes
+GTR-Mesh
+Appearance
+Blobs to Spokes
+GTR-Mesh
+Geometry
+Figure 2.
+Meshes reconstructed from stump with Blobs to
+Spokes [13] and GTR-Mesh.
+small triangles, leading to high vertex counts.
+To our knowledge, no existing method optimizes a tex-
+tured, geometry-adaptive manifold mesh end-to-end with
+a photometric loss on large unbounded scenes. We close
+this gap with GTR-Mesh. GTR-Mesh iteratively extracts
+several semi-transparent isosurfaces—called shells—from a
+trainable tetrahedral SDF mesh. Instead of deferred render-
+ing at 3× supersampled resolution with a non-differentiable
+rasterizer [8], we introduce a differentiable triangle raster-
+izer with analytic anti-aliasing that is 2.8× faster and needs
+3.3× less memory than depth peeling with nvdiffrast [28].
+Because several shells surround the current surface, each
+pixel receives gradients from many tetrahedra along its ray.
+The surface can therefore move towards target geometry
+within the region covered by the shells, and even change its
+topology, instead of being dragged there vertex by vertex.
+During training, the shells’ opacity is gradually sharpened
+until they collapse into a single opaque surface.
+Appearance is stored in a multi-resolution hash grid [34]
+that is queried at the rasterized fragment positions and fi-
+nally baked into a 2D texture. Gradient-driven refinement
+adds new points adaptively where the current geometry is
+too coarse. The result is a watertight, geometry-adaptive,
+textured mesh with shared vertices that can be rendered by
+standard graphics pipelines. GTR-Mesh matches 3DGS in
+LPIPS and outperforms all previous mesh-based methods,
+while using fewer vertices than other watertight methods
+(Tab. 1, Fig. 2). Our specific contributions are:
+• Shell-sampled SDF optimization. A differentiable, end-
+to-end formulation that bridges volume rendering and tri-
+angle rasterization, yielding render-ready meshes for un-
+bounded scenes under a single photometric loss.
+• Anti-aliasing gradient rasterizer.
+An efficient differ-
+entiable triangle rasterizer with fragment sorting, alpha
+compositing, and analytic subpixel anti-aliasing.
+2. Related work
+2.1. Radiance fields
+NeRF [33] represents scenes as continuous fields of den-
+sity and color, but rendering requires hundreds of samples
+per ray. 3DGS [26] replaces this with millions of explicit
+anisotropic Gaussians that are rasterized and alpha-blended,
+and follow-up work has further improved its training and
+rendering speed [17, 18, 25, 37, 43]. Still, these represen-
+tations rely on blending many semi-transparent primitives
+per pixel and lack the surface connectivity that graphics
+pipelines and downstream applications expect.
+2.2. Surface reconstruction with Gaussian splatting
+Many methods extract meshes from Gaussian representa-
+tions. They align the Gaussians with the surface [15, 21],
+improve the rendered geometry and its supervision [9, 41,
+59], or extract level sets of an opacity field [58]. MILo [16]
+integrates a Delaunay-based mesh extraction into the train-
+ing loop. Blobs to Spokes [13] derives a closed-form oc-
+cupancy field from oriented Gaussians to extract watertight
+meshes of complete scenes. In all of these methods, how-
+ever, the Gaussians remain the primitive that is rendered and
+supervised. The mesh is derived from them, and its appear-
+ance is limited to per-vertex colors.
+2.3. Mesh-based scene representations
+NeuS [53] and VolSDF [55] optimize an implicit SDF that is
+converted into a mesh after training, which introduces dis-
+cretization artifacts and lowers rendering quality. MobileN-
+eRF [10], BakedSDF [56], NeRF2Mesh [50], LTM [11],
+and Binary Opacity Grids [42] bake radiance fields into
+meshes for real-time rendering, but the mesh is still de-
+rived from a volumetric representation. NVDiffRec [35]
+optimizes a mesh directly with differentiable rasterization,
+but requires foreground masks and does not scale to large
+scenes.
+Triangle Splatting [20] and its extensions [24, 51] opti-
+mize triangle primitives directly, but produce unconnected
+triangle soups. MeshSplatting [19] optimizes connected,
+opaque meshes, though the exported geometry still con-
+tains non-manifold structures and fragments, resulting from
+local mesh operations. Adaptive Shells [54] restrict vol-
+ume rendering to a narrow band between two meshes, and
+Volumetric Surfaces [12] represent fuzzy geometry with a
+fixed number of layered, semi-transparent meshes; both still
+rely on a volumetric representation during rendering. Clos-
+est to our work, Zhang et al. [61] and Meshtryoshka [8]
+render several semi-transparent shells around the surface.
+Zhang et al. use continuous remeshing [39] and rely on
+a surface parameterization whose grid resolution and ex-
+tent are fixed, which limits their method to small, bounded
+scenes. Meshtryoshka scales to unbounded scenes. How-
+2
+
+
+−3
+0
+3
+SDF
+-1
+0
+1
+0
+1
+opacity
+Texture Volume
+Delaunay
+Tetrahedralization
+Marching
+Tetrahedra
+Rasterization
+Volume
+Rendering
+Shell
+Collapse
+a) Point Cloud
+b) Surface Shells
+c) Textured Triangle Blending
+d) Rendered Image
+e) Reconstructed Mesh
+Coverage based AA
+Figure 3. Method overview. GTR-Mesh starts from a point cloud with SDF values (a), and computes a Delaunay tet-mesh from which
+multiple semi-transparent shells are extracted using Marching Tetrahedra (b). Shells are rasterized with coverage-based anti-aliasing and
+fragment colors queried from a 3D neural hash grid (c). Shells are alpha-composited into the final image (d), collapsing into a single
+opaque, textured mesh with increasing temperature (e).
+ever, since it uses a non-differentiable rasterizer, the geom-
+etry is only updated through per-vertex opacities. Its ap-
+pearance is stored per vertex on a sparse voxel grid, which
+the authors report leads to large triangle counts and about
+four hours of training.
+2.4. Differentiable mesh rendering
+DMTet [47] and FlexiCubes [48] reformulate the mesh ex-
+traction so that the output geometry is a continuous, dif-
+ferentiable function of learned parameters, but they assume
+a fixed background grid, limiting scalability to unbounded
+scenes. TetWeave [4] extends Marching Tetrahedra (MT)
+to unstructured point clouds, while DMesh [49] differen-
+tiably models face existence probabilities on a weighted De-
+launay triangulation. Radiance Meshes [32] perform vol-
+ume rendering on Delaunay tetrahedral cells but represent
+volumetric density rather than an explicit surface. Differ-
+entiable rasterizers such as Soft Rasterizer [31] and nvd-
+iffrast [28] target a single opaque surface per pixel.
+In
+contrast, our rasterizer sorts and alpha-composites multiple
+semi-transparent fragments per pixel with anti-aliased sub-
+pixel coverage, operating on shells extracted from an un-
+structured Delaunay tetrahedralization of the point cloud.
+3. Method
+GTR-Mesh represents the scene geometry as an SDF de-
+fined on an unstructured point cloud (Fig. 3).
+Unlike
+grid-based SDFs, a point cloud adapts naturally to un-
+bounded scenes and spatially varying geometric detail. The
+Delaunay tetrahedralization defines a continuous field via
+barycentric interpolation within each tetrahedron.
+Both
+point positions and their SDF values are optimized, and
+as points move, the tetrahedralization is updated periodi-
+cally to ensure connectivity follows the points. In each it-
+eration, GTR-Mesh extracts several semi-transparent SDF
+isosurfaces—called shells—using MT (Sec. 3.2). To keep
+all shells closed, the SDF of points on the convex hull
+is constrained to stay outside the outermost shell, so MT
+yields watertight shells without self-intersections.
+GTR-
+Mesh renders the shells with a novel differentiable rasterizer
+(Sec. 3.4), using fragment colors captured by a hash-grid
+appearance model (Sec. 3.3).
+3.1. Initialization
+The point cloud is initialized with the Structure-from-
+Motion (SfM) points computed with COLMAP [45]. For
+each SfM point, we add one support point displaced by a
+random offset proportional to the distance to its nearest SfM
+neighbor. SfM points receive a zero SDF value and support
+points a positive value, excluding high-opacity inner shells
+for greater initial transparency.
+3.2. Shell extraction from SDF
+Following
+occupancy-based
+formulations
+such
+as
+UNISURF [38], SDF values s are mapped to opacity
+with a sigmoid function,
+α(s) = σ(−Ts),
+(1)
+where the temperature T controls how sharp the transition
+from inside to outside is, similar to the learnable sharpness
+in NeuS [53]. As no eikonal constraint is enforced, s is a
+level-set function rather than a true distance. This allows the
+shell spacing to tighten locally, while temperature controls
+opacity. Instead of performing volumetric integration along
+each view ray via ray marching, GTR-Mesh approximates
+this integral using a discrete set of shells, yielding a discrete,
+rasterizable representation that mimics the effect of volume
+rendering. Specifically, we extract n shells at fixed isolevels
+τ1 > · · · > τn and alpha-composite them in depth order.
+Marching tetrahedra.
+For every tetrahedron edge whose
+endpoint values sa and sb enclose a level τ, we compute the
+linear interpolation weight λ = (sa−τ)/(sa−sb) and place
+a shell vertex at the corresponding position. The opacity
+3
+
+
+of a shell fragment is computed from the interpolated SDF
+value
+˜s = (1 −sg(λ)) sa + sg(λ) sb,
+(2)
+where sg(·) denotes the stop-gradient operator. In the for-
+ward pass, ˜s equals τ, so all fragments of a shell share the
+opacity α(τ). Without the stop-gradient, ˜s remains the con-
+stant τ and its gradients with respect to sa and sb vanish.
+With it, the photometric loss changes the SDF values at
+the tetrahedron vertices. Similar stop-gradient formulations
+are used by Meshtryoshka [8], which equivalently interpo-
+lates the SDF at Marching Cubes vertices, and by Zhang et
+al. [61], who compute the signed distance of shell vertices
+to a base mesh.
+Shells and temperature schedule.
+We use an even num-
+ber of shells placed symmetrically around the zero crossing
+so that no shell lies exactly on it. Starting from a low tem-
+perature, where all shells are semi-transparent and together
+form a soft, volume-like representation, we gradually raise
+the temperature during training. The outer shells become
+transparent and the inner ones opaque, until only a single
+opaque shell forms the final mesh (Fig. 4). For efficiency,
+we skip shells that are nearly transparent or hidden behind a
+nearly opaque shell. The exact shell levels and the temper-
+ature schedule are given in the supplementary material.
+temperature T
+0
+1
+opacity
+Figure 4. Opacity of the four shells for different temperatures T.
+Shells with an opacity below 0.01 or hidden behind a shell with an
+opacity above 0.99 are not rendered (black cross). For high tem-
+peratures, only one practically opaque shell remains. The green
+circle marks the shell that forms the final mesh.
+3.3. Color model
+Similar to 3DGS variants using hash grids to capture a prim-
+itive’s appearance [25, 44, 62], we split appearance into a
+view-independent part stored in a volumetric texture and a
+view-dependent part stored on the geometry. The volumet-
+ric texture is a multi-resolution hash grid with a small MLP
+decoder [34], queried at the 3D position x of each raster-
+ized fragment. Because it is defined everywhere in space,
+the surface can move and change its topology during train-
+ing without any texture parameterization; after training, it
+is baked into a standard UV texture (Sec. 3.7). For view-
+dependent effects, each point carries spherical harmonics
+coefficients, which are interpolated to the shell vertices and
+evaluated once per vertex, giving a color v.
+In contrast to previous work, our hash grid predicts a
+diffuse color b(x) and a scalar strength w(x) ∈[0, 1], and
+the fragment color is
+c(x) = b(x) + w(x) ¯v,
+(3)
+where ¯v is v interpolated within the triangle. The strength
+w is needed because v is only stored at the vertices and
+therefore varies smoothly across each triangle.
+View-
+dependent effects such as specular highlights, however, are
+often confined to small regions, for example a glossy ob-
+ject next to a diffuse one within the same triangle. Without
+w, the view-dependent color spreads over the whole trian-
+gle, and the mesh has to be subdivided to localize it. The
+strength regularizes the separation of geometry and appear-
+ance, acting as a high-resolution mask that decides per frag-
+ment how much of the view-dependent color is added, while
+the view-dependent signal itself remains cheap to evalu-
+ate. After baking, w is stored in the texture’s alpha channel
+(Fig. 7), so that per fragment a single RGBA texture lookup
+and the interpolated per-vertex SH colors are required.
+3.4. Differentiable rendering of connected shells
+For optimizing multiple transparent shells, existing differ-
+entiable rasterizers suffer from four key problems. We ad-
+dress each with a dedicated design choice in a tile-based
+CUDA rasterizer (see additional details in the supplemen-
+tary material).
+Shell handling.
+The widely used differentiable rasterizer
+nvdiffrast resolves only the single nearest fragment per pixel
+(smallest depth) and cannot natively capture multiple over-
+lapping transparent layers. Our shell-based approach, by
+contrast, requires many fragments per pixel to be alpha-
+composited. Depth peeling could in principle handle this,
+but it needs one rendering pass per layer and does not scale
+to large meshes. We therefore bin triangles into screen-
+space tiles and depth-sort all fragments of each pixel into
+a single per-pixel list, resolving all layers in one pass.
+Inaccurate coverage.
+Geometry gradients arise from
+how triangle edges move across pixels. During training,
+many triangles shrink below a pixel, so these gradients
+are informative only if subpixel coverage is computed ac-
+curately.
+nvdiffrast approximates anti-aliasing as a post-
+process on silhouette edges, and soft rasterizers [31] blur
+triangles rather than compute their coverage; neither yields
+accurate gradients for subpixel triangles. Our rasterizer in-
+stead computes, for each triangle, the exact fraction κi ∈
+[0, 1] of pixel area it covers—yielding exact coverage gra-
+dients even for subpixel triangles. Overlap grouping is ap-
+4
+
+
+a) Projected Triangles
+b) Subpixel Sampling
+Figure 5.
+Anti-aliased rendering.
+(a) Projected triangles.
+(b)
+Within a pixel, each triangle’s coverage is computed analytically,
+and an m×m subpixel mask (dots) groups non-overlapping trian-
+gles into layers that are accumulated additively; a triangle hitting
+an occupied subpixel starts a new layer. The hexagons mark the
+hash-grid sample positions for prefiltered appearance.
+proximated using a subpixel occupancy mask, as described
+below.
+Seams at shared edges.
+Simply alpha-blending each
+fragment with opacity κiαi treats adjacent triangles of the
+same shell as overlapping. For example, two triangles that
+each cover half a pixel with α = 1 yield a combined opac-
+ity of only 0.75, so shared edges turn semi-transparent. Soft
+rasterizers [31] have this problem because they blend trian-
+gles independently, and nvdiffrast [28] avoids it only by not
+weighting fragments by coverage.
+We avoid it by processing a pixel’s fragments front to
+back and marking the subpixels each fragment covers in an
+m×m occupancy mask (Fig. 5), with m = 8, similar to the
+A-buffer [7]. As long as a fragment covers only free sub-
+pixels, we treat it as non-overlapping and lying beside—not
+behind—the previous fragments, so we simply add its color
+and opacity to the current layer. Once a fragment covers
+an occupied subpixel, it lies behind an earlier fragment; we
+then alpha-composite the current layer onto the pixel, clear
+the mask, and start a new layer with this fragment.
+Prefiltered hash grid lookup.
+Because a fragment also
+integrates color over the surface area it covers, anti-aliased
+coverage alone is not sufficient. A pixel can cover a large
+surface area on distant or grazing geometry, and a single
+hash grid lookup at the fragment center then samples one
+point of a high-frequency signal, causing aliasing and er-
+ratic changes when the camera moves. We therefore adapt
+the prefiltering of Zip-NeRF [3] from rays to surfaces. Zip-
+NeRF integrates the hash grid over a conical frustum along
+each ray. We instead place six samples on a hexagon around
+the pixel center and project them onto the triangle plane,
+so that all samples lie on the surface. To also account for
+grazing angles, the footprint size is derived from the screen-
+to-surface Jacobian, rather than from the cone radius as in
+Zip-NeRF.
+3.5. Gradient-based densification and pruning
+Following the adaptive density control of 3DGS [26], we
+refine the point cloud where resolution is insufficient. Our
+split criterion, however, uses the gradient of the loss with
+respect to the SDF values instead of view-space positional
+gradients. A persistently large SDF gradient indicates that
+the geometry cannot satisfy the training views at the current
+resolution; our fix is more geometric degrees of freedom,
+not more color capacity. This decouples geometric refine-
+ment from texture refinement: a highly textured but geomet-
+rically simple region will not be densified, and a smooth but
+geometrically under-resolved region will be.
+For each point, we accumulate the magnitude of the SDF
+gradient over the training views and average it over the
+views in which the point is visible. Because magnitudes do
+not cancel, the score stays large even where views pull the
+SDF in conflicting directions and the net gradient is small.
+We sum the score over the four corners of each tetrahedron
+and insert a new point inside every tetrahedron whose score
+exceeds a threshold, interpolating its SDF value so the sur-
+face is approximately preserved. Conversely, we periodi-
+cally remove points that do not contribute to any rendered
+shell.
+3.6. Optimization
+Losses.
+Following 3DGS [26], we minimize the photo-
+metric loss
+L = (1 −λSSIM) L1 + λSSIM (1 −SSIM),
+(4)
+with λSSIM = 0.2. In addition, we regularize the hash-grid
+features with a small L2 penalty (weight 0.001) following
+Zip-NeRF [3].
+Depth of field.
+Some training images contain noticeable
+defocus blur. Our final representation consists of opaque
+triangles with sharp boundaries and cannot reproduce such
+blur. Without an explicit model, the optimization would
+try to explain it with blurred textures or additional semi-
+transparent geometry. We therefore model defocus during
+training following DoF-Gaussian [46]: the rendered image
+is blurred with a depth-dependent circle of confusion, using
+a learned aperture and automatic focus estimation. The blur
+is only used during training.
+Training.
+During training, the temperature is raised
+(Sec. 3.2) while points are densified and pruned (Sec. 3.5),
+5
+
+
+and the tetrahedralization is recomputed every 10 steps.
+After training, the remaining opaque shell is extracted as
+the final mesh and its appearance is baked into a texture
+(Sec. 3.7). All hyperparameters are listed in the supplemen-
+tary material.
+3.7. Texture export
+After training, we extract the remaining shell with MT and
+export it as a standard glTF [22] mesh. The SH coefficients
+are stored as vertex attributes, and the hash grid is baked
+into a single 8K RGBA texture atlas that holds the dif-
+fuse color b and the strength w (Fig. 7). We unwrap the
+mesh with Blender’s Smart UV Project [5], using a stan-
+dalone implementation [1], and pack the UV islands into
+the atlas with xatlas [57]. To spend texels where they are
+visible, we compute for each triangle its largest screen-
+space size over all training views and scale its UV island
+accordingly. Large, contiguous UV islands facilitate GPU
+mipmapping, which reduces filtering artifacts and aliasing
+problems (Fig. 6).
+Mipmapping
+No Mipmapping
+Figure 6. Results w/ and w/o mipmapping in rendering.
+We initialize the texture by querying the hash grid at
+the world position of each texel and then fine-tune the tex-
+ture and the SH coefficients for 1,500 steps on the training
+views. All reported metrics are computed on this textured
+mesh; further details are in the supplementary material.
+4. Implementation
+Our method is implemented in PyTorch [40] with custom
+CUDA kernels for the rasterizer and Marching Tetrahedra;
+the Delaunay tetrahedralization uses geogram [29].
+We
+train for 6,000 steps on an NVIDIA RTX 5090. All metrics
+are computed on the final representation, i.e., the exported
+Figure 7. Baked texture atlas of garden. Left: diffuse color b.
+Right: strength w, stored in the alpha channel, which scales the
+view-dependent vertex color.
+UV-textured mesh with per-vertex view-dependent colors.
+Following common practice [26], we downscale the Mip-
+NeRF 360 images by a factor of 4 for outdoor and 2 for
+indoor scenes.
+5. Experiments
+We evaluate on all nine scenes of Mip-NeRF 360 [2]
+and on the train and truck scenes of Tanks & Tem-
+ples [27].
+Following 3DGS [26], we use every 8th im-
+age for testing.
+We report PSNR, LPIPS (VGG) [60],
+and SSIM. To evaluate geometric accuracy, we also re-
+port the Chamfer distance for the 15 DTU scans [23] com-
+monly used in surface reconstruction, following the stan-
+dard evaluation protocol.
+Camera parameters are taken
+from COLMAP [45], and all scenes use the same hyper-
+parameters. On Mip-NeRF 360 and Tanks & Temples, we
+compare against methods that output opaque meshes: Bi-
+nary Opacity Grids [42], MILo [16], MeshSplatting [19],
+Meshtryoshka [8], and Blobs to Spokes [13]. Binary Opac-
+ity Grids and Meshtryoshka report results on Mip-NeRF
+360 only; for Meshtryoshka we quote the published zero-
+level-set results. On DTU, we additionally compare against
+the surface reconstruction methods listed in Tab. 2. We also
+report 3DGS [26] as a non-mesh reference.
+5.1. Results
+Tab. 1 and Fig. 9 show quantitative and qualitative results of
+GTR-Mesh, respectively. On Mip-NeRF 360, GTR-Mesh
+outperforms all mesh-based methods in PSNR, SSIM, and
+LPIPS, and its LPIPS (0.216) is on par with 3DGS (0.214).
+On Tanks & Temples, it achieves a lower LPIPS than 3DGS
+(0.167 vs. 0.183). Compared to MILo and Blobs to Spokes,
+the other watertight methods that report mesh sizes, GTR-
+Mesh uses 2.3× and 3.7× fewer vertices on Mip-NeRF 360,
+since fine appearance detail is stored in the texture rather
+than in additional geometry. MeshSplatting [19] uses fewer
+vertices, but its meshes are not watertight and contain over-
+lapping triangles that cause artifacts in novel views. Ren-
+dering timings of the final meshes are given in the supple-
+mentary material.
+Geometric accuracy.
+Tab. 2 reports the Chamfer distance
+on DTU in millimeters.
+Although GTR-Mesh is trained
+with a photometric loss only and uses no geometric regu-
+larization, it is more accurate than NeuS [53], 2DGS [21],
+GOF [58], MILo, and MeshSplatting, matches Zhang et
+al. [61], and is on par with Neuralangelo [30]. PGSR [9]
+and Blobs to Spokes [13] remain more accurate on aver-
+age; per-scan results are given in the supplementary ma-
+terial. The largest differences occur on scans 65 and 110,
+which contain strong view-dependent effects.
+Since we
+do not model such effects correctly as surface reflectance,
+6
+
+
+Table 1. Quantitative comparison on Mip-NeRF 360 [2] and Tanks & Temples [27]. We report average PSNR, LPIPS, and SSIM, and the
+number of vertices |V | and faces |F|, over all scenes. Baseline numbers are for the rendered meshes, taken from the respective publications
+or, for MeshSplatting and Blobs to Spokes on Tanks & Temples, computed with the published code (see suppl.). †Not watertight due to
+visibility culling.
+Method
+2D Textures
+Watertight, no
+Mip-NeRF 360
+Tanks & Temples
+self-intersections PSNR↑LPIPS↓SSIM↑
+|V | ↓
+|F| ↓
+PSNR↑LPIPS↓SSIM↑|V | ↓
+|F| ↓
+3DGS [26]
+-
+-
+27.21
+0.214
+0.815
+3.6M
+-
+23.14
+0.183
+0.841
+1.8M
+-
+MeshSplatting [19]
+✗
+✗
+24.87
+0.301
+0.741
+2.8M
+5.3M
+20.57
+0.271
+0.760
+2M
+3.9M
+Binary Opacity Grids [42]
+✗
+✗†
+25.62
+0.247
+0.766
+-
+13M
+-
+-
+-
+-
+-
+MILo [16]
+✗
+✓
+24.09
+0.323
+0.688
+7M
+15M
+21.46
+0.348
+0.706
+4M
+9M
+Meshtryoshka [8]
+✗
+✓
+24.30
+0.369
+0.684
+-
+-
+-
+-
+-
+-
+-
+Blobs to Spokes [13]
+✗
+✓
+25.10
+0.289
+0.752
+11.2M 22.1M
+18.34
+0.331
+0.677
+6.1M 12.1M
+GTR-Mesh
+✓
+✓
+25.88
+0.216
+0.789
+3.0M
+6.3M
+21.91
+0.167
+0.813
+2.9M
+6.0M
+Table 2. Average Chamfer distance (CD) over the 15 scans from
+DTU [23]. Numbers are taken from the respective publications.
+Method
+CD ↓
+Method
+CD↓
+Neuralangelo [30]
+0.61
+NeuS [53]
+0.84
+2DGS [21]
+0.80
+GOF [58]
+0.74
+Blobs to Spokes [13]
+0.49
+MILo [16]
+0.68
+PGSR [9]
+0.52
+Zhang et al. [61]
+0.62
+MeshSplatting [19]
+0.79
+GTR-Mesh
+0.62
+the optimization partly explains them by displacing the sur-
+face. Geometric regularizers or a more expressive view-
+dependent appearance model could address this, which we
+leave for future work.
+Anti-aliasing
+No Anti-aliasing
+Figure 8. Reconstructions w/ and w/o anti-aliasing in training.
+5.2. Ablations
+Tab. 3 reports ablations averaged over all nine Mip-NeRF
+360 scenes. Anti-aliasing has the largest impact: without
+it, silhouette edges of fine structures are deformed (Fig. 8),
+PSNR drops by 4.4 dB, and training can diverge in regions
+with fine structures. While the shells let the surface move
+towards the target geometry early in training, anti-aliasing
+is needed to refine fine details once only a nearly opaque
+surface remains. Removing densification reduces PSNR by
+0.9 dB, removing the prefiltered hash grid lookup by 0.5 dB,
+and training with a single shell from the start by 0.6 dB.
+Removing depth-of-field modeling costs only 0.05 dB but
+decreases training stability: two of nine scenes then con-
+verge with visible artifacts. Starting with two instead of
+four shells reduces PSNR by 0.3 dB, while six shells give
+Table 3. Losses/gains in quality/training time on Mip-NeRF 360.
+Training time includes texture unwrapping and fine-tuning.
+PSNR↑
+∆PSNR
+LPIPS↓
+Time [min]↓
+Full
+25.88
+0.216
+63.0
+−Anti-Aliasing
+21.47
+−4.41
+0.344
+50.4
+−Densification
+24.97
+−0.91
+0.248
+49.1
+−DoF
+25.83
+−0.05
+0.215
+63.4
+−Prefiltered lookup
+25.39
+−0.49
+0.238
+48.7
+Single shell
+25.25
+−0.63
+0.237
+50.1
+2 initial shells
+25.59
+−0.29
+0.228
+60.3
+6 initial shells
+25.92
++0.04
+0.216
+74.9
+−Baking
+25.93
++0.05
+0.220
+53.0
+no measurable improvement but increase training time by
+about 19%; we therefore use four shells. Baking the hash
+grid into the UV texture changes PSNR by only 0.05 dB,
+and LPIPS is slightly lower after baking (0.216 vs. 0.220).
+6. Conclusion and limitations
+To our knowledge, GTR-Mesh is the first method that opti-
+mizes a watertight, textured triangle mesh end-to-end with
+a photometric loss on large unbounded scenes. It produces
+a more compact shared-vertex mesh than other watertight
+methods, and can be rendered efficiently using hardware
+rasterization.
+Since GTR-Mesh is optimized only for photometric
+quality, the resulting triangulation can be irregular, with
+sliver triangles in regions of complex curvature (Fig. 2).
+Mesh-quality regularizers such as TetWeave [4] or stan-
+dard post-processing remeshing could address this.
+As
+an opaque surface representation, GTR-Mesh cannot rep-
+resent semi-transparent or volumetric materials, and sub-
+pixel structures such as thin grass blades are harder to re-
+produce with opaque triangles than with semi-transparent
+Gaussians. This likely contributes to the remaining gap to
+3DGS. Appearance is optimized in a volumetric hash grid,
+which can slow convergence due to hash collisions and re-
+quires baking into a texture after training. Optimizing the
+texture directly would avoid both issues and reduce overall
+7
+
+
+processing time. Almost a third of the reconstruction time
+is spent on the repeated Delaunay tetrahedralization, which
+runs on the CPU because the available GPU implementa-
+tions were not robust enough for our point clouds. In the fu-
+ture, we will consider fast progressive re-tetrahedralization
+to significantly accelerate training times. Finally, learning
+material parameters instead of baked radiance can facilitate
+relighting and physically based rendering.
+References
+[1] AeroX. Smart-UV-Projection. https://github.com/
+Aero-Ex/Smart-UV-Projection, 2026.
+MIT Li-
+cense. 6, 14
+[2] Jonathan T. Barron, Ben Mildenhall, Dor Verbin, Pratul P.
+Srinivasan, and Peter Hedman. Mip-NeRF 360: Unbounded
+anti-aliased neural radiance fields.
+In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 5470–5479, 2022. 6, 7, 15, 16
+[3] Jonathan T. Barron, Ben Mildenhall, Dor Verbin, Pratul P.
+Srinivasan, and Peter Hedman.
+Zip-NeRF: Anti-aliased
+grid-based neural radiance fields.
+In Proceedings of the
+IEEE/CVF International Conference on Computer Vision
+(ICCV), pages 19697–19705, 2023. 5
+[4] Alexandre Binninger, Ruben Wiersma, Philipp Herholz, and
+Olga Sorkine-Hornung. TetWeave: Isosurface extraction us-
+ing on-the-fly Delaunay tetrahedral grids for gradient-based
+mesh optimization. ACM Transactions on Graphics, 44(4):
+1–19, 2025. 3, 7
+[5] Blender Online Community. Blender – a 3D modelling and
+rendering package. Blender Foundation, Amsterdam, 2026.
+Version 5.3. 6
+[6] Thanh-Tung Cao, Ashwin Nanjappa, Mingcen Gao, and
+Tiow-Seng Tan. A gpu accelerated algorithm for 3d delau-
+nay triangulation. In Proceedings of the 18th meeting of the
+ACM SIGGRAPH Symposium on Interactive 3D Graphics
+and Games, pages 47–54, 2014. 14
+[7] Loren Carpenter. The A-buffer, an antialiased hidden sur-
+face method. In Proceedings of the 11th Annual Conference
+on Computer Graphics and Interactive Techniques (SIG-
+GRAPH), pages 103–108, 1984. 5
+[8] David Charatan, Daniel Xu, Richard Szeliski, George
+Kopanas, and Vincent Sitzmann. Meshtryoshka: Differen-
+tiable rendering of real-world scenes via mesh rasterization.
+arXiv preprint arXiv:2606.28622, 2026. 2, 4, 6, 7, 15, 16
+[9] Danpeng Chen, Hai Li, Weicai Ye, Yifan Wang, Weijian
+Xie, Shangjin Zhai, Nan Wang, Haomin Liu, Hujun Bao,
+and Guofeng Zhang. PGSR: Planar-based Gaussian splatting
+for efficient and high-fidelity surface reconstruction. IEEE
+Transactions on Visualization and Computer Graphics, 31
+(9):6100–6111, 2025. 2, 6, 7
+[10] Zhiqin Chen, Thomas Funkhouser, Peter Hedman, and An-
+drea Tagliasacchi. MobileNeRF: Exploiting the polygon ras-
+terization pipeline for efficient neural field rendering on mo-
+bile architectures. In Proceedings of the IEEE/CVF Confer-
+ence on Computer Vision and Pattern Recognition (CVPR),
+pages 16569–16578, 2023. 2
+[11] Jaehoon Choi, Rajvi Shah, Qinbo Li, Yipeng Wang, Ayush
+Saraf, Changil Kim, Jia-Bin Huang, Dinesh Manocha, Suhib
+Alsisan, and Johannes Kopf.
+Ltm: Lightweight textured
+mesh extraction and refinement of large unbounded scenes
+for efficient storage and real-time rendering. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 5053–5063, 2024. 2
+[12] Stefano Esposito, Anpei Chen, Christian Reiser, Samuel
+Rota Bul`o,
+Lorenzo Porzi,
+Katja Schwarz,
+Christian
+Richardt, Michael Zollh¨ofer, Peter Kontschieder, and An-
+dreas Geiger.
+Volumetric surfaces:
+Representing fuzzy
+geometries with layered meshes.
+In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 21370–21380, 2025. 2
+[13] Diego Gomez, Antoine Gu´edon, Nissim Maruani, Bingchen
+Gong, and Maks Ovsjanikov. From blobs to spokes: High-
+fidelity surface reconstruction via oriented Gaussians.
+In
+Proceedings of the European Conference on Computer Vi-
+sion (ECCV), pages 54–72, 2026. 1, 2, 6, 7, 16, 17, 21, 22
+[14] Shrisudhan Govindarajan, Daniel Rebain, Kwang Moo Yi,
+and Andrea Tagliasacchi. Radiant foam: Real-time differen-
+tiable ray tracing. In 2025 IEEE/CVF International Confer-
+ence on Computer Vision (ICCV), pages 4135–4145. IEEE,
+2025. 14
+[15] Antoine Gu´edon and Vincent Lepetit.
+SuGaR: Surface-
+aligned Gaussian splatting for efficient 3D mesh reconstruc-
+tion and high-quality mesh rendering.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 5354–5363, 2024. 2
+[16] Antoine Gu´edon, Diego Gomez, Nissim Maruani, Bingchen
+Gong, George Drettakis, and Maks Ovsjanikov.
+MILo:
+Mesh-in-the-loop Gaussian splatting for detailed and effi-
+cient surface reconstruction. ACM Transactions on Graph-
+ics, 44(6):1–15, 2025. 1, 2, 6, 7, 16, 17
+[17] Florian Hahlbohm, Linus Franke, Martin Eisemann, and
+Marcus Magnor. Faster-GS: Analyzing and improving Gaus-
+sian splatting optimization. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 18946–18957, 2026. 2
+[18] Alex Hanson, Allen Tu, Geng Lin, Vasu Singla, Matthias
+Zwicker, and Tom Goldstein. Speedy-Splat: Fast 3D Gaus-
+sian splatting with sparse pixels and sparse primitives. In
+Proceedings of the IEEE/CVF Conference on Computer Vi-
+sion and Pattern Recognition (CVPR), pages 21537–21546,
+2025. 2
+[19] Jan Held, Sanghyun Son, Renaud Vandeghen, Daniel Re-
+bain, Matheus Gadelha, Yi Zhou, Anthony Cioppa, Ming C.
+Lin, Marc Van Droogenbroeck, and Andrea Tagliasac-
+chi. MeshSplatting: Differentiable rendering with opaque
+meshes.
+In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), pages
+7320–7329, 2026. 1, 2, 6, 7, 16, 17, 21, 22
+[20] Jan Held, Renaud Vandeghen, Adrien Deliege, Abdullah
+Hamdi, Silvio Giancola, Daniel Rebain, Anthony Cioppa,
+Bernard Ghanem, Andrea Vedaldi, Andrea Tagliasacchi, and
+Marc Van Droogenbroeck. Triangle splatting for real-time
+radiance field rendering. In International Conference on 3D
+Vision (3DV), pages 1248–1257, 2026. 1, 2, 16, 17
+8
+
+
+GT
+3DGS
+MeshSplatting
+Blobs to Spokes
+GTR-Mesh
+GT
+3DGS
+MeshSplatting
+Blobs to Spokes
+GTR-Mesh
+GT
+3DGS
+MeshSplatting
+Blobs to Spokes
+GTR-Mesh
+Figure 9. Qualitative comparison on test views of bicycle, counter (Mip-NeRF 360) and train (Tanks & Temples).
+9
+
+
+[21] Binbin Huang, Zehao Yu, Anpei Chen, Andreas Geiger, and
+Shenghua Gao. 2D Gaussian splatting for geometrically ac-
+curate radiance fields. In ACM SIGGRAPH 2024 Conference
+Papers, pages 1–11, 2024. 2, 6, 7
+[22] ISO/IEC. Information technology — the Khronos 3D as-
+set delivery format — glTF 2.0. Technical Report ISO/IEC
+12113:2022, International Organization for Standardization,
+2022. 6
+[23] Rasmus Jensen, Anders Dahl, George Vogiatzis, Engin Tola,
+and Henrik Aanæs. Large scale multi-view stereopsis eval-
+uation.
+In Proceedings of the IEEE Conference on Com-
+puter Vision and Pattern Recognition (CVPR), pages 406–
+413, 2014. 6, 7, 16, 17
+[24] Oriol Jim´enez-Ayguad´e and Antonio Agudo.
+Deformable
+triangle splatting: Flexible primitives for real-time radiance
+field rendering. In Proceedings of the European Conference
+on Computer Vision (ECCV), pages 320–336, 2026. 2
+[25] Neel Kelkar, Simon Niedermayr, Klaus Engel, and R¨udiger
+Westermann. Hybrid latents: Geometry-appearance-aware
+surfel splatting.
+In Vision, Modeling, and Visualization
+(VMV), 2026. 2, 4
+[26] Bernhard Kerbl, Georgios Kopanas, Thomas Leimkuehler,
+and George Drettakis. 3D Gaussian Splatting for Real-Time
+Radiance Field Rendering. ACM Transactions on Graphics,
+42(4), 2023. 1, 2, 5, 6, 7, 15, 16
+[27] Arno Knapitsch, Jaesik Park, Qian-Yi Zhou, and Vladlen
+Koltun. Tanks and temples: Benchmarking large-scale scene
+reconstruction. ACM Transactions on Graphics, 36(4):1–13,
+2017. 6, 7, 15
+[28] Samuli Laine, Janne Hellsten, Tero Karras, Yeongho Seol,
+Jaakko Lehtinen, and Timo Aila.
+Modular primitives for
+high-performance differentiable rendering. ACM Transac-
+tions on Graphics, 39(6), 2020. 2, 3, 5, 15
+[29] Bruno L´evy and Alain Filbois. Geogram: a library for geo-
+metric algorithms. In Proceedings of ADMOS 2015, page 45.
+CIMNE, 2015. 6, 14
+[30] Zhaoshuo Li, Thomas M¨uller, Alex Evans, Russell H. Tay-
+lor, Mathias Unberath, Ming-Yu Liu, and Chen-Hsuan Lin.
+Neuralangelo: High-fidelity neural surface reconstruction.
+In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 8456–8465,
+2023. 6, 7
+[31] Shichen Liu, Tianye Li, Weikai Chen, and Hao Li. Soft ras-
+terizer: A differentiable renderer for image-based 3D reason-
+ing. In Proceedings of the IEEE/CVF International Confer-
+ence on Computer Vision (ICCV), pages 7707–7716, 2019.
+3, 4, 5
+[32] Alexander Mai, Trevor Hedstrom, George Kopanas, Janne
+Kontkanen, Falko Kuester, and Jonathan T. Barron. Radi-
+ance meshes for volumetric reconstruction. In Proceedings
+of the IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 8267–8277, 2026. 3
+[33] Ben Mildenhall, Pratul P Srinivasan, Matthew Tancik,
+Jonathan T Barron, Ravi Ramamoorthi, and Ren Ng. NeRF:
+Representing scenes as neural radiance fields for view syn-
+thesis. Communications of the ACM, 65(1):99–106, 2021. 1,
+2, 18
+[34] Thomas M¨uller, Alex Evans, Christoph Schied, and Alexan-
+der Keller. Instant neural graphics primitives with a multires-
+olution hash encoding. ACM Transactions on Graphics, 41
+(4):1–15, 2022. 1, 2, 4
+[35] Jacob Munkberg, Jon Hasselgren, Tianchang Shen, Jun Gao,
+Wenzheng Chen, Alex Evans, Thomas M¨uller, and Sanja Fi-
+dler. Extracting triangular 3D models, materials, and lighting
+from images. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages
+8280–8290, 2022. 2
+[36] Simon Niedermayr, Josef Stumpfegger, and R¨udiger West-
+ermann.
+Compressed 3D Gaussian splatting for acceler-
+ated novel view synthesis. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 10349–10358, 2024. 18
+[37] Simon Niedermayr, Christoph Neuhauser, and R¨udiger
+Westermann. Lightweight gradient-aware upscaling of 3D
+Gaussian splatting images. In Proceedings of the IEEE/CVF
+International Conference on Computer Vision (ICCV), pages
+25862–25871, 2025. 2
+[38] Michael Oechsle, Songyou Peng, and Andreas Geiger.
+UNISURF: Unifying neural implicit surfaces and radiance
+fields for multi-view reconstruction. In Proceedings of the
+IEEE/CVF International Conference on Computer Vision
+(ICCV), pages 5589–5599, 2021. 3
+[39] Werner Palfinger. Continuous remeshing for inverse render-
+ing. Computer Animation and Virtual Worlds, 33(5):e2101,
+2022. 2, 15
+[40] Adam Paszke, Sam Gross, Soumith Chintala, Gregory
+Chanan, Edward Yang, Zachary DeVito, Zeming Lin, Alban
+Desmaison, Luca Antiga, and Adam Lerer. Automatic dif-
+ferentiation in PyTorch. In NIPS 2017 Workshop on Autodiff,
+2017. 6
+[41] Lukas Radl, Felix Windisch, Andreas Kurz, Thomas K¨ohler,
+Michael Steiner, and Markus Steinberger. Confidence-based
+mesh extraction from 3D Gaussians. In Proceedings of the
+European Conference on Computer Vision (ECCV), pages
+307–325, 2026. 2
+[42] Christian Reiser, Stephan Garbin, Pratul P. Srinivasan, Dor
+Verbin, Richard Szeliski, Ben Mildenhall, Jonathan T. Bar-
+ron, Peter Hedman, and Andreas Geiger.
+Binary opac-
+ity grids: Capturing fine geometric detail for mesh-based
+view synthesis. ACM Transactions on Graphics, 43(4):1–14,
+2024. 2, 6, 7, 16
+[43] Shiwei Ren, Tianci Wen, Yongchun Fang, and Biao Lu.
+FastGS: Training 3D Gaussian splatting in 100 seconds. In
+Proceedings of the IEEE/CVF Conference on Computer Vi-
+sion and Pattern Recognition (CVPR), pages 26094–26103,
+2026. 2
+[44] Victor Rong,
+Jan Held,
+Victor Chu,
+Daniel Rebain,
+Marc Van Droogenbroeck, Kiriakos N. Kutulakos, Andrea
+Tagliasacchi, and David B. Lindell.
+Nexels:
+Neurally-
+textured surfels for real-time novel view synthesis with
+sparse primitives. In Proceedings of the European Confer-
+ence on Computer Vision (ECCV), pages 147–166, 2026. 4
+[45] Johannes
+Lutz
+Sch¨onberger
+and
+Jan-Michael
+Frahm.
+Structure-from-motion revisited. In Proceedings of the IEEE
+10
+
+
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 4104–4113, 2016. 3, 6
+[46] Liao Shen, Tianqi Liu, Huiqiang Sun, Jiaqi Li, Zhiguo Cao,
+Wei Li, and Chen Change Loy. DoF-Gaussian: Controllable
+depth-of-field for 3D Gaussian splatting. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 26462–26471, 2025. 5, 12
+[47] Tianchang Shen, Jun Gao, Kangxue Yin, Ming-Yu Liu, and
+Sanja Fidler.
+Deep marching tetrahedra: a hybrid repre-
+sentation for high-resolution 3D shape synthesis. Advances
+in Neural Information Processing Systems, 34:6087–6101,
+2021. 3, 15
+[48] Tianchang Shen, Jacob Munkberg, Jon Hasselgren, Kangxue
+Yin, Zian Wang, Wenzheng Chen, Zan Gojcic, Sanja Fidler,
+Nicholas Sharp, and Jun Gao. Flexible isosurface extraction
+for gradient-based mesh optimization. ACM Transactions on
+Graphics, 42(4), 2023. 3
+[49] Sanghyun Son, Matheus Gadelha, Yang Zhou, Zexiang Xu,
+Ming Lin, and Yi Zhou. DMesh: A differentiable mesh rep-
+resentation. Advances in Neural Information Processing Sys-
+tems, 37:12035–12077, 2024. 3
+[50] Jiaxiang Tang, Hang Zhou, Xiaokang Chen, Tianshu Hu, Er-
+rui Ding, Jingdong Wang, and Gang Zeng. Delicate textured
+mesh recovery from NeRF via adaptive surface refinement.
+In Proceedings of the IEEE/CVF International Conference
+on Computer Vision (ICCV), pages 17739–17749, 2023. 2,
+16
+[51] Kenji Tojo, Bernd Bickel, and Nobuyuki Umetani.
+Diff-
+Soup: Direct differentiable rasterization of triangle soup for
+extreme radiance field simplification.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 8353–8363, 2026. 2
+[52] Pauli Virtanen, Ralf Gommers, Travis E. Oliphant, Matt
+Haberland,
+Tyler
+Reddy,
+David
+Cournapeau,
+Evgeni
+Burovski, Pearu Peterson, Warren Weckesser, Jonathan
+Bright, St´efan J. van der Walt, Matthew Brett, Joshua Wil-
+son, K. Jarrod Millman, Nikolay Mayorov, Andrew R. J.
+Nelson, Eric Jones, Robert Kern, Eric Larson, C J Carey,
+˙Ilhan Polat, Yu Feng, Eric W. Moore, Jake VanderPlas, De-
+nis Laxalde, Josef Perktold, Robert Cimrman, Ian Henrik-
+sen, E. A. Quintero, Charles R. Harris, Anne M. Archibald,
+Antˆonio H. Ribeiro, Fabian Pedregosa, Paul van Mulbregt,
+and SciPy 1.0 Contributors. SciPy 1.0: Fundamental Algo-
+rithms for Scientific Computing in Python. Nature Methods,
+17:261–272, 2020. 14
+[53] Peng Wang, Lingjie Liu, Yuan Liu, Christian Theobalt, Taku
+Komura, and Wenping Wang. NeuS: Learning neural im-
+plicit surfaces by volume rendering for multi-view recon-
+struction. Advances in Neural Information Processing Sys-
+tems, 34:27171–27183, 2021. 2, 3, 6, 7, 17
+[54] Zian Wang, Tianchang Shen, Merlin Nimier-David, Nicholas
+Sharp, Jun Gao, Alexander Keller, Sanja Fidler, Thomas
+M¨uller, and Zan Gojcic. Adaptive shells for efficient neu-
+ral radiance field rendering. ACM Transactions on Graphics,
+42(6), 2023. 2
+[55] Lior Yariv, Jiatao Gu, Yoni Kasten, and Yaron Lipman. Vol-
+ume rendering of neural implicit surfaces. Advances in Neu-
+ral Information Processing Systems, 34:4805–4815, 2021. 2
+[56] Lior Yariv, Peter Hedman, Christian Reiser, Dor Verbin,
+Pratul P. Srinivasan, Richard Szeliski, Jonathan T. Barron,
+and Ben Mildenhall. BakedSDF: Meshing neural SDFs for
+real-time view synthesis. In ACM SIGGRAPH 2023 Confer-
+ence Proceedings, 2023. 2
+[57] Jonathan Young.
+xatlas:
+Mesh parameterization / UV
+unwrapping library.
+https://github.com/jpcy/
+xatlas, 2018. 6, 14
+[58] Zehao Yu, Torsten Sattler, and Andreas Geiger. Gaussian
+opacity fields: Efficient adaptive surface reconstruction in
+unbounded scenes. ACM Transactions on Graphics, 43(6):
+271:1–271:13, 2024. 2, 6, 7
+[59] Baowen Zhang, Chuan Fang, Rakesh Shrestha, Yixun Liang,
+Xiaoxiao Long, and Ping Tan. RaDe-GS: Rasterizing depth
+in Gaussian splatting. ACM Transactions on Graphics, 45
+(2):1–14, 2026. 2
+[60] Richard Zhang, Phillip Isola, Alexei A. Efros, Eli Shecht-
+man, and Oliver Wang. The unreasonable effectiveness of
+deep features as a perceptual metric. In Proceedings of the
+IEEE Conference on Computer Vision and Pattern Recogni-
+tion (CVPR), pages 586–595, 2018. 6, 15
+[61] Ruiqi Zhang, Jiacheng Wu, and Jie Chen. Mesh splatting
+for end-to-end multiview surface reconstruction. In Inter-
+national Conference on Learning Representations (ICLR),
+2026. 1, 2, 4, 6, 7, 15, 17
+[62] Xin Zhang, Anpei Chen, Jincheng Xiong, Pinxuan Dai, Yu-
+jun Shen, and Weiwei Xu.
+Neural shell texture splatting:
+More details and fewer primitives.
+In Proceedings of the
+IEEE/CVF International Conference on Computer Vision
+(ICCV), pages 25229–25238, 2025. 4
+[63] Qian-Yi Zhou, Jaesik Park, and Vladlen Koltun. Open3D: A
+modern library for 3D data processing. arXiv:1801.09847,
+2018. 17
+11
+
+
+GTR-Mesh: Geometry-Texture-Ready Mesh Reconstruction
+from Multiview Images
+Supplementary Material
+This supplementary material is organized as follows.
+A Implementation details: hyperparameters, differentiable
+rasterizer, and texture export.
+B Relation to Meshtryoshka and Mesh Splatting by
+Zhang et al.
+C Evaluation protocol and baseline numbers.
+D Additional quantitative results:
+per-scene results and
+DTU per-scan geometry.
+E Mesh validity: watertightness, vertex-manifoldness, and
+self-intersections.
+F Runtime, memory, and storage, including the comparison
+with nvdiffrast.
+G Additional ablations.
+H Additional qualitative results.
+I Downstream applications.
+A. Implementation Details
+A.1. Hyperparameters
+Shell levels and temperature schedule.
+The opacity of
+a shell at SDF level τ is α = σ(−Tτ) with temperature
+T, as in the main paper. The outermost shells are placed at
+the SDF levels where the opacity at the initial temperature
+T = 4 equals a minimum of 0.05 and a maximum of 0.95,
+and the remaining shells are spaced linearly in SDF between
+them. For four shells, this results in initial opacities of 0.05,
+0.27, 0.73, and 0.95.
+The temperature is kept at T = 4 until iteration 2,000,
+raised linearly to T = 40 at iteration 2,450, after which it
+stays constant. Shells with an opacity below 0.01, or behind
+a shell with an opacity above 0.99, are not rendered.
+From iteration 2,185 on, only one shell is rendered,
+which forms the final mesh; the full schedule is shown
+in Fig. 10. With four shells, the levels are τ ≈±0.736
+and ±0.245, and the remaining opaque shell is the one at
+τ ≈−0.245, not the zero level set. Since s is not a distance
+(Sec. 3.2 of the main paper), this offset has no geometric
+meaning; the optimization places this level set on the ob-
+served surface. We observe that the shells converge quickly
+to the scene surfaces, within about 500 iterations (Fig. 11);
+the temperature ramp-up merely provides a smoother tran-
+sition to a single opaque shell.
+Initialization and densification.
+We use all COLMAP
+SfM points and add one support point per SfM point p at
+p+u (0.8 dnn(p)+0.1), where u ∼U[0, 1)3 and dnn is the
+distance to the nearest other SfM point. SfM points are ini-
+0
+2000
+4000
+5999
+4
+20
+40
+One shell
+step 2185
+Iteration
+Temperature T
+Figure 10. Temperature schedule. From iteration 2,185 on, only
+one shell is rendered.
+tialized with an SDF value of zero and support points with a
+positive value. Since all initial SDF values are non-negative,
+only the two outer, low-opacity shells (τ > 0) exist at ini-
+tialization; the inner, more opaque shells only appear once
+the optimization drives SDF values below zero. The num-
+ber of support points is capped at 106.
+Densification is
+performed at iterations 1,000, 2,000, 3,000, and 4,000 us-
+ing the accumulated SDF-space gradient with a threshold
+of 3 · 10−6. The Delaunay tetrahedralization is recomputed
+every 10 iterations.
+Appearance.
+The color hash grid uses 6 levels with a
+base resolution of 256 and a capacity of 222 entries per
+level. During training, the background is filled with a ran-
+dom color so that the model cannot rely on a fixed back-
+ground color to explain the image; for validation, we use a
+black background. We use no dedicated background model:
+distant content such as the sky is represented by the same
+mesh as the rest of the scene, and the convex-hull constraint
+(Sec. 3 of the main paper) keeps the mesh closed at the
+boundary of the point cloud.
+Depth of field.
+We model defocus following DoF-
+Gaussian [46] with autofocus. The aperture scale is initial-
+ized to 0.01 and optimized with a constant learning rate of
+10−3, the focus is estimated from a 9×9 patch, and the blur
+radius is limited to 3% of the image size.
+Optimization.
+Each step uses a single training image
+(batch size 1). We use Adam with ϵ = 10−15 and clip the
+gradient norm to 1. The loss weights are 0.8 for L1, 0.2 for
+SSIM, and 0.001 for an L2 regularization of the hash grid
+12
+
+
+Step 1
+Step 41
+Step 101
+Step 503
+Step 2,007
+Step 6,000
+Figure 11. Shell evolution during training on garden. Renderings during training after 1, 41, 101, 503, 2,007, and 6,000 of the 6,000
+iterations. The image at step 503 is still rendered with four semi-transparent shells, but has already converged to one almost opaque surface.
+Reconstructing accurate view-dependent colors requires an order of magnitude more steps.
+features. The initial learning rates are 3 · 10−3 for the sup-
+port positions, 3 · 10−2 for the SDF values, 5 · 10−2 for the
+hash grid features, and 10−2 for the color MLP. The learn-
+ing rate of the support positions decays exponentially over
+the whole training to 1% of its initial value. All other learn-
+ing rates are kept constant until iteration 4,000 and then de-
+cay exponentially to 10% of their initial value at the last
+iteration.
+A.2. Differentiable Mesh Rendering
+This section gives implementation details of the CUDA ras-
+terizer. Fragment colors are queried from the hash grid in-
+side the renderer, since evaluating them in a separate pass
+would be too costly for many layers.
+Binning and sorting.
+Triangles are first binned into 16 ×
+16 screen-space tiles with a scanline rasterization of the tri-
+angle at tile resolution. A counting pass and a prefix sum
+allocate the per-tile lists, which a second pass fills. Each
+tile list is then refined into per-pixel fragment lists with the
+same count–prefix-sum–fill scheme. Each entry stores the
+triangle index, and the fragments of a pixel are sorted by the
+perspective-correct depth at the pixel with a segmented sta-
+ble CUDA sort, which yields the strict front-to-back order
+required for compositing.
+Visibility pass.
+Each pixel traverses its sorted fragments
+sequentially while maintaining the m × m occupancy mask
+(m = 8, i.e., one 64-bit word per pixel). For each fragment,
+the covered pixel fraction κi ∈[0, 1] is computed analyti-
+cally from the triangle–pixel overlap, and the shell opacity
+αi is interpolated from the per-vertex opacities. The effec-
+tive opacity is ˆαi = κiαi. This pass assigns each fragment
+to a layer and stops as soon as the remaining transmittance
+falls below 1/256. Fragments with an empty mask are dis-
+carded. Only the fragments that are retained are written to
+a compact list together with their layer index and ˆαi.
+Shading and compositing.
+The color ci of every retained
+fragment is evaluated once, in parallel over the compact list,
+with the hash grid and the MLP at six samples on a hexagon
+around the pixel center, rather than once per subpixel. A
+fragment that covers only unoccupied subpixels is accumu-
+lated additively into the current layer,
+CL ←CL + ˆαici,
+AL ←AL + ˆαi,
+(5)
+which is valid because the supports of such fragments are
+approximately disjoint. When a fragment overlaps occupied
+subpixels, the current layer is composited into the running
+pixel state,
+C ←C + T CL,
+T ←T(1 −AL),
+(6)
+where T is the accumulated transmittance, and a new
+layer with an empty mask is started. This decomposition
+avoids over-attenuation at shared edges while retaining anti-
+aliasing at partially covered pixels.
+13
+
+
+Backward pass.
+During training, the color and transmit-
+tance state of every layer is stored in the forward pass. The
+gradients of all fragments can therefore be evaluated in par-
+allel over the compact fragment list, which improves thread
+coherence and GPU occupancy, instead of repeating the se-
+quential traversal.
+Final mesh.
+Once reconstruction is complete, only a sin-
+gle opaque shell remains.
+The connected mesh is UV-
+unwrapped and the hash grid is baked into a texture
+(Sec. A.4), so that it can be rendered with standard hard-
+ware rasterization without sorting.
+A.3. Delaunay Tetrahedralization
+Repeated triangulation.
+The SDF is defined on the De-
+launay tetrahedralization of the point cloud, with values in-
+terpolated barycentrically inside each tetrahedron. Because
+the points move during optimization, the tetrahedralization
+has to be recomputed regularly so that the connectivity fol-
+lows the points. As this is slow and expensive, we do not re-
+triangulate in every step but only every 10 iterations. In be-
+tween, the connectivity is kept fixed while the points move,
+so the tetrahedralization is only approximately Delaunay.
+We did not observe a decrease in quality when reducing the
+retriangulation frequency from every step to every 10 steps.
+Flips after retriangulation.
+Because the connectivity
+changes at every retriangulation, the interpolated SDF field
+changes with it. The SDF values of the points are optimized
+for the previous connectivity, so tetrahedra can flip and the
+extracted shells can briefly show artifacts such as long, thin
+sheets of triangles (Fig. 12). We occasionally observe this
+in early training, when the points still move substantially
+between retriangulations. The optimizer quickly recovers
+from these artifacts within a few iterations, and we did not
+observe any lasting effect on the reconstruction. In the last
+iteration, we recompute the tetrahedralization once more, so
+that the final mesh is extracted from a valid Delaunay tetra-
+hedralization without flipped tetrahedra. At this point, the
+points have converged and barely move between retriangu-
+lations, so the final mesh does not show these artifacts.
+Triangulation speed.
+Tetrahedralization is a significant
+part of the reconstruction time. We therefore tested multi-
+ple Delaunay implementations, on the CPU (geogram [29]
+and SciPy [52]) and on the GPU (gDel3D [6] and the im-
+plementation of Radiant Foam [14]). We found geogram,
+which we use in all experiments, to be both the fastest and
+the most robust: gDel3D was slower than geogram, and the
+Radiant Foam implementation was not robust on our point
+clouds and caused errors. Degenerate point configurations
+that cause a triangulation error in geogram are a very rare
+occurrence. If such an error occurs, we add small noise
+Figure 12. Artifact after a retriangulation in early training (gar-
+den): the changed connectivity flips tetrahedra, which produces a
+sheet of triangles in the rendering (top). The optimizer quickly re-
+moves it again.
+(10−8) to the point positions and retry until a triangulation
+is found. Developing or integrating a robust and fast GPU
+Delaunay triangulation is future work and could greatly re-
+duce the reconstruction time.
+A.4. Texture Export
+The UV atlas is computed in the following steps:
+• Texel budget. We rasterize the mesh from every train-
+ing camera at 2× the image resolution and record, for
+each triangle, the largest number of pixels it covers as the
+frontmost surface in a single view. Counts are expressed
+in source-image pixels, so triangles that are visible only at
+subpixel scale receive a small positive demand. Held-out
+views are not used. Triangles that are not visible in any
+training view are unseen and receive no atlas area. This
+defines the requested texel density of the triangle, with
+one texel per source pixel.
+• Unwrapping. We unwrap the complete mesh in a single
+call with Smart UV Project [1], a Python implementa-
+tion of Blender’s projective unwrapper, which produces
+semantically meaningful UV islands.
+• Packing.
+The islands are scaled to the maximum re-
+quested density of their triangles and packed with xat-
+las [57] with a one-texel padding. The atlas size is cho-
+sen automatically: charts are packed at full density, and
+each side of the canvas is rounded up to the next power of
+two to allow a complete GPU mipmap chain. The size is
+capped at 8192 × 8192; if the charts do not fit at full den-
+sity, all densities are scaled down uniformly until they do.
+Unseen triangles are not part of the packing. They reuse
+the UV coordinates of the nearest observed chart, so that
+all triangles of the mesh are textured.
+• Initialization and fine-tuning. Each texel is initialized
+14
+
+
+by querying the hash grid at its world position, using the
+prefiltered lookup with the footprint of the texel. Texels
+next to the islands are filled by dilating the neighboring
+samples. Texture and SH coefficients are then fine-tuned
+for 1,500 steps on the training views with a differentiable
+rasterizer [28] using mipmapped texture lookups, match-
+ing standard renderers. We currently use nvdiffrast
+for this step, since our rasterizer does not yet support tex-
+tures with mipmapping. Integrating mipmapped texture
+lookups into our rasterizer is future work; we do not ex-
+pect it to change the quality of the results. Images are
+rendered with 2× supersampling and compared with the
+ground-truth images. We use the same photometric loss
+as in the scene training, with constant learning rates of
+0.001 for the texture atlas, and 0.003 for the spherical
+harmonics, and Adam with ϵ = 10−12.
+The entire export process takes about ten minutes on av-
+erage for the Mip-NeRF 360 scenes (Tab. 9). Only 1:14
+minutes of that are spent in fine-tuning; the remaining time
+is spent in the preceding unwrapping, packing, and texture
+initialization steps and in writing the glTF file.
+B. Relation to Meshtryoshka and Mesh Splat-
+ting
+Meshtryoshka [8] and Mesh Splatting by Zhang et al. [61]
+are the methods closest to ours. Both render several semi-
+transparent shells around the surface and use a stop-gradient
+so that the photometric loss reaches the geometry. The main
+differences lie in how the shells are built and how they relate
+to the final mesh.
+Meshtryoshka.
+Meshtryoshka stores an SDF on a sparse
+voxel grid and extracts five shells with Marching Cubes.
+Each shell has a fixed transmittance that is chosen as a hy-
+perparameter, so its opacity does not change during training.
+The exported mesh is the zero level set. During training,
+this shell is rendered with an opacity of about 0.44, so it is
+never optimized as an opaque surface. The authors report
+that this costs little quality (24.30 vs. 24.34 dB PSNR on
+Mip-NeRF 360).
+The shells are rendered with a non-differentiable raster-
+izer at 3× supersampled resolution. The geometry therefore
+receives gradients only through the shell opacities. Appear-
+ance is stored as spherical harmonics at the grid vertices.
+The authors report a training time of about four hours on a
+single NVIDIA H200 GPU.
+Mesh Splatting.
+Zhang et al. optimize an explicit base
+mesh. It is first extracted with DMTet [47] on a 1283 grid
+and then refined with continuous remeshing [39]. The lay-
+ers are created by offsetting the base vertices along their
+normals, within a fixed band of ±10 cm.
+The layers only serve rendering; the exported mesh is
+the base mesh. Since the layers are offset surfaces and not
+level sets of a common field, they can overlap in concave
+regions. The fixed band also provides no gradients where
+the base mesh is far from the true surface, which the authors
+note for distant background. This likely makes scaling to
+unbounded scenes difficult, since these scenes contain large,
+distant regions where a coarse initial mesh is often far from
+the true surface.
+The method additionally uses shading and monocular
+normal supervision. Quantitative results are reported only
+for object-centric scenes, and no texture export is described.
+GTR-Mesh.
+Our shells differ from both approaches in
+three ways.
+First, the opacity of our shells is annealed instead of
+fixed. The shells lie at fixed SDF levels, but their opacity
+σ(−Tτ) depends on the temperature T. Training therefore
+starts with soft, volume-like shells and ends with a single
+opaque shell, which remains from iteration 2,185 of 6,000
+on (Sec. A.1). This shell is the exported mesh. It is not a
+separate base surface, as in Mesh Splatting, and not a shell
+that was rendered semi-transparently during all of training,
+as in Meshtryoshka.
+Second, the SDF is defined on the Delaunay tetrahedral-
+ization of a point cloud. The points are optimized, added
+where the SDF gradient indicates missing resolution, and
+removed where they do not contribute. Shell vertices there-
+fore move with the points and are not tied to the edges of a
+fixed voxel grid, and resolution is added locally instead of
+by uniform subdivision.
+Third, the SDF is constrained on the convex hull of the
+points. This keeps all shells closed in unbounded scenes
+without a separate background model.
+Our differentiable rasterizer complements this parame-
+terization.
+Once a shell is opaque, its opacity gradient
+−Tα(1 −α) becomes very small. The analytic coverage
+gradients (Sec. 3.4 of the main paper) do not have this prob-
+lem. They continue to refine the silhouettes and fine struc-
+tures of the final mesh during the remaining two thirds of
+training.
+C. Evaluation Protocol and Baseline Numbers
+Protocol.
+Following 3DGS [26], we use every 8th im-
+age of each scene for testing. Mip-NeRF 360 [2] images
+are downscaled by a factor of 4 for outdoor and 2 for in-
+door scenes. On Tanks & Temples [27], we evaluate the
+train and truck scenes. We report PSNR, SSIM, and LPIPS
+(VGG) [60], computed on the exported UV-textured mesh.
+Baselines in Table 1 of the main paper.
+15
+
+
+• 3DGS [26], Binary Opacity Grids [42], MILo [16], and
+Meshtryoshka [8]: numbers as reported in the respective
+publications. For MILo and Meshtryoshka, we use the
+results of the extracted meshes (mesh-based novel view
+synthesis), not of the underlying Gaussians or soft shells.
+Binary Opacity Grids reports outdoor and indoor scenes
+separately; we average them weighted by the number of
+scenes (5 outdoor, 4 indoor). Its face count is reported for
+the outdoor scenes only.
+• Blobs to Spokes [13]: Mip-NeRF 360 numbers as re-
+ported in the publication (mesh-based novel view synthe-
+sis). For Tanks & Temples, we ran the published code on
+the train and truck scenes, evaluated the extracted meshes
+with their evaluation protocol, and report these numbers
+for both scenes. The publication does not report numbers
+for the truck scene.
+• MeshSplatting [19]: we ran the published code on all
+scenes, using bicubic image downscaling to match the
+other methods. Hence, both the Mip-NeRF 360 and the
+Tanks & Temples numbers of MeshSplatting in Tab. 1
+of the main paper come from our rerun. Compared to
+the published numbers, the rerun improves the averages
+on Mip-NeRF 360 (24.78 dB PSNR, 0.310 LPIPS, 0.728
+SSIM) by 0.09 dB in PSNR, 0.009 in LPIPS, and 0.013 in
+SSIM, and on Tanks & Temples (20.52 dB, 0.287, 0.745)
+by 0.05 dB, 0.016, and 0.015, respectively.
+Baselines in Table 2 of the main paper.
+All DTU [23]
+Chamfer distances are taken from the respective publica-
+tions. We use the standard 15 DTU scans from the pro-
+cessed IDR/NeuS release, and train at full 1600×1200 reso-
+lution with foreground masks for 6000 steps, with the same
+schedule and parameters as the Mip-Nerf reconstructions.
+Without running colmap, we initialize from 30,000 ran-
+domly placed points, and cap the densification to 100,000
+supports. Unseen geomtry is underconstrained and tends
+to lie close to the surface, which reduces accuracy, so we
+remove unseen triangles before evaluation.
+For Triangle
+Splatting [20], we use the numbers reported by MeshSplat-
+ting [19]. For Blobs to Spokes, we report the published
+numbers of the 30k-iteration variant.
+Reproducing Blobs to Spokes.
+We could not reproduce
+the DTU numbers that Blobs to Spokes [13] reports, and the
+paper does not report numbers for the truck scene of Tanks
+& Temples. Neither the published code nor the paper de-
+scribes how these datasets were reconstructed. We therefore
+take the numbers from the paper where we can (Mip-NeRF
+360 and DTU), and report our own rerun for Tanks & Tem-
+ples. For qualitative results, we use the meshes published
+by the authors with per-vertex color. We have reached out
+to the authors to clarify the reconstruction settings and will
+update the Tanks & Temples numbers if they differ.
+D. Additional Quantitative Results
+D.1. Per-Scene Novel View Synthesis
+Tab. 4 lists our per-scene results. All metrics are computed
+on the exported mesh (GLB) with the baked texture. Mip-
+NeRF 360 indoor scenes are evaluated at half resolution and
+outdoor scenes at quarter resolution; LPIPS uses the VGG
+network. Tab. 5 compares the outdoor and indoor scenes
+separately against the baselines that report this split.
+Table 4. Per-scene results of our method on Mip-NeRF 360 and
+Tanks & Temples. |V | denotes the number of vertices of the ex-
+tracted mesh.
+Scene
+PSNR↑
+SSIM↑
+LPIPS↓
+|V |
+Mip-NeRF 360
+Bicycle
+23.963
+0.7160
+0.2329
+2,789,148
+Flowers
+20.613
+0.5684
+0.3024
+2,831,545
+Garden
+26.381
+0.8356
+0.1260
+3,122,562
+Stump
+25.119
+0.7314
+0.2531
+2,861,813
+Treehill
+22.219
+0.6322
+0.2828
+2,875,615
+Bonsai
+29.293
+0.9215
+0.1892
+3,095,747
+Counter
+26.845
+0.8802
+0.2072
+3,122,607
+Kitchen
+29.163
+0.9088
+0.1446
+3,299,052
+Room
+29.303
+0.9024
+0.2098
+3,030,013
+Average
+25.878
+0.7885
+0.2164
+3,003,122
+T&T
+Train
+19.726
+0.7608
+0.2222
+2,766,323
+Truck
+24.093
+0.8660
+0.1126
+2,997,555
+Average
+21.910
+0.8134
+0.1674
+2,881,939
+Outdoor
+Indoor
+Method
+PSNR↑
+LPIPS↓
+SSIM↑
+PSNR↑
+LPIPS↓
+SSIM↑
+3DGS [26]
+24.64
+0.234
+0.731
+30.41
+0.189
+0.920
+NeRF2Mesh [50]‡
+22.36
+0.478
+0.493
+-
+-
+-
+Binary Opacity Grids [42]
+23.94
+0.263
+0.680
+27.71
+0.227
+0.873
+MeshSplatting [19]∗
+22.71
+0.338
+0.637
+27.57
+0.254
+0.870
+Ours
+23.66
+0.239
+0.697
+28.65
+0.188
+0.903
+Table 5. Results on the outdoor (5 scenes) and indoor (4 scenes)
+scenes of Mip-NeRF 360 [2] for the methods that report this
+split; best mesh-based result in bold, 3DGS as non-mesh refer-
+ence. MILo, Blobs to Spokes, Meshtryoshka, and Triangle Splat-
+ting report their mesh-based results only as an average over all
+scenes. Baseline numbers are taken from the respective publica-
+tions.
+∗Our rerun with bicubic image downscaling (see Sec. C).
+‡Reported only on 3 outdoor scenes.
+D.2. DTU Geometry
+Tab. 6 compares our per-scan Chamfer distance with the
+baselines, and Tab. 7 lists our accuracy, completeness, and
+mesh size per scan. Fig. 16 shows qualitative results for all
+scans. Our method does not handle scans 65, 97, and 110
+well, which we attribute to strong specular highlights. A
+better directional color model or additional regularization
+could improve the results.
+16
+
+
+Table 6. Per-scene Chamfer distance [mm] on DTU [23], com-
+pared to NeuS [53] (without mask supervision), Triangle Splat-
+ting [20], MeshSplatting [19], MILo [16], Zhang et al. [61], and
+Blobs to Spokes [13]. Baseline numbers are taken from the re-
+spective publications (Triangle Splatting from MeshSplatting).
+Scan
+NeuS
+TriSplat
+MeshSplat
+MILo
+Zhang
+B2S (30k)
+Ours
+24
+1.00
+0.98
+0.77
+0.43
+0.46
+0.40
+0.44
+37
+1.37
+1.07
+0.72
+0.74
+0.73
+0.51
+0.55
+40
+0.93
+1.07
+0.74
+0.34
+0.49
+0.27
+0.30
+55
+0.43
+0.51
+0.60
+0.37
+0.43
+0.32
+0.36
+63
+1.10
+1.67
+0.89
+0.80
+0.77
+0.81
+0.88
+65
+0.65
+1.44
+1.00
+0.74
+0.82
+0.46
+0.89
+69
+0.57
+1.17
+0.81
+0.70
+0.65
+0.45
+0.57
+83
+1.48
+1.32
+1.09
+1.21
+1.03
+1.04
+1.04
+97
+1.09
+1.75
+1.19
+1.22
+0.95
+0.65
+0.93
+105
+0.83
+0.98
+0.58
+0.66
+0.52
+0.52
+0.51
+106
+0.52
+0.96
+0.68
+0.62
+0.58
+0.33
+0.48
+110
+1.20
+1.11
+0.93
+0.80
+0.59
+0.59
+1.21
+114
+0.35
+0.56
+0.63
+0.37
+0.37
+0.32
+0.35
+118
+0.49
+0.93
+0.66
+0.76
+0.44
+0.33
+0.40
+122
+0.54
+0.72
+0.59
+0.48
+0.42
+0.34
+0.38
+Mean
+0.84
+1.06
+0.79
+0.68
+0.62
+0.49
+0.62
+Table 7. Our per-scene geometric accuracy on DTU [23]: Chamfer
+distance, accuracy, and completeness in mm, and number of mesh
+vertices.
+Scan
+Chamfer↓
+Acc.↓
+Comp.↓
+|V |
+24
+0.441
+0.416
+0.467
+189,348
+37
+0.551
+0.633
+0.469
+190,019
+40
+0.305
+0.303
+0.307
+189,878
+55
+0.359
+0.355
+0.364
+165,962
+63
+0.880
+1.295
+0.465
+102,717
+65
+0.889
+0.890
+0.888
+106,455
+69
+0.566
+0.667
+0.464
+147,002
+83
+1.039
+0.732
+1.346
+83,851
+97
+0.928
+1.099
+0.758
+160,125
+105
+0.513
+0.465
+0.561
+133,290
+106
+0.480
+0.445
+0.514
+113,630
+110
+1.206
+1.625
+0.787
+146,299
+114
+0.348
+0.367
+0.329
+123,131
+118
+0.402
+0.390
+0.415
+109,499
+122
+0.376
+0.380
+0.372
+99,576
+Mean
+0.619
+0.671
+0.567
+137,385
+E. Mesh Validity
+We
+check
+the
+exported
+meshes
+with
+Open3D
+[63]
+after
+merging
+duplicate
+vertices
+(remove duplicated vertices).
+A
+mesh
+is
+watertight if every edge is shared by exactly two faces, so
+that it has neither boundary edges (holes) nor non-manifold
+edges; we test this with get non manifold edges
+with boundary edges not allowed.
+It is vertex-manifold
+if the faces around each vertex form a single fan, which
+excludes vertices where two surfaces touch at a point;
+we
+test
+this
+with
+get non manifold vertices.
+For
+self-intersections,
+Open3D
+provides
+get self intersecting triangles,
+which
+compares all pairs of triangles and does not scale to
+our meshes with millions of faces.
+We therefore use a
+custom GPU implementation that tests triangle pairs for
+intersection, ignoring pairs that share a vertex and coplanar
+overlaps. All checks pass for our meshes.
+F. Runtime, Memory, and Storage
+F.1. Training and Storage
+Training.
+We train all scenes on an NVIDIA RTX 5090.
+On Mip-NeRF 360, training takes 63.0 minutes on average,
+including UV unwrapping and texture fine-tuning. Tab. 8
+breaks the training time down by step, and Tab. 9 does the
+same for baking. The repeated Delaunay tetrahedralization,
+which runs on the CPU, takes almost a third of the training
+time. Baking the texture adds about 10 minutes.
+Storage.
+On Mip-NeRF 360, an exported glTF file takes
+991.5 MB on average. Of this, 163.4 MB is the texture atlas,
+752.1 MB are vertex attributes, and 76.1 MB are triangles.
+The vertex attributes include 115.4 MB of duplicated ver-
+tices: glTF cannot store attributes that differ across a UV
+seam, so vertices on seams have to be duplicated. Formats
+such as USD could store this more efficiently, but they can-
+not be loaded by all tools, so we use glTF.
+Table 8. Mean reconstruction time over the nine Mip-NeRF 360
+scenes for 6,000 training steps, on an NVIDIA GeForce RTX 5090
+and an Intel Core Ultra 9 285K. GLB export is excluded here but
+broken down in Tab. 9.
+Step
+Time [min:s]
+Share [%]
+Delaunay rebuilds
+15:50
+29.87
+Marching tetrahedra (forward)
+0:13
+0.41
+Rendering, forward pass
+5:44
+10.82
+Full training backward pass
+20:07
+37.96
+Optimizer step
+1:32
+2.89
+Other training and evaluation work
+9:34
+18.02
+Total
+53:00
+100.00
+Table 9. GLB baking time breakdown by step, averaged over the
+nine Mip-NeRF 360 scenes on an RTX 5090.
+Step
+Time [min:s]
+Share [%]
+UV unwrapping
+0:57
+9.5
+Reprojection of sliver triangles
+2:29
+24.8
+Atlas packing
+1:14
+12.3
+Texel budget and texture initialization
+3:13
+32.1
+Texture and SH fine-tuning
+1:14
+12.3
+Mesh export (glTF)
+0:54
+9.0
+Total
+10:01
+100.0
+17
+
+
+F.2. Real-Time Rendering
+The exported mesh is rendered with the standard hardware
+rasterization pipeline and does not require the differentiable
+rasterizer used during training. We implemented renderers
+for Metal and Vulkan. Metal is used on Apple devices such
+as the MacBook Air M3, and Vulkan on desktop GPUs such
+as the NVIDIA RTX A5000. Both renderers use task and
+mesh shaders. The mesh is split into clusters of at most
+64 vertices and 126 triangles, and a task shader culls clus-
+ters against the view frustum and their normal cone. For
+each visible cluster, the mesh shader evaluates the view-
+dependent color of its points from the spherical harmonics
+coefficients, so this is done only for visible clusters instead
+of for every vertex of the mesh. The fragment shader then
+needs only a single RGBA texture lookup, and combines it
+with the interpolated per-vertex colors. We render with 4×
+MSAA. Tab. 10 lists the frame rates.
+Table 10. Rendering speed (FPS) of our exported textured mesh
+(GTR) and 3DGS per scene on a MacBook Air M3 and an
+NVIDIA RTX A5000. 3DGS is rendered with the hardware ras-
+terizer of Niedermayr et al. [36]. All methods are rendered at the
+training resolution, our mesh with 4× MSAA.
+MacBook Air M3
+RTX A5000
+Scene
+GTR
+3DGS
+GTR
+3DGS
+Mip-NeRF 360
+Bicycle
+223
+32
+1608
+192
+Flowers
+200
+40
+1057
+248
+Garden
+157
+22
+852
+155
+Stump
+324
+36
+1501
+241
+Treehill
+218
+33
+1111
+207
+Bonsai
+150
+62
+781
+293
+Counter
+136
+42
+705
+204
+Kitchen
+99
+31
+514
+176
+Room
+303
+53
+1280
+259
+Average
+201
+39
+1045
+219
+T&T
+Train
+174
+34
+909
+162
+Truck
+140
+34
+752
+182
+Average
+157
+34
+831
+172
+F.3. Comparison with nvdiffrast
+We compare our renderer (referred to as Ours in the ta-
+bles) to nvdiffrast with depth peeling on Chair from the
+NeRF Synthetic dataset [33]. Both renderers use the same
+hash-grid appearance model, with multisample mip filter-
+ing disabled throughout for a fair comparison. Under iden-
+tical training settings, our renderer achieves a PSNR of
+33.97 dB compared to 32.47 dB for nvdiffrast. On the same
+checkpoint and view with four soft shells, our renderer is
+2.8× faster for the combined forward and backward passes
+(66 vs. 184 ms on an RTX 4500 Ada), and nvdiffrast re-
+tains 3.3× as much renderer state for backward (1,478 vs.
+448 MiB). These are the speed and memory factors quoted
+Table 11. Validation metrics on Mip-NeRF 360 Garden using a
+checkpoint trained with our renderer without supersampling. Both
+renderers use point sampling with footprint-based attenuation of
+the hash-grid levels. Supersampling is per dimension before box-
+filter downsampling. Bold values compare ours at native resolu-
+tion with 2× nvdiffrast.
+Supersampling AA Renderer
+PSNR↑SSIM↑LPIPS↓
+1×
+Off Ours
+25.674 0.8066
+0.1567
+nvdiffrast
+25.671 0.8065
+0.1568
+On Ours
+26.191 0.8234
+0.1402
+nvdiffrast
+25.730 0.8077
+0.1558
+2×
+Off Ours
+26.183 0.8253
+0.1421
+nvdiffrast
+26.182 0.8253
+0.1421
+On Ours
+26.310 0.8289
+0.1391
+nvdiffrast
+26.183 0.8254
+0.1419
+in the introduction of the main paper. They depend on the
+scene and on the number of rendered shells; for the larger
+Garden scene and averaged over the whole training, both
+renderers run at a similar speed, as detailed in the paragraph
+on speed and memory below.
+Image formation.
+To investigate the quality gap, we ren-
+der the same Garden checkpoint from Mip-NeRF 360 with
+both renderers (Tab. 11). Without anti-aliasing, both ren-
+derers produce practically the same validation images. With
+anti-aliasing, nvdiffrast trails ours by 0.461 dB at native res-
+olution. Rendering nvdiffrast at 2× resolution and down-
+sampling matches the PSNR of our coverage-based anti-
+aliasing at 1× (26.18 vs. 26.19 dB).
+Optimization.
+We next train Garden separately with each
+renderer and evaluate the fitted GLBs under the same set-
+tings (Tab. 12). At 1×, training with our renderer gives
+a PSNR of 26.32 dB compared to 25.72 dB for nvdiffrast.
+Although rendering the fixed checkpoint with nvdiffrast at
+2× matches the PSNR of our renderer at 1×, training nvd-
+iffrast at 2× raises the fitted GLB PSNR by only 0.01 dB,
+to 25.73 dB. That suggests that the geometry gradients do
+not get more accurate with higher resolution for nvdiffrast
+because geometry is still point-sampled before the screen-
+space antialiasing. The quality gap in optimization between
+nvdiffrast and our renderer does not close by rendering at
+higher resolution.
+Speed and memory.
+With four shells at native resolution
+on Garden, the combined forward and backward passes take
+335 ms per frame with our renderer and 381 ms with nvd-
+iffrast. When only one opaque shell is rendered, nvdiffrast
+is almost twice as fast as our renderer (43.7 vs. 80.4 ms per
+frame). Averaged over training, a rendering forward and
+18
+
+
+Table 12. Fitted GLB quality and training cost on Mip-NeRF 360
+Garden. Time is the mean forward and backward time combined
+over 6,000 steps on RTX 5090 GPUs. VRAM is the peak re-
+quired only by the renderer. The 2× nvdiffrast run renders the
+full image as tiles to reduce memory requirements. We estimate
+580 ms/frame and 45 GiB for full-frame rendering.
+1× training
+2× training
+Ours nvdiffrast
+Ours nvdiffrast
+PSNR↑
+26.322
+25.720
+26.389
+25.729
+SSIM↑
+0.8343
+0.8041
+0.8366
+0.8033
+LPIPS↓
+0.1264
+0.1525
+0.1238
+0.1527
+Time (ms/frame) 170.34
+162.92
+571.23
+2,709
+VRAM (GiB)
+5.7
+12.0
+10.1
+3.6
+Table 13. Additional ablations on Mip-NeRF 360. Training time
+includes texture unwrapping and fine-tuning.
+PSNR↑
+∆PSNR
+LPIPS↓
+Time [min]↓
+Full
+25.88
+0.216
+63.0
+−Hash grid
+23.80
+−2.08
+0.412
+39.8
+−SH
+23.91
+−1.97
+0.260
+50.5
+−Learned strength (w ≡1)
+25.23
+−0.65
+0.276
+54.7
+Single shell, 12k steps
+25.32
+−0.56
+0.238
+59.4
+Retriangulate every step
+25.90
++0.02
+0.214
+194.1
+backward pass takes 170 ms with our renderer and 163 ms
+with nvdiffrast, with peak renderer memory of 5.7 and
+12.0 GiB, respectively. At 2×, our renderer takes 571 ms
+per frame and uses 10.1 GiB. Training Garden at 2× with
+nvdiffrast would take an estimated 45 GiB of VRAM, which
+is more than we have access to. We implement a tiled ren-
+derer that reduces VRAM usage at the cost of performance
+to measure the feasibility of using nvdiffrast for training.
+Special care was taken to ensure the equivalence of the tiled
+renderer’s output and gradients with the untiled version.
+G. Additional Ablations
+Tab. 13 complements the ablations in the main paper, again
+averaged over all nine Mip-NeRF 360 scenes. Removing
+either the hash grid or the spherical harmonics from the
+color model reduces PSNR by about 2 dB, so both the view-
+independent and the view-dependent part are needed. Re-
+placing the learned strength w by the constant w ≡1, i.e.,
+adding the full view-dependent color everywhere, reduces
+PSNR by 0.65 dB and increases LPIPS from 0.216 to 0.276.
+Training with a single shell from the start for 12k steps, i.e.,
+twice the number of steps of our full model, still trails the
+full model by 0.56 dB, so the benefit of multiple shells is not
+explained by a longer optimization alone. Retriangulating
+in every step instead of every 10 steps (Sec. A.3) does not
+measurably change the quality (+0.02 dB) but increases the
+training time from 63.0 to 194.1 minutes.
+H. Additional Qualitative Results
+We show additional qualitative results in Fig. 13, Fig. 14
+and Fig. 15. For the qualitative comparisons with Blobs
+to Spokes on Mip-NeRF 360, we use the meshes with per-
+vertex color that the authors publish, since we were unable
+to reproduce their published results with our own training
+runs (see Sec. C). The quantitative Mip-NeRF 360 numbers
+of Blobs to Spokes are the published ones (Sec. C).
+Fig. 13 shows a closeup of the bicycle scene, colored and in
+an untextured mesh view. Geometric details like the spokes
+are represented by geometry, while regions with high fre-
+quency details such as the markings on the tire or the flag
+on the bar are encoded only in the texture.
+We show closeups of mesh renders from GTR-Mesh,
+Blobs to Spokes, and MeshSplatting in Fig. 14. Our method
+has significantly fewer artifacts and sharper textures.
+We compare our meshes to Blobs to Spokes and Mesh-
+Splatting in Fig. 15.
+Fig. 16 shows the textured mesh and the mesh geometry
+for all 15 DTU scans.
+I. Downstream Applications
+The interpretable texture atlas allows easy editing of the 2D
+texture, as seen in Fig. 17. Our color model encourages
+the separation of view-dependent color from the underlying
+texture, which is why the edited texture also displays the
+learned view-dependent effects.
+The exported meshes in the GLB format can be imported
+directly into Blender. With a shader node for the direc-
+tional color, the Blender editor view and rendering displays
+the same quality in novel view synthesis as reported in the
+paper, enabling editing in existing tooling. Fig. 18 shows
+the reconstructed stump scene from Mip-NeRF 360 directly
+rendered in Blender.
+19
+
+
+Figure 13. Close-up of the bicycle scene. Rendered at 4× the training resolution. Left: textured mesh; right: the same mesh without
+texture. Texture details like the British flag low on the bar do not increase the vertex count.
+20
+
+
+Ours
+Blobs to Spokes
+MeshSplatting
+Figure 14. Qualitative comparison on Mip-NeRF 360 (bicycle, rows 1–2; counter, rows 3–4). For each scene, we show the textured
+mesh of our method, Blobs to Spokes [13], and MeshSplatting [19], and below it the enlarged region marked by the red box.
+21
+
+
+Ours
+Blobs to Spokes
+MeshSplatting
+Figure 15. Qualitative comparison on Mip-NeRF 360 (garden, rows 1–2; stump, rows 3–4). For each scene, we show the textured mesh
+(rows 1 and 3) and the untextured mesh (rows 2 and 4) of our method, Blobs to Spokes [13], and MeshSplatting [19]. The red box marks
+the region shown enlarged in the inset of each image.
+22
+
+
+24
+37
+40
+55
+63
+65
+69
+83
+97
+105
+106
+110
+114
+118
+122
+Figure 16. Textured mesh and mesh geometry for all 15 DTU scans.
+23
+
+
+Figure 17. Texture editing. A smiley painted directly into the baked texture atlas (right) appears on the table in the rendered mesh (left)
+with the view dependence applied as expected.
+Figure 18. Mesh rendering in Blender. Our meshes can be loaded and rendered in Blender with directional color.
+24
