@@ -1,0 +1,5384 @@
+LiteCalib: Fast, Model-Agnostic Single-View Camera Calibration
+Viktor Kocur1
+Luk´aˇs Bujˇn´ak1
+Luk´aˇs Gajdoˇsech1
+Torsten Sattler2
+Zuzana Kukelova3
+1 Faculty of Mathematics, Physics and Informatics, Comenius University in Bratislava
+2 Czech Institute of Informatics, Robotics and Cybernetics, Czech Technical University in Prague
+3 Visual Recognition Group, Faculty of Electrical Engineering, Czech Technical University in Prague
+viktor.kocur@fmph.uniba.sk
+Abstract
+Recent learning-based methods for single-image camera
+calibration rely on predicting dense per-pixel fields as an
+intermediate representation, which can be used to fit the
+parameters of a specific model. In this paper we show that
+predicting only a sparse intermediate representation is suffi-
+cient and makes it possible to design a significantly faster
+method while retaining accuracy. Beyond focusing on speed
+we scale up the training data by utilizing existing datasets
+as well as collecting a new CommonsPano dataset of 9 891
+publicly available panoramas with permissive licenses. We
+perform an extensive evaluation in terms of direct camera
+calibration accuracy and performance in downstream 3D
+vision tasks such as relative pose estimation, SfM, and 3D
+reconstruction. The evaluation shows that our method is
+both significantly faster and more accurate compared to the
+previous state of the art. Code and dataset are available at:
+https://kocurvik.github.io/litecalib
+1. Introduction
+For many 3D vision tasks using RGB images such as
+SfM [69], SLAM [54], object pose estimation [37], or metric
+measurements [71], it is important to have an accurate math-
+ematical model of the imaging process, which describes how
+a camera projects a 3D scene onto the image pixels. Camera
+calibration is the task of estimating such a model. For most
+applications, it is sufficient to assume that the imaging pro-
+cess is described well by models which require only a few
+parameters (intrinsics) such as the pinhole camera model or
+models that also assume radial distortions [9, 20, 28, 30].
+In this paper, we address the problem of camera cali-
+bration from a single image of an arbitrary scene. Camera
+calibration from a single image is a classical and well-studied
+problem. While classical approaches typically require some
+knowledge of the scene, such as a calibration pattern [89]
+or vanishing points [18], more recent learning-based ap-
+10
+20
+50
+100
+200
+500
+1000
+2000
+45
+50
+55
+60
+65
+70
+75
+80
+ViT-S
+ViT-B
+ViT-L
+ViT-S
+ViT-L
+2.6×
+Previous SOTA
+Total runtime on Jetson Orin Nano (ms)
+AE mAA at 5◦(%)
+5
+10
+20
+50
+100
+45
+50
+55
+60
+65
+70
+75
+80
+ViT-S
+ViT-B
+ViT-L
+ViT-S
+ViT-L
+1.4×
+Total runtime on A100 (ms)
+AE mAA at 5◦(%)
+Ours
+AnyCalibours
+AnyCalibgen [73]
+GeoCalibpin/dist [78]
+UniK3D [60]
+Figure 1. Speed-Accuracy Tradeoff. Predicted ray angular error
+mAA(5◦) averaged over ten benchmark sets against the total run-
+time (including model fit) per image on a Jetson Orin Nano 8 GB
+and an A100 GPU. AnyCalibgen is fitted with its released calibrator,
+AnyCalibours with our implementation of it. Our method outper-
+forms previous works [60, 73, 78] in terms of accuracy and runtime.
+In a fair comparison against AnyCalib [73] trained using the same
+data (AnyCalibours), our method achieves the same accuracy while
+being significantly faster.
+proaches [14, 50, 73, 78] aim to solve this problem for
+arbitrary scenes. Similar to previous works [26, 78, 91],
+the current state-of-the-art method AnyCalib [73] does not
+regress the camera parameters directly, but instead predicts
+an intermediate per-pixel representation in the form of a FoV
+field. The FoV field provides per-pixel constraints which
+arXiv:2611.36291v1  [cs.CV]  26 Nov 2026
+
+
+can be used to fit the intrinsics of different camera models.
+On several benchmarks, AnyCalib has demonstrated state-
+of-the-art results while being model-agnostic. Unfortunately,
+dense fields come at the cost of a large optimization problems
+required to fit the camera model. Moreover, the inference
+of the dense field adds cost to the network. We show that
+the dense output (∼105 rays) can be replaced by a much
+sparser representation (25 rays), retaining the same accuracy
+and the ability to fit different camera models while signifi-
+cantly reducing the computational cost of both inference and
+camera model fit. Our experiments show that the specific
+structure of the network output is not an essential factor in
+terms of accuracy as long as it provides sufficient constraints
+for all considered camera models. However, we show that
+during training auxiliary dense supervision is beneficial.
+Based on this insight, we design a neural network that
+outputs a sparse representation that can still accommodate
+multiple camera models. Our design is based on existing
+components and is intentionally simple. To improve accu-
+racy, we expand the training dataset by using OpenPano
+V2 [73], MegaScenes [75], and curating our own dataset
+CommonsPano containing 9 891 panoramas licensed under
+Creative Commons licenses from Wikimedia Commons. To
+fully use the benefits of the sparse network output, we im-
+plement an efficient parameter fit in Numba [38] on both
+CPU and GPU. Compared to the released AnyCalib models,
+our network achieves significantly better calibration accu-
+racy on all evaluated metrics. In a more fair comparison,
+against AnyCalib’s network trained on the same dataset and
+using our efficient Numba implementation for fitting, our
+network achieves the same accuracy while being computa-
+tionally more efficient (see Fig. 1). Beyond direct evaluation
+of the camera calibration accuracy, we also show the prac-
+tical benefits of our network for various downstream tasks,
+including relative pose estimation [33], SfM [57, 69], and
+feed-forward 3D reconstruction [29, 84].
+In summary, this work makes the following contribu-
+tions: (1) An experimental evaluation showing that, during
+inference, the dense fields are not necessary to retain high
+accuracy. (2) A computationally efficient neural network
+that outputs a sparse, model-agnostic camera representation
+and an efficient implementation of the final camera model
+fit. (3) A newly collected CommonsPano dataset of 9 891
+publicly available panoramas along with a training data mix
+enabling training at scale. (4) An extensive evaluation of
+single image camera calibration methods via direct evalua-
+tion, as well as evaluation on downstream 3D vision tasks:
+relative pose estimation, SfM, and, feed-forward 3D recon-
+struction. (5) CommonsPano dataset, code and the trained
+models are made publicly available.1
+1https://kocurvik.github.io/litecalib
+2. Related Work
+2.1. Camera Models
+The pinhole camera model is the most commonly used for
+images without distortion. The model has several param-
+eters: focal length, aspect ratio, principal point and skew.
+Often, simplifying assumptions can be made (aspect ratio
+≈1, principal point in the image center, no skew) that
+reduce the calibration problem to estimating only the un-
+known focal length. The pinhole camera model can be sup-
+plemented by modeling polynomial radial distortion with
+the Brown-Conrady model [9], which can represent limited
+small distortions well [41]. For wide-FoV and fisheye cam-
+eras distortion can be modeled with the simple division [20],
+Kannala-Brandt [28], UCM [22, 53], EUCM [30] or double
+sphere [76] models. Which model suits a camera depends
+on its lens, and the parameters of one model may not trans-
+fer to another [76]. A calibration network that predicts the
+parameters of one model is thus limited to the cameras it
+represents well. This motivates model-agnostic intermedi-
+ate representations, which can model the imaging process
+without an explicit model [11, 70].
+The standard method [89] for obtaining camera param-
+eters for a given camera requires taking several images of
+a calibration pattern. However, in some situations, such as
+working with crowd-sourced images or zooming cameras
+it may be impossible to obtain such images and thus the
+calibration parameters must be obtained by other means.
+2.2. Monocular Camera Calibration
+Classical Methods. The problem of monocular camera cali-
+bration has long been studied [9]. Classical approaches may
+rely on a camera observing a known 3D object where 2D-3D
+correspondences can be established. The intrinsic camera
+parameters can then be estimated jointly with the camera
+pose [4, 35, 40, 74]. Camera self-calibration can also ex-
+ploit vanishing points which provide geometric constraints
+on the intrinsics and the camera orientation [12]. Vanishing
+points can be estimated using RANSAC [5], optimization [6],
+search [64], or the cascaded Hough transform [18]. Curved
+lines [49] or repeating patterns [62, 63] can also be used to
+estimate radial distortion. These methods require sufficient
+geometric cues in the image, and some also need three domi-
+nant orthogonal directions [18], which largely restricts them
+to man-made environments.
+Learning-based methods. Early learning-based methods
+regress the camera parameters directly, such as the focal
+length or field of view and one distortion coefficient from a
+single image [7, 25, 50, 85] and are tied to the camera model
+they were trained for. Alternatively, networks can predict an
+intermediate structure such as vanishing points [13, 32, 79].
+Recent methods estimate dense representations such as in-
+
+
+cidence rays [24, 91], perspective fields [26, 42, 78] or FoV
+fields used by AnyCalib [73]. After inference, the camera
+parameters of multiple different models can be fitted to the
+resulting dense fields. In this paper, we argue that estimating
+the full dense fields is unnecessary to achieve good accuracy.
+Instead, we estimate only a sparse representation which is
+sufficient to model a diverse set of camera models while be-
+ing computationally efficient. A similar approach regressing
+sparse rays has been used for camera pose estimation [88].
+A previous line of work [11, 14, 46] utilizes sparse rep-
+resentations for camera calibration. Work closely related to
+ours is VaCR [14]. VaCR estimates polar angles of rays at
+25 radii forming a 1D profile from which a camera model
+can be fit. The profile assumes a centered principal point
+and square pixels by construction. VaCR targets wide-angle
+lenses (80–190° FoV), with synthetic fisheye training data
+and a fit initialized by differential evolution. Our grid of
+2D rays keeps no such assumption in the representation and
+covers a wider range of camera models.
+3D Foundation Models. Monocular depth and 3D recon-
+struction models often estimate the camera pinhole intrin-
+sics alongside the geometry [31, 34, 59, 61, 81, 82], and
+so do recent multi-view feed-forward reconstruction mod-
+els [29, 47, 80]. Despite being designed for multi-view
+tasks, they also perform well when only a single image is
+provided at inference. Among monocular depth estimators,
+UniK3D [60] and OmniPoint [86] address camera models
+beyond the standard pinhole model by predicting a ray map
+instead of the parameters of a specific model, which enables
+the network to generate 3D point clouds even for distorted
+images. Fisheye3R [17] extends multi-view models with a
+small set of learned tokens to deal with fisheye cameras. We
+evaluate our method against UniK3D and other 3D founda-
+tion models with public implementations and model weights.
+The recent developments in 3D foundation models show the
+importance of training data scaling for 3D vision tasks. We
+show that this holds also for the case of camera calibration.
+3. Do Calibration Fields Need to Be Dense?
+Recent neural networks for monocular camera calibration
+[73, 78] estimate dense fields which provide constraints on
+the parameters of a given camera model. Estimating the pa-
+rameters of a specific camera model can then be formulated
+as an optimization task. Due to the dense per-pixel nature of
+the output fields, the optimization tasks are computationally
+expensive. In this section, we show on AnyCalib [73], whose
+field serves any of six camera models, that using the dense
+field is not necessary and relying only on a sparse subset
+of points in the field retains accuracy while significantly de-
+creasing the computational costs. We also reimplement the
+fit efficiently. In the next section, we leverage this observa-
+tion to design a more efficient neural network.
+3.1. AnyCalib Camera Calibration
+For each pixel in the input image x = (u, v) AnyCalib
+predicts the unit ray p = (X, Y, Z) ∈S2. To calibrate a
+camera from the field of rays, AnyCalib considers a forward
+projection function π : S2 7→R2 of the form:
+π(p) =
+u
+v
+
+= fϕ(R, Z)
+ X
+aY
+
++
+cx
+cy
+
+,
+(1)
+where ϕ(R, Z) is a camera-model specific function of the
+ray radius R =
+√
+X2 + Y 2 and its Z component. We de-
+note by a the pixel aspect ratio fy/fx and c = (cx, cy) as
+the principal point. The intrinsics η of a chosen camera
+model (pinhole, Brown-Conrady [9], Kannala-Brandt [28],
+UCM [53], EUCM [30], or division [20]) are fitted to pixel-
+ray pairs (x, p) in three stages. By calculating the ratio of u
+and v from (1), f and ϕ can be eliminated yielding:
+a Y (u −cx) = X(v −cy) ,
+(2)
+which is linear in a, acx and cy. Thus, the principal point
+c and the pixel aspect ratio a can be obtained using linear
+least squares over all pixels.
+With c and a known, the remaining intrinsics enter the
+projection linearly for a wide range of camera models (see
+Tab. 1 in [73]) and can also be solved by least squares
+over all pixels. Since the solutions minimize only algebraic
+errors, a final refinement with 10 iterations of Gauss-Newton
+is performed to minimize the angle between the predicted
+rays and the rays of the model:
+EAC(η) =
+X
+x
+arccos2 p⊤π−1(x; η)
+
+,
+(3)
+where π−1(x; η) ∈S2 is the ray through x given by the
+model with intrinsics η.
+Intermediate Representation. AnyCalib’s network does
+not predict p directly. Instead it uses an intermediate repre-
+sentation θ:
+θ =
+1
+0
+0
+0
+1
+0
+
+arccos
+ z⊤
+1 p
+
+p −(z⊤
+1 p)z1
+||p −(z⊤
+1 p)z1||,
+(4)
+where z1 = (0, 0, 1). The inverse mapping is:
+p =
+ sin(θ)
+θ
+θ
+cos(θ)
+
+,
+(5)
+where θ = ||θ|| is the polar angle of the ray p. A dense
+field containing θ for each pixel is predicted by a network
+with a DINOv2 [56] ViT-L backbone [16] and a light DPT
+decoder [65]. For more details refer to [73].
+
+
+Mean error ↓
+ms ↓
+Fit
+Points
+#pts
+c, a
+Pinhole Distorted CPU GPU
+AnyCalib [73] Dense
+∼105
+free
+2.12◦
+2.37◦
+–
+35.6
+Dense
+∼105 fixed −0.3%
+−0.3%
+–
+34.7
+Ours
+Dense
+∼105 fixed −0.3%
+−0.4%
+15.1
+1.53
+99 × 99
+9801 fixed −0.3%
+−0.4%
+4.81
+1.10
+25 × 25
+625 fixed −0.4%
+−0.5%
+0.78
+0.76
+7 × 7
+49 fixed −0.7%
+−1.0%
+0.17
+0.69
+5 × 5
+25 fixed −0.8%
+−1.5%
+0.14
+0.70
+3 × 3
+9 fixed −0.9%
++553%
+0.13
+0.73
+Table 1. Sparse fits of AnyCalib’s field. AnyCalib’s calibrator in
+its released implementation (ten Gauss-Newton iterations) and our
+Numba [38] implementation (two iterations), on all pixels and on
+N ×N grids. First row shows the mean angular error averaged over
+the benchmarks. The remaining rows show the change relative to
+the first row. c, a: principal point and aspect ratio estimated (free)
+or fixed to the image center and a = 1. ms: fit time per image.
+3.2. Efficient Sparse Optimization
+To show that AnyCalib’s field is redundant and the optimiza-
+tion problem can be simplified, we consider using only a
+sparse subset of points. More specifically, we consider only
+the rays at an N × N grid of pixels evenly spaced from
+border to border of the image, its corners included. We con-
+sider N ∈{3, 5, 7, 25, 99}, i.e., from 9 to 9801 of the ∼105
+pixels of the full image resolution after preprocessing.
+Additionally, we consider that for standard consumer cam-
+eras, the aspect ratio a is typically very close to 1, and the
+principal point c is close to the image center. Previous work
+has shown that these assumptions are sufficient for many
+applications [11, 40, 71]. Moreover, outside of synthetically
+generated cropped and squashed images used to train a sep-
+arate model both AnyCalib and GeoCalib use training data
+where this assumption holds. In the main paper we therefore
+operate with this assumption when fitting camera models.
+In SM we show that our sparse representation can also be
+used to fit both c and a and achieve the same accuracy as
+AnyCalib.
+The parameter fit (3) provided by the official PyTorch
+implementation does not scale well with the number of resid-
+uals. Due to the overhead of some operations, the parameter
+fit for a sparse subset of points results in a total runtime
+similar to that of using the full dense field. Moreover, the
+parameter fit is computationally inefficient, taking almost
+three times as long as the network inference on an A100
+GPU (35.6 ms vs. 12.6 ms). We reimplement the camera
+parameter fit in Numba for both CPU and GPU. We also find
+that, due to the initial linear fit, using just two iterations of
+Gauss-Newton optimization is sufficient without accuracy
+degradation.
+3.3. Results
+We evaluate the effect of using a sparse grid on the 7 test
+sets used in the AnyCalib paper. We follow the evaluation
+protocol from [73]. For each set the protocol fits the same
+camera model the set uses as ground truth. Four sets use
+the standard pinhole camera model, one set uses the one-
+parameter simple radial model [9], one set uses the UCM
+model [53] and the remaining set uses the four-parameter
+Kannala-Brandt model [28]. Table 1 shows the mean angular
+error averaged across the 7 test sets for different sparse point
+configurations (see Sec. 3.2). Our implementation shows a
+significant improvement over the official one.
+Using the full dense field, our implementation of the
+camera model fit on an A100 GPU is over 20 times faster
+than the official implementation. Due to overheads and high
+parallelization, the GPU implementation has only limited
+gains when sparser layouts are used. However, with the
+CPU implementation the gain is significant up to 0.14 ms for
+the 5 × 5 layout. Compared to the official implementation
+this is an improvement of over 200×. A significant portion
+of this gap is due to an inefficient implementation. When
+AnyCalib’s dense field is used with our efficient Numba
+implementation on GPU the gap shrinks leaving our sparse
+fit 10× faster.
+In terms of accuracy fixing c in center and a = 1 leads
+to slight improvement. At the same time, we note that the
+evaluated metrics keep improving with fewer points used.
+This may be caused by implicitly giving a larger proportion
+of the overall residual weight to the points in the outermost
+regions of the image where distortion is the most apparent.
+We do not consider these improvements significant, but they
+provide a strong indication that subsampling the dense field
+and fixing c and a does not lead to degradation of accuracy.
+The +553% of the 3 × 3 grid on the distorted benchmarks
+is caused by a single benchmark, ScanNet++. Its fisheye
+images are fitted with the four-parameter Kannala-Brandt
+model [28], which has more degrees of freedom than inde-
+pendent constraints provided by the 3 × 3 grid and the fit
+thus fails. More details including per-dataset comparisons
+and evaluation using 10 GN iterations and fitting with c and
+a free are provided in SM.
+4. Method
+In the previous section, we have shown that the full dense
+FoV field is redundant for fitting camera parameters. In this
+section, we propose a neural network design that uses this
+insight by predicting the FoV field only for a grid of sparse
+points (see Fig. 2).
+4.1. Output Representation
+Instead of AnyCalib’s dense per-pixel field we output a 5×5
+grid of rays p. We chose the 5 × 5 layout as it provides the
+
+
+Figure 2. Network. Top: the network at inference, predicting the signed rays ωj at the 5 × 5 points xj, from which we fit the intrinsics η
+(Sec. 3). Bottom: AnyCalib’s dense decoder, used only during training. Right: the ray p is represented by its two angles from the optical
+axis, ωx in the XZ plane and ωy in the Y Z plane (6). x is the point where p intersects the projection surface (plane for pinhole cameras).
+best speed without degrading accuracy (Sec. 3.3). Each ray
+pj is represented by two signed angles ωj, each measured
+from the optical axis in the plane of one image axis:
+ω =
+
+ωx
+ωy
+
+=
+
+atan2(X, Z)
+atan2(Y, Z)
+
+,
+(6)
+with the inverse mapping:
+p ∝
+ sin ωx cos ωy
+cos ωx sin ωy
+cos ωx cos ωy
+⊤.
+(7)
+Sec. 6.4 later shows that the choice of representation is not
+crucial, and we choose ω due to its simplicity (in contrast
+to θ (see Sec. 3.1), which relies on differential geometry).
+The rays pj are obtained for each point on the 5 × 5 grid by
+using (7). We then fit the desired camera model using our
+implementation of AnyCalib’s fit (Sec. 3.2).
+4.2. Sparse Prediction Head
+To predict the 5×5 grid containing ωj we use a DINOv2 [56]
+pre-trained vision transformer [16] as the backbone. The
+image is resized to H × W ≈105 pixels with H and
+W divisible by the patch size 14. The backbone outputs
+N = HW/142 patch tokens tn ∈RD and a class token tcls.
+Instead of decoding the tokens into a dense field, we predict
+the field only at the 5 × 5 grid of points xj evenly spaced
+from border to border of the image (see Fig. 2).
+Each grid point has a learned query and a positional em-
+bedding. The 25 queries pass through two transformer de-
+coder layers [77] that cross-attend to the image patch tokens
+and the special CLS token. To obtain the output ωj from the
+embeddings we use a single linear layer. Since the decoder
+processes only 25 queries, it adds 2.8 GMACs to the 174.2
+GMACs of the ViT-L backbone at 322×322 pixels, although
+it has 33.8 M parameters. AnyCalib’s DPT decoder and head
+have only 15.9 M parameters, but they operate on feature
+maps at 1/7 of the input resolution and thus result in 30.5
+GMACs at the same input.
+4.3. Training Loss
+The sparse head is trained with the L1 loss on the predicted
+field ω against the ground truth values ˆω computed from the
+GT camera parameters:
+Lsparse = 1
+25
+25
+X
+j=1
+ωj −ˆωj
+
+1.
+(8)
+Images whose ground-truth camera does not define a ray
+at every grid point are excluded. This loss supervises the
+backbone through only 25 points per image and we found
+that models trained using only sparse supervision do not
+achieve the accuracy of AnyCalib.
+To aid the supervision, we thus add AnyCalib’s dense de-
+coder to the backbone during training as an auxiliary branch
+with its own dense loss. Its light DPT decoder [65] fuses the
+tokens of four backbone blocks into a feature map at 1/7 of
+the input resolution, and its head predicts θ at every input
+pixel by convex upsampling [72]. The branch is trained with
+AnyCalib’s loss ((8) with θ instead of ω, summed over every
+pixel). The network is trained with L = Lsparse + λLdense,
+λ = 1. We found that varying λ does not yield significantly
+different results. The two branches share only the backbone
+(see SM). After training, we discard the dense branch so it
+does not contribute to the computational cost.
+4.4. Training
+We train on the data described in Sec. 5.2 using AdamW [51]
+with gradient clipping at 1.0 and a batch size of 24. As in
+AnyCalib [73], the input has 3202 pixels with aspect ratios
+sampled from [0.5, 2], and we use the same augmentations.
+For ViT-L we also keep AnyCalib’s learning rates, 6 × 10−5
+for the decoders and heads and 6 × 10−6 for the backbone,
+with a weight decay of 0.01. For the smaller backbones we
+use 10−4 and 10−5 with a weight decay of 0.05.
+Instead of AnyCalib’s step decay, we use a warmup-
+stable-decay schedule [23]. We train for 24 epochs of 6000
+
+
+steps, 144 000 steps in total. The learning rate rises linearly
+to its peak over the first 1000 steps, stays there until the last
+5 epochs, and then decays to zero as 1−
+√
+t, where t ∈[0, 1]
+is the progress through the decay phase. The length of the
+stable training phase was determined by observing the vali-
+dation performance.
+5. Datasets
+5.1. Evaluation Datasets
+We evaluate on ten benchmarks.
+Seven of them are
+the test sets of AnyCalib [73]: Stanford2D3D [2], Tar-
+tanAir [83], LaMAR [67], ScanNet++ [87], Mono [19], and
+MegaDepth [43] in the original and undistorted versions.
+With the exception of MegaDepth, most of the benchmark
+sets include only very few distinct cameras. We therefore
+further extend the evaluation with three additional bench-
+marks: InFlux [44], InFlux++ Real [45] and Cathedral [33].
+Both InFlux datasets consist of real videos in which focal
+length and focus change over time and per-frame ground
+truth is provided. We sample 1860 and 1484 frames from
+the two datasets. Cathedral is a dataset with ground truth
+derived from SfM. We use 1253 of its images covering 42
+cameras with significant distortion. More details are in SM.
+5.2. Training Datasets
+We train on synthetic views rendered from real panoramas
+and on real photos with ground truth derived from SfM. We
+render the views from two sets of panoramas, in both cases
+following the recipe of AnyCalib’s OPg [73]: 16 views per
+panorama at 640 × 640 pixels with cameras sampled with
+34% pinhole, 33% Brown-Conrady, and 33% EUCM cam-
+era models with varying distortion. The first set is the 3 651
+training panoramas from OpenPano V2 [73] giving a set of
+51 719 views. It is an extended version of OpenPano V1 [78]
+and is composed of panoramas from multiple sources includ-
+ing the Laval Indoor Panoramic HDR Dataset [8, 21]. The
+second is CommonsPano, a set of 9 891 public domain, CC0,
+CC BY, and CC BY-SA panoramas that we collected from
+Wikimedia Commons, whose training split gives 148 626
+views from 9336 panoramas. We exclude panoramas where
+metadata suggest that they may have been taken in close
+proximity from any of the benchmark scene locations. We
+will make the CommonsPano dataset publicly available for
+download under the CC BY-SA license.
+The real photos come from MegaScenes [75], whose
+COLMAP reconstructions of Wikimedia Commons photo
+collections provide a one-parameter radial camera with the
+principal point at the image center for each photo. We keep
+the photos in their distorted form, center-cropped to keep the
+principal point centered, and exclude the scenes that show
+the landmarks of the MegaDepth benchmark [43], which
+leaves about 1.21 million views from 14 382 scenes.
+In each epoch, we draw 72 000 views from the panorama
+views, and 72 000 views from MegaScenes, so that the real
+photos make up half of the training data. Each source has its
+own validation split, which we use to monitor the training.
+6. Evaluation
+6.1. Metrics
+The ten evaluation sets use different ground truth camera
+models. To evaluate the accuracy of the estimated camera
+parameters we use model-agnostic metrics, which allows us
+to compare methods regardless of the camera models they fit.
+We use the metrics from AnyCalib [73]. The angular error
+(AE) of an image is the angle between the rays obtained from
+the ground-truth and the estimated camera model, averaged
+over a uniform grid of pixels. The reprojection error (RE)
+is the corresponding average distance in pixels. The vFoV
+and hFoV errors are the absolute differences between the
+ground-truth and the estimated vertical and horizontal fields
+of view. For each error we report the median over the images
+of a benchmark and the mean average accuracy (mAA), the
+area under its recall curve up to 5◦, or 50 pixels for RE using
+AnyCalib’s implementation.
+All tables average these values over the ten benchmarks
+of Sec. 5.1. For each evaluated variant, we train the net-
+work five times with different seeds to evaluate the statistical
+significance of our results. For networks trained by us, we
+report both the mean and standard deviations.
+For each set and method combination we fit the camera
+model the set uses as ground truth or the closest one avail-
+able for the given method (see SM for details). In practice,
+multiple different camera models can describe a single type
+of camera (e.g. fisheye) well enough. In SM we show that
+for current camera calibration networks changing between
+similar models during fit often does not bring significant
+degradation in terms of the actual distortion modeled.
+6.2. Baselines
+We use GeoCalib [78], AnyCalib [73], and UniK3D [60] as
+baselines. We use models released by the authors. GeoCalib
+has separate models for pinhole and distorted cameras. We
+use the appropriate one based on the type of the benchmark
+set, denoted as GeoCalibpin/dist. UniK3D predicts ray maps
+and the implementation of the camera model fit is not public.
+We therefore use our implementation of AnyCalib’s dense
+fitting strategy to obtain the camera parameters. For Any-
+Calib, we evaluate its general version, which was trained on
+both pinhole and distorted cameras (denoted as AnyCalibgen),
+and a combination of specialized versions AnyCalibpin/dist.
+Additionally, we train AnyCalib using our training sched-
+ule, full dataset, and implementation of the dense fit on the
+GPU, which we denote as AnyCalibours. In SM, we also
+evaluate monocular depth estimators [31, 34, 59, 61, 81, 82]
+
+
+Table 2. Camera Calibration Accuracy. Mean and standard deviation over seeds of the median error and mAA, each averaged over the
+ten benchmarks. Runtimes are from an NVIDIA A100 running inference in half precision, one image at a time. Our fit is timed on the
+same machine using 16 CPUs. Bold: best mean. † UniK3D results may be overly optimistic since it was trained on parts of ScanNet++ and
+MegaDepth which are also included in the test sets.
+AE (◦)
+RE (px)
+vFoV (◦)
+hFoV (◦)
+Time (ms)
+Network
+Fit
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (50 px) ↑
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (5◦) ↑
+Net ↓
+Fit ↓
+Total ↓
+GeoCalibpin/dist
+official
+3.028
+47.4
+78.0
+31.6
+6.54
+28.5
+8.34
+26.5
+23.5
+79.4
+102.8
+UniK3D†
+ours, GPU
+3.018
+50.5
+80.6
+28.2
+6.46
+32.4
+8.70
+26.9
+39.2
+1.7
+40.9
+AnyCalibpin/dist
+official
+1.930
+59.5
+54.2
+39.4
+4.23
+34.4
+5.08
+33.2
+12.6
+38.1
+50.7
+AnyCalibgen
+official
+1.975
+58.5
+55.2
+37.7
+4.32
+33.2
+5.31
+30.4
+12.7
+39.9
+52.6
+AnyCalibours
+official
+1.175 ± 0.024
+73.9 ± 0.4
+32.8 ± 1.0
+49.7 ± 0.4
+2.49 ± 0.05
+51.4 ± 0.6
+3.00 ± 0.07
+47.6 ± 0.6
+12.6
+39.4
+52.1
+AnyCalibours
+ours, GPU
+1.175 ± 0.024
+73.9 ± 0.4
+32.8 ± 1.0
+49.7 ± 0.4
+2.49 ± 0.05
+51.4 ± 0.6
+3.00 ± 0.07
+47.6 ± 0.6
+12.7
+1.6
+14.4
+Ours
+ours, CPU
+1.165 ± 0.016
+73.7 ± 0.3
+33.1 ± 0.4
+49.7 ± 0.2
+2.44 ± 0.04
+51.9 ± 0.3
+3.01 ± 0.04
+47.5 ± 0.3
+9.4
+0.3
+9.7
+and feed-forward reconstruction models used with a single
+image [29, 47, 80] as calibration networks for pinhole im-
+ages. The results show that dedicated calibration methods
+outperform them.
+6.3. Results
+Table 2 compares our network to the baselines. Training on
+our data lowers AnyCalib’s error by 40% compared to the
+released model. Moreover, our model is over 5 times faster.
+With the same data and efficient fit implementation, our net-
+work and AnyCalib’s are on par in terms of accuracy, while
+our network takes only 9.7 ms for inference and model fitting
+against 14.4 ms for AnyCalibours. Results for each bench-
+mark individually and with additional baselines are in SM.
+We also perform an evaluation using AnyCalib’s benchmark
+for images with principal points off-center (cropped images)
+and a̸ = 1 (squashed images). The results are provided in
+SM and show that when trained on the same data our results
+are on par with those of AnyCalib.
+Speed-accuracy Tradeoff. Fig. 1 shows the angular error
+mAA against the total runtime on an A100 GPU and a Jetson
+Orin Nano 8 GB with TensorRT for models with different
+backbones. Our models occupy the Pareto-optimal frontier
+making them the fastest choice for a given accuracy level.
+Compared to AnyCalibours, our method takes 33% less time
+on the A100 for the ViT-L model and is 2.6 times faster on
+the Jetson for the ViT-S backbone.
+6.4. Ablation Experiments
+Table 3 varies the output representations of the evaluated
+networks trained with the ViT-L backbone, schedule and data.
+We consider variants without auxiliary dense supervision,
+auxiliary dense supervision using ω instead of AnyCalib’s
+θ, and, a variant using 7 × 7 sparse points instead of 5 ×
+5. We also evaluate our network with a fit that estimates
+c and a freely. As alternative output representations, we
+include a variant that outputs AnyCalib’s θ instead of ω (see
+Sec. 3.1), a variant inspired by [11, 14, 46] that outputs a
+1D profile representing the ray angle at 12 points along the
+image half-diagonal, and a network that directly regresses
+Table 3. Representation Ablation. Mean and standard deviation
+over seeds for the median error and the mAA (%), each averaged
+over the ten benchmarks. Aux: the representation predicted by the
+auxiliary dense branch; ✗: none. ∗significant against the first row
+with p < 0.05. RE and vFoV are provided in SM.
+AE (◦)
+hFoV (◦)
+Variant
+Aux
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (5◦) ↑
+5 × 5 ω
+θ
+1.165 ± 0.016
+73.7 ± 0.3
+3.01 ± 0.04
+47.5 ± 0.3
+5 × 5 ω, free c, a
+θ
+1.173 ± 0.015
+73.6 ± 0.2
+3.01 ± 0.04
+47.4 ± 0.3
+5 × 5 ω
+✗
+1.204 ± 0.021∗72.7 ± 0.5∗3.08 ± 0.05∗46.3 ± 0.3∗
+5 × 5 ω
+ω
+1.183 ± 0.008
+73.5 ± 0.1
+3.05 ± 0.03
+47.3 ± 0.2
+7 × 7 ω
+θ
+1.186 ± 0.012
+73.3 ± 0.3∗3.08 ± 0.04∗47.1 ± 0.2
+5 × 5 θ
+θ
+1.174 ± 0.014
+73.5 ± 0.4
+3.06 ± 0.06
+46.9 ± 0.4∗
+5 × 5 θ
+✗
+1.194 ± 0.024
+73.1 ± 0.2∗3.06 ± 0.08
+46.5 ± 0.2∗
+Radial profile
+θ
+1.184 ± 0.015
+73.4 ± 0.2
+3.06 ± 0.05
+47.0 ± 0.3∗
+Direct regression
+θ
+1.204 ± 0.022∗73.3 ± 0.5
+3.12 ± 0.07∗46.8 ± 0.5∗
+Table 4. Data Ablation. Median error and mAA, each averaged
+over the ten benchmarks. OPg: OpenPano V2 [73], Commons: our
+CommonsPano dataset, MS: MegaScenes [75]. WSD schedule was
+tuned for the full data pipeline.
+Data
+AE (◦)
+Schedule
+Network
+OPg
+Commons
+MS
+Median ↓
+mAA (5◦) ↑
+Step decay [73]
+AnyCalibgen
+✓
+1.975
+58.5
+Ours
+✓
+1.867
+60.5
+WSD [23]
+Ours
+✓
+2.065
+56.8
+✓
+✓
+1.715
+63.8
+✓
+✓
+1.317
+70.0
+✓
+✓
+✓
+1.165
+73.7
+the logarithm of focal length and the single parameter of the
+division model [20].
+We train each model with five different seeds and show
+statistical differences. The differences among the evaluated
+representations are small and mostly insignificant, with the
+exception of the direct regression network and the auxiliary
+dense supervision. Most of the variants are statistically in-
+distinguishable. The direct regression of the division model
+is on par with the other variants on the pinhole benchmarks,
+but falls behind on the distorted benchmarks (see SM). Esti-
+mating c and a in the fit only slightly decreases the accuracy.
+This decrease comes almost entirely from ScanNet++, which
+fits a four-parameter Kannala-Brandt model [28]. These
+
+
+Table 5. Structure-from-Motion. mAA of the relative pose er-
+ror over all image pairs and the share of registered images (%),
+averaged over 100 subsets of 10 images from each of five Photo-
+Tourism [27] scenes and the Rotunda scene [33]; mean ± standard
+deviation over 5 runs of COLMAP.
+Incremental [69]
+Global [57]
+Prior
+mAA(10◦) ↑
+Reg. ↑
+mAA(10◦) ↑
+Reg. ↑
+Photo-
+Tourism
+None
+66.2 ± 0.5
+99.8 ± 0.1
+63.6 ± 0.5
+98.9 ± 0.2
+GeoCalibpinhole [78]
+68.3 ± 0.5
+99.8 ± 0.1
+63.3 ± 0.3
+99.3 ± 0.2
+AnyCalibpinhole [73]
+69.2 ± 0.6
+99.8 ± 0.1
+68.4 ± 0.4
+99.4 ± 0.3
+AnyCalibours
+70.8 ± 0.1
+99.8 ± 0.1
+71.4 ± 0.2
+99.9 ± 0.1
+Ours
+70.8 ± 0.3
+99.8 ± 0.1
+72.3 ± 0.1
+99.6 ± 0.2
+Rotunda
+None
+32.6 ± 0.9
+67.0 ± 0.5
+32.1 ± 1.2
+92.7 ± 1.2
+GeoCalibdist [78]
+38.9 ± 0.4
+71.1 ± 0.3
+40.0 ± 0.8
+98.2 ± 0.1
+AnyCalibdist [73]
+40.8 ± 0.3
+71.6 ± 0.1
+45.4 ± 0.3
+97.2 ± 0.2
+AnyCalibours
+40.7 ± 0.2
+71.7 ± 0.2
+45.3 ± 0.4
+96.6 ± 0.5
+Ours
+40.6 ± 0.4
+71.8 ± 0.2
+47.3 ± 0.3
+96.8 ± 0.0
+results suggest that, given our scale of training data, the spe-
+cific output representation is not as impactful as long as it
+can sufficiently represent various models.
+Table 4 shows how the angular error changes with added
+training data. Both CommonsPano and MegaScenes [75]
+datasets significantly boost performance over OpenPano
+V2 [73]. Unsurprisingly, data plays the most important role
+in terms of accuracy improvement.
+6.5. Downstream Applications
+Beyond direct evaluation of the estimated camera parameters,
+we also evaluate the performance of calibration networks in
+downstream tasks: relative pose estimation [33], SfM [69],
+and feed-forward 3D reconstruction [29, 84]. Extended re-
+sults, including localization [68] and details for all evaluation
+setups are provided in the SM.
+Relative Pose Estimation. We evaluate the compared net-
+works for the task of two-view relative pose estimation with
+radially distorted cameras. We use the Cathedral scene, eval-
+uation setup and baselines from [33]. Fig. 3 shows the speed-
+accuracy tradeoff of different methods including the standard
+non-minimal solver [36], sampling-based solver [33], and
+the 5-point solver [55] used together with the priors for focal
+length and radial distortion provided by camera calibration
+networks. Our network in combination with the 5-point
+solver beats all other methods both in terms of speed and
+accuracy. Poses obtained using our camera priors are harmed
+when the intrinsics are optimized within local optimization,
+showing that it provides a stronger prior than the outlier-
+contaminated two-view geometry.
+Structure-from-Motion and 3D Reconstruction. We eval-
+uate whether a calibration prior improves SfM and feed-
+forward 3D reconstruction on internet photos, for which
+EXIF metadata is often missing or does not provide distor-
+tion priors. We evaluate COLMAP (both incremental [69]
+and global [57]) on five PhotoTourism [27] test scenes that
+30
+50
+100
+200
+300
+30
+40
+50
+60
+70
+Mean runtime per pair (ms)
+Pose mAA at 10◦(%)
+Ours ViT-L
+Ours ViT-B
+AnyCalibours ViT-L
+AnyCalibdist [73]
+GeoCalibdist [78]
+UniK3D [60]
+7pt + sampling [33]
+10pt [36]
+Figure 3. Relative Pose Estimation of Radially Distorted Cam-
+eras. Pose mAA at 10◦over 10 000 image pairs of Cathedral [33]
+against the mean runtime per pair, one point per RANSAC budget
+from 10 to 1000 PoseLib [39] iterations using SuperPoint [15] and
+LightGlue [48] matches. A network adds its forward pass and fit
+on an A100, twice per pair to RANSAC runtime on the CPU. The
+intrinsics provided by networks were combined with the 5-point
+solver [55] to obtain initial models with local optimization either
+only for pose (dashed lines) or also for the intrinsics (solid lines).
+do not appear in our training data and the Rotunda scene
+from [33]. We also evaluate four feed-forward multi-view
+reconstruction methods [29, 47, 80, 84] on the Cathedral
+scene [33] and the Zip-NeRF dataset [3] (using images be-
+fore undistortion). For each scene we sample 100 subsets
+containing 10 images. We compare the methods with priors
+provided by camera calibration networks against no prior.
+The results are shown in Tab. 5 for COLMAP and Tab. 6
+for the feed-forward models. For COLMAP using the priors
+from camera calibration networks leads to improvements
+with AnyCalib and our method performing best. Without
+camera priors the feed-forward methods perform poorly.
+With priors added the accuracy rises significantly with our
+method performing best or close to best.
+7. Conclusion
+We have shown that using intermediate dense representations
+is not necessary for camera calibration networks and using a
+sparse representation is more computationally efficient while
+achieving the same accuracy. Our method is intentionally
+simple and builds on existing components. We show that this
+is sufficient as the network accuracy can be boosted the most
+by improving the training data, which we help by contribut-
+ing our own dataset. We also show how camera calibration
+networks can aid performance in multiple downstream 3D
+vision tasks. As a limitation, outside of one experiment with
+cropped and squashed images, our method assumes radially
+symmetric distortion with the principal point at the image
+
+
+Table 6. Feed-Forward 3D Reconstruction of Distorted Im-
+ages. mAA(5◦) ↑of the relative pose error over all image pairs,
+averaged over 100 subsets of 10 frames from each of four Zip-
+NeRF [3] scenes and over 100 subsets of 10 covisible images of
+Cathedral [33]. † Takes no intrinsics: with a prior it gets the undis-
+torted frames only.
+Prior
+Pi3X [84]
+MapAnything [29]
+DA3† [47]
+VGGT-Ω† [80]
+Zip-NeRF
+None
+4.5
+4.0
+2.9
+3.5
+GeoCalibdist [78]
+31.9
+32.1
+48.9
+44.2
+UniK3D [60]
+23.3
+23.9
+31.4
+27.6
+AnyCalibdist [73]
+57.9
+40.7
+66.7
+61.2
+AnyCalibours
+68.9
+41.1
+69.3
+64.1
+Ours
+67.6
+41.1
+69.5
+64.4
+Cathedral
+None
+14.4
+10.4
+13.8
+10.7
+GeoCalibdist [78]
+33.9
+26.6
+31.6
+36.7
+UniK3D [60]
+8.7
+7.9
+12.2
+10.4
+AnyCalibdist [73]
+29.7
+25.0
+32.3
+37.6
+AnyCalibours
+38.0
+30.5
+31.9
+37.5
+Ours
+40.1
+31.9
+32.5
+37.6
+center and square pixels; currently it does not model small
+realistic deviations from these assumptions (e.g., a slightly
+off-center principal point) or tangential distortion, which we
+leave for future work.
+LLM Usage Statement
+We have used Claude Code with Opus 5.5 to implement the
+method, evaluation and data scrapers. We have also used it
+to assist with writing, generate figures and tables.
+Acknowledgments
+This research was supported by the EU NextGenerationEU
+through the Recovery and Resilience Plan for Slovakia un-
+der the project No. 09I02-03-V01-00029 and the Czech
+Science Foundation (GACR) through JUNIOR STAR Grant
+No. 22-23183M. Part of research results were obtained using
+computational resources procured within the National Com-
+petence Centre for High-Performance Computing project
+(Project Code: 311070AKF2), funded by the European Re-
+gional Development Fund under the Operational Programme
+Integrated Infrastructure 2014–2020. Part of the research
+results were obtained using computational resources funded
+by the European Union – NextGenerationEU through the
+Recovery and Resilience Plan for Slovakia under Project No.
+17I03-04-P02-00001: Development and Construction of a
+Supercomputer for the National Supercomputing Centre.
+References
+[1] Relja Arandjelovi´c, Petr Gronat, Akihiko Torii, Tomas Pajdla,
+and Josef Sivic. NetVLAD: CNN architecture for weakly
+supervised place recognition. In IEEE/CVF Conference on
+Computer Vision and Pattern Recognition, 2016. 13
+[2] Iro Armeni, Sasha Sax, Amir R. Zamir, and Silvio Savarese.
+Joint 2D-3D-semantic data for indoor scene understanding.
+arXiv preprint arXiv:1702.01105, 2017. 6, 7, 9
+[3] Jonathan T. Barron, Ben Mildenhall, Dor Verbin, Pratul P.
+Srinivasan, and Peter Hedman. Zip-NeRF: Anti-aliased grid-
+based neural radiance fields. In IEEE/CVF International
+Conference on Computer Vision, 2023. 8, 9, 12
+[4] Vojtˇech Bartl, Jakub ˇSpaˇnhel, Petr Dobeˇs, Roman Jur´anek,
+and Adam Herout. Automatic camera calibration by land-
+marks on rigid objects. Machine vision and applications, 32
+(1):2, 2021. 2
+[5] Jean-Charles Bazin and Marc Pollefeys. 3-line RANSAC
+for orthogonal vanishing point detection. In 2012 IEEE/RSJ
+International Conference on Intelligent Robots and Systems,
+pages 4282–4287. IEEE, 2012. 2
+[6] Jean-Charles Bazin, Yongduek Seo, C´edric Demonceaux, Pas-
+cal Vasseur, Katsushi Ikeuchi, Inso Kweon, and Marc Polle-
+feys. Globally optimal line clustering and vanishing point
+estimation in Manhattan world. In 2012 IEEE Conference
+on Computer Vision and Pattern Recognition, pages 638–645.
+IEEE, 2012. 2
+[7] Oleksandr Bogdan, Viktor Eckstein, Francois Rameau, and
+Jean-Charles Bazin. DeepCalib: A deep learning approach for
+automatic intrinsic calibration of wide field-of-view cameras.
+In Proceedings of the 15th ACM SIGGRAPH European Con-
+ference on Visual Media Production (CVMP), pages 6:1–6:10,
+2018. 2
+[8] Christophe Bolduc, Justine Giroux, Marc H´ebert, Claude
+Demers, and Jean-Franc¸ois Lalonde. Beyond the pixel: a
+photometrically calibrated hdr dataset for luminance and color
+prediction. In 2023 IEEE/CVF International Conference on
+Computer Vision (ICCV), pages 8037–8047. IEEE, 2023. 6
+[9] Duane C. Brown.
+Close-range camera calibration.
+Pho-
+togrammetric Engineering, 37(8):855–866, 1971. 1, 2, 3, 4,
+13
+[10] Michael Burri, Janosch Nikolic, Pascal Gohl, Thomas Schnei-
+der, Joern Rehder, Sammy Omari, Markus W. Achtelik, and
+Roland Siegwart. The EuRoC micro aerial vehicle datasets.
+The International Journal of Robotics Research, 35(10):1157–
+1163, 2016. 11, 12
+[11] Federico Camposeco, Torsten Sattler, and Marc Pollefeys.
+Non-parametric structure-based calibration of radially sym-
+metric cameras. In Proceedings of the IEEE International
+Conference on Computer Vision, pages 2192–2200, 2015. 2,
+3, 4, 7
+[12] Bruno Caprile and Vincent Torre. Using vanishing points for
+camera calibration. International Journal of Computer Vision,
+4(2):127–139, 1990. 2
+[13] Chin-Kai Chang, Jiaping Zhao, and Laurent Itti. DeepVP:
+Deep learning for vanishing point detection on 1 million
+street view images. In 2018 IEEE International Conference
+on Robotics and Automation (ICRA), pages 4496–4503. IEEE,
+2018. 2
+[14] Andrea Porfiri Dal Cin, Francesco Azzoni, Giacomo Boracchi,
+and Luca Magri. Revisiting calibration of wide-angle radially
+symmetric cameras. In European Conference on Computer
+Vision, pages 214–230. Springer, 2024. 1, 3, 7, 5
+[15] Daniel DeTone, Tomasz Malisiewicz, and Andrew Rabi-
+novich. SuperPoint: Self-supervised interest point detection
+and description. In 2018 IEEE/CVF conference on computer
+
+
+vision and pattern recognition workshops (CVPRW), pages
+224–236. IEEE, 2018. 8, 11, 13
+[16] Alexey Dosovitskiy, Lucas Beyer, Alexander Kolesnikov,
+Dirk Weissenborn, Xiaohua Zhai, Thomas Unterthiner,
+Mostafa Dehghani, Matthias Minderer, Georg Heigold, Syl-
+vain Gelly, Jakob Uszkoreit, and Neil Houlsby. An image is
+worth 16x16 words: Transformers for image recognition at
+scale. In International Conference on Learning Representa-
+tions, 2021. 3, 5
+[17] Ruxiao Duan, Erin Hong, Dongxu Zhao, Eric Turner, Alex
+Wong, and Yunwen Zhou. Fisheye3R: Adapting unified 3D
+feed-forward foundation models to fisheye lenses. In Euro-
+pean Conference on Computer Vision, pages 1–19. Springer,
+2026. 3
+[18] Mark´eta Dubsk´a and Adam Herout. Real projective plane
+mapping for detection of orthogonal vanishing points. In
+Proceedings of the British Machine Vision Conference, pages
+90.1–90.10. BMVA Press, 2013. 1, 2
+[19] Jakob Engel, Vladyslav Usenko, and Daniel Cremers. A
+photometrically calibrated benchmark for monocular visual
+odometry. arXiv preprint arXiv:1607.02555, 2016. 6, 8, 10
+[20] Andrew W Fitzgibbon. Simultaneous linear estimation of
+multiple view geometry and lens distortion. In Proceedings
+of the 2001 IEEE Computer Society Conference on Computer
+Vision and Pattern Recognition. CVPR 2001, pages I–125–I–
+132. IEEE, 2001. 1, 2, 3, 7, 5, 11
+[21] Marc-Andr´e Gardner, Kalyan Sunkavalli, Ersin Yumer, Xi-
+aohui Shen, Emiliano Gambaretto, Christian Gagn´e, and
+Jean-Franc¸ois Lalonde. Learning to predict indoor illumi-
+nation from a single image. ACM Trans. Graph., 36(6):176:1–
+176:14, 2017. 6
+[22] Christopher Geyer and Kostas Daniilidis. A unifying theory
+for central panoramic systems and practical implications. In
+ECCV, 2000. 2, 1
+[23] Alexander H¨agele, Elie Bakouch, Atli Kosson, Loubna
+Ben Allal, Leandro Von Werra, and Martin Jaggi. Scaling
+laws and compute-optimal training beyond fixed training dura-
+tions. In Advances in Neural Information Processing Systems,
+2024. 5, 7
+[24] Xiankang He, Guangkai Xu, Bo Zhang, Hao Chen, Ying
+Cui, and Dongyan Guo. DiffCalib: Reformulating monocular
+camera calibration as diffusion-based dense incident map gen-
+eration. In Proceedings of the AAAI Conference on Artificial
+Intelligence, pages 3428–3436, 2025. 3
+[25] Yannick Hold-Geoffroy, Kalyan Sunkavalli, Jonathan Eisen-
+mann, Matthew Fisher, Emiliano Gambaretto, Sunil Hadap,
+and Jean-Franc¸ois Lalonde. A perceptual measure for deep
+single image camera calibration. In Proceedings of the IEEE
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 2354–2363, 2018. 2
+[26] Linyi Jin, Jianming Zhang, Yannick Hold-Geoffroy, Oliver
+Wang, Kevin Matzen, Matthew Sticha, and David F. Fouhey.
+Perspective fields for single image camera calibration. In
+CVPR, 2023. 1, 3
+[27] Yuhe Jin, Dmytro Mishkin, Anastasiia Mishchuk, Jiri Matas,
+Pascal Fua, Kwang Moo Yi, and Eduard Trulls. Image match-
+ing across wide baselines: From paper to practice. Interna-
+tional Journal of Computer Vision, 129(2):517–547, 2021. 8,
+11, 12
+[28] Juho Kannala and Sami S. Brandt. A generic camera model
+and calibration method for conventional, wide-angle, and fish-
+eye lenses. IEEE TPAMI, 28(8):1335–1340, 2006. 1, 2, 3, 4,
+7
+[29] Nikhil Keetha, Norman M¨uller, Johannes Sch¨onberger,
+Lorenzo Porzi, Yuchen Zhang, Tobias Fischer, Arno
+Knapitsch, Duncan Zauss, Ethan Weber, Nelson An-
+tunes, Jonathon Luiten, Manuel Lopez-Antequera, Samuel
+Rota Bul`o, Christian Richardt, Deva Ramanan, Sebastian
+Scherer, and Peter Kontschieder. MapAnything: Universal
+feed-forward metric 3D reconstruction. In 3DV, 2026. 2, 3, 7,
+8, 9, 1, 5, 12, 13
+[30] Bogdan Khomutenko, Ga¨etan Garcia, and Philippe Martinet.
+An enhanced unified camera model.
+IEEE Robotics and
+Automation Letters, 1(1):137–144, 2016. 1, 2, 3
+[31] Karim Knaebel, Gonzalo Martin Garcia, Christian Schmidt,
+Ilya Fradlin, Lucas Nunes, Daan de Geus, and Bastian
+Leibe. SurGe: Improved surface geometry in point maps.
+In NeurIPS, 2026. 3, 6, 1, 5, 9
+[32] Viktor Kocur and Milan Ft´aˇcnik. Traffic camera calibration
+via vehicle vanishing point detection. In International confer-
+ence on artificial neural networks, pages 628–639. Springer,
+2021. 2
+[33] Viktor
+Kocur,
+Charalambos
+Tzamos,
+Yaqing
+Ding,
+Zuzana Berger Haladova, Torsten Sattler, and Zuzana
+Kukelova.
+Are minimal radial distortion solvers really
+necessary for relative pose estimation?
+IJCV, 134(2):48,
+2026. 2, 6, 8, 9, 3, 4, 10, 11, 12, 13
+[34] Lingyu Kong, Ruicheng Li, Ruicheng Wang, Sicheng Xu,
+Chengtang Yao, Jianfeng Xiang, and Jiaolong Yang. MoGe-3:
+Fine-detail monocular geometry estimation with self-guided
+sparse volumetric refinement. In NeurIPS, 2026. 3, 6, 1, 5, 9
+[35] Zuzana Kukelova, Martin Bujnak, and Tomas Pajdla. Real-
+time solution to the absolute pose problem with unknown
+radial distortion and focal length. In IEEE International
+Conference on Computer Vision, 2013. 2, 13
+[36] Zuzana Kukelova, Jan Heller, Martin Bujnak, Andrew Fitzgib-
+bon, and Tomas Pajdla. Efficient solution to the epipolar
+geometry for radially distorted cameras. In ICCV, pages
+2309–2317, 2015. 8, 11
+[37] Yann Labb´e, Lucas Manuelli, Arsalan Mousavian, Stephen
+Tyree, Stan Birchfield, Jonathan Tremblay, Justin Carpentier,
+Mathieu Aubry, Dieter Fox, and Josef Sivic. MegaPose: 6D
+Pose Estimation of Novel Objects via Render & Compare. In
+CoRL. 1
+[38] Siu Kwan Lam, Antoine Pitrou, and Stanley Seibert. Numba:
+A LLVM-based Python JIT compiler. In Proceedings of the
+Second Workshop on the LLVM Compiler Infrastructure in
+HPC, 2015. 2, 4
+[39] Viktor Larsson and contributors. PoseLib - Minimal Solvers
+for Camera Pose Estimation, 2020. 8, 11, 13
+[40] Viktor Larsson, Zuzana Kukelova, and Yinqiang Zheng. Mak-
+ing minimal solvers for absolute pose estimation compact and
+robust. In 2017 IEEE International Conference on Computer
+Vision (ICCV), pages 2335–2343. IEEE, 2017. 2, 4, 13
+
+
+[41] Matthew J. Leotta, David Russell, and Andrew Matrai. On
+the maximum radius of polynomial lens distortion. In WACV,
+2022. 2
+[42] Boying Li, Cheng Zhang, Weirong Chen, Guyuan Chen,
+Daniel Cremers, Jianfei Cai, Ian Reid, and Hamid Rezatofighi.
+CalibAnyView: Beyond single-view camera calibration in the
+wild. arXiv preprint arXiv:2605.14615, 2026. 3
+[43] Zhengqi Li and Noah Snavely. MegaDepth: Learning single-
+view depth prediction from internet photos. In CVPR, 2018.
+6, 7, 8, 9, 10
+[44] Erich Liang, Roma Bhattacharjee, Sreemanti Dey, Rafael
+Moschopoulos, Caitlin Wang, Michel Liao, Grace Tan, An-
+drew Wang, Karhan Kayan, Stamatis Alexandropoulos, and
+Jia Deng. InFlux: A benchmark for self-calibration of dy-
+namic intrinsics of video cameras. In NeurIPS, 2025. 6, 3, 4,
+8, 10
+[45] Erich Liang, Caleb Kha-Uong, Chinmaya Saran, Sreemanti
+Dey, David W. Liu, Junhan Ouyang, Benjamin Zhou, and
+Jia Deng. InFlux++: Real and synthetic data for estimating
+dynamic camera intrinsics. In ECCV, 2026. 6, 3, 4, 8, 10
+[46] Kang Liao, Chunyu Lin, and Yao Zhao. A deep ordinal dis-
+tortion estimation approach for distortion rectification. IEEE
+Transactions on Image Processing, 30:3362–3375, 2021. 3, 7
+[47] Haotong Lin, Sili Chen, Jun Hao Liew, Donny Y. Chen,
+Zhenyu Li, Yang Zhao, Sida Peng, Hengkai Guo, Xiaowei
+Zhou, Guang Shi, Jiashi Feng, and Bingyi Kang. Depth Any-
+thing 3: Recovering the visual space from any views. In ICLR,
+2026. 3, 7, 8, 9, 1, 5, 12, 13
+[48] Philipp Lindenberger, Paul-Edouard Sarlin, and Marc Polle-
+feys. LightGlue: Local feature matching at light speed. In
+2023 IEEE/CVF international conference on computer vision
+(ICCV), pages 17581–17592. IEEE, 2023. 8, 11, 13
+[49] Yaroslava Lochman, Oles Dobosevych, Rostyslav Hryniv, and
+James Pritts. Minimal solvers for single-view lens-distorted
+camera auto-calibration. In Proceedings of the IEEE/CVF
+Winter Conference on Applications of Computer Vision, pages
+2887–2896, 2021. 2
+[50] Manuel Lopez-Antequera, Roger Mar´ı, Pau Gargallo, Yubin
+Kuang, Javier Gonzalez-Jimenez, and Gloria Haro. Deep
+single image camera calibration with radial distortion. In Pro-
+ceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR), pages 11817–11825, 2019.
+1, 2
+[51] Ilya Loshchilov and Frank Hutter. Decoupled weight decay
+regularization. In ICLR, 2019. 5
+[52] David G. Lowe.
+Distinctive image features from scale-
+invariant keypoints. International Journal of Computer Vision,
+60(2):91–110, 2004. 12
+[53] Christopher Mei and Patrick Rives. Single view point om-
+nidirectional camera calibration from planar grids. In ICRA,
+2007. 2, 3, 4, 1
+[54] Raul Mur-Artal, Jose Maria Martinez Montiel, and Juan D
+Tardos. ORB-SLAM: A versatile and accurate monocular
+SLAM system. IEEE transactions on robotics, 31(5):1147–
+1163, 2015. 1
+[55] David Nist´er. An efficient solution to the five-point relative
+pose problem. IEEE TPAMI, 26(6):756–770, 2004. 8, 11
+[56] Maxime Oquab, Timoth´ee Darcet, Th´eo Moutakanni, Huy Vo,
+Marc Szafraniec, Vasil Khalidov, Pierre Fernandez, Daniel
+Haziza, Francisco Massa, Alaaeldin El-Nouby, et al. DINOv2:
+Learning robust visual features without supervision. TMLR,
+2024. 3, 5
+[57] Linfei Pan, D´aniel Bar´ath, Marc Pollefeys, and Johannes L.
+Sch¨onberger. Global structure-from-motion revisited. In
+European Conference on Computer Vision. Springer, 2024. 2,
+8, 11, 12
+[58] Mikael Persson and Klas Nordberg. Lambda twist: An ac-
+curate fast robust perspective three point (P3P) solver. In
+European Conference on Computer Vision, 2018. 13
+[59] Luigi Piccinelli, Yung-Hsu Yang, Christos Sakaridis, Mattia
+Segu, Siyuan Li, Luc Van Gool, and Fisher Yu. UniDepth:
+Universal monocular metric depth estimation. In CVPR, 2024.
+3, 6, 1, 5, 9
+[60] Luigi Piccinelli, Christos Sakaridis, Mattia Segu, Yung-Hsu
+Yang, Siyuan Li, Wim Abbeloos, and Luc Van Gool. UniK3D:
+Universal camera monocular 3D estimation. In CVPR, 2025.
+1, 3, 6, 8, 9, 11, 13
+[61] Luigi Piccinelli, Christos Sakaridis, Yung-Hsu Yang, Mat-
+tia Segu, Siyuan Li, Wim Abbeloos, and Luc Van Gool.
+UniDepthV2: Universal monocular metric depth estimation
+made simpler. IEEE TPAMI, 48(3):2354–2367, 2026. 3, 6, 1,
+5, 9
+[62] James Pritts, Zuzana Kukelova, Viktor Larsson, and Ondˇrej
+Chum. Radially-distorted conjugate translations. In Proceed-
+ings of the IEEE conference on computer vision and pattern
+recognition, pages 1993–2001, 2018. 2
+[63] James Pritts, Zuzana Kukelova, Viktor Larsson, Yaroslava
+Lochman, and Ondˇrej Chum. Minimal solvers for rectifying
+from radially-distorted conjugate translations. IEEE Transac-
+tions on Pattern Analysis and Machine Intelligence, 43(11):
+3931–3948, 2021. 2
+[64] Yiming Qian and James H Elder. A reliable online method
+for joint estimation of focal length and camera rotation. In
+European Conference on Computer Vision, pages 249–265.
+Springer, 2022. 2
+[65] Ren´e Ranftl, Alexey Bochkovskiy, and Vladlen Koltun. Vi-
+sion transformers for dense prediction. In ICCV, 2021. 3, 5,
+2
+[66] Paul-Edouard Sarlin, Cesar Cadena, Roland Siegwart, and
+Marcin Dymczyk. From coarse to fine: Robust hierarchi-
+cal localization at large scale. In IEEE/CVF Conference on
+Computer Vision and Pattern Recognition, 2019. 13
+[67] Paul-Edouard
+Sarlin,
+Mihai
+Dusmanu,
+Johannes
+L.
+Sch¨onberger, Pablo Speciale, Lukas Gruber, Viktor Larsson,
+Ondrej Miksik, and Marc Pollefeys. LaMAR: Benchmarking
+localization and mapping for augmented reality. In ECCV,
+2022. 6, 7, 9
+[68] Torsten Sattler, Will Maddern, Carl Toft, Akihiko Torii, Lars
+Hammarstrand, Erik Stenborg, Daniel Safari, Masatoshi Oku-
+tomi, Marc Pollefeys, Josef Sivic, Fredrik Kahl, and Tomas
+Pajdla. Benchmarking 6DOF outdoor visual localization in
+changing conditions. In IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, 2018. 8, 13
+
+
+[69] Johannes L. Sch¨onberger and Jan-Michael Frahm. Structure-
+from-motion revisited. In Proceedings of the IEEE Confer-
+ence on Computer Vision and Pattern Recognition (CVPR),
+pages 4104–4113, 2016. 1, 2, 8, 11, 12
+[70] Thomas Sch¨ops, Viktor Larsson, Marc Pollefeys, and Torsten
+Sattler. Why having 10,000 parameters in your camera model
+is better than twelve. In Proceedings of the IEEE/CVF Con-
+ference on Computer Vision and Pattern Recognition, pages
+2535–2544, 2020. 2
+[71] Jakub Sochor, Roman Jur´anek, and Adam Herout. Traffic
+surveillance camera calibration by 3D model bounding box
+alignment for accurate vehicle speed measurement. Computer
+vision and image understanding, 161:87–98, 2017. 1, 4
+[72] Zachary Teed and Jia Deng. RAFT: Recurrent all-pairs field
+transforms for optical flow. In ECCV, 2020. 5, 2
+[73] Javier Tirado-Gar´ın and Javier Civera.
+AnyCalib: On-
+manifold learning for model-agnostic single-view camera
+calibration. In 2025 IEEE/CVF International Conference on
+Computer Vision (ICCV), pages 8044–8055. IEEE, 2025. 1,
+2, 3, 4, 5, 6, 7, 8, 9, 11, 13
+[74] Roger Y. Tsai. A versatile camera calibration technique for
+high-accuracy 3D machine vision metrology using off-the-
+shelf TV cameras and lenses. IEEE Journal on Robotics and
+Automation, 3(4):323–344, 1987. 2
+[75] Joseph Tung, Gene Chou, Ruojin Cai, Guandao Yang, Kai
+Zhang, Gordon Wetzstein, Bharath Hariharan, and Noah
+Snavely. MegaScenes: Scene-level view synthesis at scale.
+In ECCV, 2024. 2, 6, 7, 8, 4
+[76] Vladyslav Usenko, Nikolaus Demmel, and Daniel Cremers.
+The double sphere camera model. In 3DV, 2018. 2
+[77] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszko-
+reit, Llion Jones, Aidan N. Gomez, Łukasz Kaiser, and Illia
+Polosukhin. Attention is all you need. In NeurIPS, 2017. 5, 2
+[78] Alexander Veicht, Paul-Edouard Sarlin, Philipp Lindenberger,
+and Marc Pollefeys. GeoCalib: Learning single-image cali-
+bration with geometric optimization. In European Conference
+on Computer Vision, pages 1–20. Springer, 2024. 1, 3, 6, 8, 9,
+11, 13
+[79] Nobuhiko Wakai, Satoshi Sato, Yasunori Ishii, and Takayoshi
+Yamashita. Deep single image camera calibration by heatmap
+regression to recover fisheye images under Manhattan world
+assumption. In 2024 IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 11884–11894.
+IEEE, 2024. 2
+[80] Jianyuan Wang, Minghao Chen, Shangzhan Zhang, Nikita
+Karaev, Johannes Sch¨onberger, Patrick Labatut, Piotr Bo-
+janowski, David Novotny, Andrea Vedaldi, and Christian
+Rupprecht. VGGT-Ω. In CVPR, pages 21486–21499, 2026.
+3, 7, 8, 9, 1, 5, 12, 13
+[81] Ruicheng Wang, Sicheng Xu, Cassie Dai, Jianfeng Xiang,
+Yu Deng, Xin Tong, and Jiaolong Yang. MoGe: Unlocking
+accurate monocular geometry estimation for open-domain
+images with optimal training supervision. In CVPR, 2025. 3,
+6, 1, 5, 9
+[82] Ruicheng Wang, Sicheng Xu, Yue Dong, Yu Deng, Jianfeng
+Xiang, Zelong Lv, Guangzhong Sun, Xin Tong, and Jiaolong
+Yang. MoGe-2: Accurate monocular geometry with metric
+scale and sharp details. In NeurIPS, 2025. 3, 6, 1, 5, 9
+[83] Wenshan Wang, Delong Zhu, Xiangwei Wang, Yaoyu Hu,
+Yuheng Qiu, Chen Wang, Yafei Hu, Ashish Kapoor, and
+Sebastian Scherer. TartanAir: A dataset to push the limits of
+visual SLAM. In IEEE/RSJ IROS, 2020. 6, 7, 9
+[84] Yifan Wang, Jianjun Zhou, Haoyi Zhu, Wenzheng Chang,
+Yang Zhou, Zizun Li, Junyi Chen, Jiangmiao Pang, Chun-
+hua Shen, and Tong He. π3: Permutation-equivariant visual
+geometry learning. In ICLR, 2026. 2, 8, 9, 1, 5, 12, 13
+[85] Scott Workman, Connor Greenwell, Menghua Zhai, Ryan
+Baltenberger, and Nathan Jacobs. DeepFocal: A method
+for direct focal length estimation. In IEEE International
+Conference on Image Processing (ICIP), pages 1369–1373,
+2015. 2
+[86] Botao Ye, Marc Pollefeys, Ming-Hsuan Yang, and Abhijit
+Kundu. OmniPoint: Universal monocular metric pointcloud
+from any camera. In European Conference on Computer
+Vision, pages 564–582. Springer, 2026. 3
+[87] Chandan Yeshwanth, Yueh-Cheng Liu, Matthias Nießner, and
+Angela Dai. ScanNet++: A high-fidelity dataset of 3D indoor
+scenes. In ICCV, 2023. 6, 1, 3, 8, 10
+[88] Jason Zhang, Amy Lin, Moneish Kumar, Tzu-Hsuan Yang,
+Deva Ramanan, and Shubham Tulsiani. Cameras as rays:
+Pose estimation via ray diffusion. In International conference
+on learning representations, 2024. 3
+[89] Zhengyou Zhang. A flexible new technique for camera cali-
+bration. IEEE Transactions on pattern analysis and machine
+intelligence, 22(11):1330–1334, 2000. 1, 2
+[90] Zichao Zhang, Torsten Sattler, and Davide Scaramuzza. Ref-
+erence pose generation for long-term visual localization via
+learned features and view synthesis. International Journal of
+Computer Vision, 129:821–844, 2021. 13
+[91] Shengjie Zhu, Abhinav Kumar, Masa Hu, and Xiaoming Liu.
+Tame a wild camera: In-the-wild monocular camera calibra-
+tion. Advances in Neural Information Processing Systems,
+36:45137–45149, 2023. 1, 3
+
+
+LiteCalib: Fast, Model-Agnostic Single-View Camera Calibration
+Supplementary Material
+Table 7.
+Camera models.
+The fitted camera models, their
+acronyms, their number of distortion parameters (Dist.) and the
+benchmarks fitted with them by default.
+Camera model
+Acronym Dist.
+Benchmarks
+Pinhole
+Pinhole
+0
+S2D3D, TartanAir, MegaDepth, LaMAR
+Brown-Conrady [9]
+BC-n
+n
+MD-radial (BC-1), InFlux(++) (BC-2)
+Kannala-Brandt [28]
+KB-n
+n
+ScanNet++ (KB-4)
+Unified camera model [22, 53]
+UCM
+1
+Mono
+Enhanced UCM [30]
+EUCM
+2
+–
+Division [20]
+Division
+1
+Cathedral
+8. Overview
+In this Supplementary Material we provide additional infor-
+mation related to the main paper including extended results
+and experiments. For clarity, all table and section labels of
+SM start with S. In Sec. 9 we provide more details on the
+camera models used for evaluation (Sec. 6.1 the main paper).
+Section 10 provides extended results for Sec. 3.3 and Ta-
+ble 1 in the main paper which show that using only a sparse
+subset of points during camera model fitting is sufficient.
+In Sec. 11 we provide more details on the neural network
+architecture and training. Sec. 12 provides more information
+on the data used for both training and evaluation. Extended
+results for direct evaluation of the estimated camera models
+and more details about the evaluation details are provided
+in Sec. 13. The extended results show comparison for indi-
+vidual benchmarks, more metrics and comparison against
+MDEs [31, 34, 59, 61, 81, 82] and feed-forward reconstruc-
+tion methods [29, 47, 80, 84]. We also show (Sec. 13.2)
+how our method performs when trained and evaluated on
+edited images where the assumptions of the principal point
+c in center and aspect ratio a = 1 do not hold. Sec. 14
+provides more details on the downstream evaluation as well
+as additional experiments including localization (Sec. 14.4).
+9. Camera Models
+Tab. 7 lists the camera models whose intrinsics are fitted
+in our experiments and the acronyms used for them in the
+following tables, where BC-n and KB-n have n distortion
+coefficients. Besides its distortion parameters, every model
+has the focal length f, the principal point c and the aspect
+ratio a of (1). Our network can fit the same camera models
+as AnyCalib [73]. We therefore follow its evaluation strat-
+egy: each benchmark is fitted with one model by default.
+GeoCalib’s distorted weights support only BC-1 and the di-
+vision model, so GeoCalib fits BC-1 on InFlux and InFlux++
+and the division model on ScanNet++ and Mono. EUCM
+appears only among the cameras of our training views.
+10. Sparse Fields: All Results
+Tab. 8 gives AnyCalib’s fit on every point layout, per bench-
+mark, in its released PyTorch implementation and compiled
+with Numba: the mean angular error of the released calibra-
+tor on the dense field, the change of it for each fit, and the fit
+time for each fitted camera model on the CPU and the GPU.
+Similar to the results shown in the main paper, the extended
+evaluation shows that using only a sparse subset of points is
+sufficient with the exception of the 3 × 3 configuration on
+ScanNet++ [87] where the four parameter Kannala-Brandt
+model [28] is used as ground truth. The results also show
+that using 10 instead of 2 iterations does not bring improve-
+ments in terms of accuracy while increasing the runtime.
+Moreover, fixing c to image center and a = 1 brings slight
+improvement in terms of accuracy. This is expected as the
+evaluated model was trained using only synthetically ren-
+dered views where these assumptions were true. Fixing c
+and a during optimization also brings small improvements
+in terms of runtime.
+Tab. 9 repeats the experiment on the edited (stretched and
+cropped) images of Stanford2D3D, TartanAir and LaMAR as
+used by AnyCalib [73], with the officially released AnyCalib
+model trained on edited images and the pinhole model fitted
+with c and a estimated. Even for edited images using a
+sparse output leads to negligible decrease in accuracy.
+Tab. 10 fits the networks’ outputs on ScanNet++ with cam-
+era models other than the KB-4 that is used for its ground
+truth. For AnyCalibgen and AnyCalibours, KB-1 to KB-4 and
+UCM are within 0.02◦of each other in every row, and only
+the division model is less accurate. This suggests that the
+errors in the intermediate representation θ and the rays p
+provided by AnyCalib models are high enough that after
+fitting, all models provide roughly the same camera models
+despite using different model formulations and numbers of
+free parameters. Our 5 × 5 output favors the models with
+fewer parameters: KB-4 is the least accurate and UCM the
+most, ahead of AnyCalibours’s dense fit. This is evidenced
+by the significant gap (0.3◦difference in terms of the 95-
+th percentile and mean error). These results suggest that
+for downstream applications fitting models with fewer pa-
+rameters may be beneficial when using our network while
+providing the same accuracy in terms of modeling the distor-
+tion.
+11. Network Details
+This section completes the description of the sparse head
+and the auxiliary dense branch of Sec. 4.
+
+
+Table 8. Sparse fits of AnyCalib’s field, per benchmark. AnyCalib’s fit in its released implementation (PyTorch, GPU) and our
+implementation of it compiled with Numba (CPU / GPU). Mean angular error: in degrees for the official implementation [73] on the dense
+field, as the change relative to it otherwise. Iter.: Gauss-Newton iterations. Fit time per image for each fitted camera model, on the CPU / the
+GPU.
+Pinhole ↓
+Distorted ↓
+Fit time [ms] ↓, CPU / GPU
+Fit
+Points
+#pts Iter. S2D3D TartanAir MegaDepth LaMAR
+MD
+SN++
+Mono
+Pinhole
+BC-1
+KB-4
+UCM
+AnyCalib [73]
+Dense
+∼105
+10
+2.10◦
+2.51◦
+2.37◦
+1.52◦
+2.42◦
+2.14◦
+2.55◦
+– / 22.8
+– / 31.3
+– / 98.9
+– / 27.7
+Dense, c, a fixed ∼105
+10
+−0.3%
+−0.3%
+−0.4%
+−0.4%
+−0.3%
+−0.2%
+−0.5%
+– / 22.8
+– / 31.2
+– / 92.5
+– / 27.9
+99 × 99
+9801
+10
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+−0.1%
+– / 22.5
+– / 30.5
+– / 91.8
+– / 27.3
+25 × 25
+625
+10
+−0.2%
+−0.1%
+−0.1%
++0.1%
+−0.1%
+0.0%
+−0.5%
+– / 22.1
+– / 29.6
+– / 89.0
+– / 26.7
+7 × 7
+49
+10
+−1.3%
+−0.5%
++0.3%
++0.6%
+0.0%
+−0.2%
+−1.9%
+– / 21.5
+– / 28.9
+– / 88.3
+– / 25.9
+5 × 5
+25
+10
+−1.8%
+−0.6%
++0.4%
++1.2%
++0.2%
++5.4%
+−1.7%
+– / 21.3
+– / 28.9
+– / 87.7
+– / 25.9
+3 × 3
+9
+10
+−3.2%
++0.1%
++1.3%
++3.0%
+−0.4% +1746% +3.0%
+– / 21.3
+– / 28.7
+– / 87.6
+– / 25.7
+Ours
+(Numba)
+c, a free
+Dense
+∼105
+2
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+−0.1% 25.4 / 1.43
+40.0 / 1.90
+69.0 / 3.19 26.4 / 1.33
+10
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+74.0 / 2.47 103.8 / 3.22 84.5 / 7.02 85.4 / 2.77
+99 × 99
+9801
+2
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+−0.2% 9.53 / 0.85
+5.58 / 0.96
+6.75 / 1.61 9.73 / 0.81
+10
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+0.0%
+−0.1% 20.3 / 1.33
+17.3 / 1.70
+20.1 / 3.52 16.6 / 1.42
+25 × 25
+625
+2
+−0.2%
+−0.1%
+−0.1%
++0.1%
+−0.1%
+0.0%
+−0.6% 0.55 / 0.69
+0.91 / 0.76
+1.85 / 1.06 0.55 / 0.68
+10
+−0.2%
+−0.1%
+−0.1%
++0.1%
+−0.1%
+0.0%
+−0.5% 1.54 / 0.93
+2.73 / 1.11
+5.59 / 1.96 1.53 / 0.98
+7 × 7
+49
+2
+−1.3%
+−0.5%
++0.3%
++0.6%
+0.0%
+−0.2%
+−2.0% 0.15 / 0.65
+0.18 / 0.69
+0.26 / 0.86 0.15 / 0.64
+10
+−1.3%
+−0.5%
++0.3%
++0.6%
+0.0%
+−0.2%
+−1.9% 0.23 / 0.82
+0.33 / 0.94
+0.55 / 1.46 0.23 / 0.91
+5 × 5
+25
+2
+−1.8%
+−0.6%
++0.4%
++1.2%
+−0.1%
+−1.3%
+−1.8% 0.14 / 0.71
+0.16 / 0.85
+0.20 / 1.01 0.13 / 0.71
+10
+−1.8%
+−0.6%
++0.4%
++1.2%
++0.2%
+−1.2%
+−1.7% 0.17 / 0.82
+0.22 / 0.94
+0.34 / 1.46 0.17 / 0.87
+3 × 3
+9
+2
+−3.2%
++0.1%
++1.3%
++3.0%
+−0.7% +1695% +2.7% 0.12 / 0.66
+0.14 / 0.73
+0.16 / 0.91 0.12 / 0.65
+10
+−3.2%
++0.1%
++1.3%
++3.0%
+−0.4% +1723% +3.0% 0.13 / 0.82
+0.15 / 0.94
+0.18 / 1.34 0.13 / 0.87
+Ours
+(Numba)
+c, a fixed
+Dense
+∼105
+2
+−0.3%
+−0.3%
+−0.4%
+−0.4%
+−0.3%
+−0.2%
+−0.5% 11.9 / 1.28
+16.7 / 1.54
+31.2 / 2.81 10.0 / 1.23
+10
+−0.3%
+−0.3%
+−0.4%
+−0.4%
+−0.3%
+−0.2%
+−0.5% 29.5 / 2.39
+43.0 / 3.12
+79.3 / 6.73 26.9 / 2.70
+99 × 99
+9801
+2
+−0.4%
+−0.3%
+−0.4%
+−0.4%
+−0.3%
+−0.2%
+−0.6% 4.40 / 1.10
+5.22 / 0.96
+6.63 / 1.57 4.23 / 0.80
+10
+−0.4%
+−0.3%
+−0.4%
+−0.4%
+−0.3%
+−0.2%
+−0.5% 14.0 / 1.30
+16.0 / 1.62
+20.0 / 3.45 13.7 / 1.40
+25 × 25
+625
+2
+−0.5%
+−0.4%
+−0.5%
+−0.2%
+−0.5%
+−0.2%
+−0.9% 0.55 / 0.70
+0.89 / 0.77
+1.82 / 1.03 0.54 / 0.70
+10
+−0.5%
+−0.4%
+−0.5%
+−0.2%
+−0.5%
+−0.2%
+−0.9% 1.54 / 0.91
+2.72 / 1.07
+5.53 / 1.85 1.53 / 0.95
+7 × 7
+49
+2
+−1.7%
+−0.8%
+−0.2%
++0.2%
+−0.4%
+−0.4%
+−2.1% 0.15 / 0.66
+0.18 / 0.70
+0.26 / 0.88 0.15 / 0.64
+10
+−1.7%
+−0.8%
+−0.2%
++0.2%
+−0.4%
+−0.4%
+−1.3% 0.23 / 0.80
+0.33 / 0.91
+0.55 / 1.38 0.22 / 0.83
+5 × 5
+25
+2
+−2.2%
+−1.0%
+−0.1%
++0.5%
+−0.6%
+−1.2%
+−2.6% 0.13 / 0.66
+0.16 / 0.74
+0.19 / 0.85 0.13 / 0.65
+10
+−2.2%
+−1.0%
+−0.1%
++0.5%
+−0.3%
+−1.2%
+−2.5% 0.17 / 0.80
+0.22 / 0.91
+0.34 / 1.38 0.17 / 0.83
+3 × 3
+9
+2
+−4.2%
+−0.8%
++0.2%
++1.5%
+−0.4% +1844% −3.1% 0.12 / 0.72
+0.13 / 0.70
+0.15 / 0.86 0.12 / 0.69
+10
+−4.2%
+−0.8%
++0.2%
++1.5%
+−1.1% +1813% −1.9% 0.13 / 0.80
+0.15 / 0.91
+0.21 / 1.40 0.13 / 0.83
+Positional encoding. We describe the position of each grid
+point and of each patch center by its coordinates normalized
+to the image, s = (2u/W −1, 2v/H −1) ∈[−1, 1]2.
+We encode it as γ(s) ∈R4F consisting of sin(2iπs) and
+cos(2iπs), i = 0, . . . , F −1, of both coordinates, with
+F = 16. The patch tokens receive their positions again at
+the output of the backbone, mn = tn + Wmγ(sn), and
+together with tcls they form the memory M of N + 1 tokens.
+Each grid point has a query qj = ej + Wqγ(sj) with a
+learned embedding ej ∈RD.
+Decoder. The K2 queries pass through two transformer
+decoder layers [77] of width D with 8 heads. Each layer con-
+sists of self-attention among the queries, cross-attention from
+the queries to M and an MLP with a hidden layer of width
+4D and GELU activation, each preceded by a LayerNorm
+and followed by a residual connection. After a final Layer-
+Norm a linear layer shared by all queries maps each query to
+two values ωj = Woqj + bj, where bj ∈R2 is a learned
+bias of the j-th point. We initialize Wo from N(0, 10−8)
+and set bj to ω of the ray p ∝(sj,x tan 30◦, sj,y tan 30◦, 1),
+i.e. at the start of the training the network predicts the field of
+a pinhole camera with a 60◦field of view and the principal
+point in the center of a square image.
+Dense branch. The light DPT decoder [65] of the auxiliary
+branch takes the tokens after blocks 5, 12 and 18 and after
+the final block 24 of ViT-L (blocks 3, 6, 9 and 12 of ViT-B
+and ViT-S, which both have 12 blocks), each normalized
+by the backbone’s final LayerNorm, and fuses them into a
+feature map at 1/7 of the input resolution. Its head predicts
+θ at this resolution and upsamples it to every input pixel by
+convex upsampling [72] with factor 7. The two branches
+share only the backbone: the dense branch reads the tokens
+
+
+Table 9. Sparse fits of AnyCalib’s field on edited images. Any-
+Calib’s fit in its released implementation (PyTorch, GPU) and our
+implementation of AnyCalib’s fit compiled with Numba, on the
+same points. Median angular error: in degrees for the released
+implementation on the dense field, as the change relative to it other-
+wise. Iter.: Gauss-Newton iterations.
+Fit
+Points
+#pts Iter. S2D3D ↓TartanAir ↓LaMAR ↓
+AnyCalib [73] Dense
+∼105
+10
+7.44◦
+9.86◦
+9.46◦
+AnyCalib
+(Numba)
+Dense
+∼105
+2
+0.0%
+0.0%
+0.0%
+10
+0.0%
+0.0%
+0.0%
+99 × 99
+9801
+2
+0.0%
+0.0%
+0.0%
+10
+0.0%
+0.0%
+0.0%
+25 × 25
+625
+2
++0.1%
++0.1%
+−0.1%
+10
++0.1%
++0.1%
+−0.1%
+7 × 7
+49
+2
++0.3%
++0.2%
+0.0%
+10
++0.3%
++0.2%
+0.0%
+5 × 5
+25
+2
++0.4%
++0.4%
++0.3%
+10
++0.4%
++0.4%
++0.3%
+3 × 3
+9
+2
++1.6%
++1.6%
++1.2%
+10
++1.6%
++1.6%
++1.2%
+Table 10. Fitted camera model on ScanNet++. Mean and 95-th
+percentile angular error (◦) ↓with each camera model fitted to the
+dense field or to 5 × 5 points, with c, a free or fixed. We use the
+official AnyCalibgen model [73].
+Mean Error
+Network
+Points
+c, a
+KB-4
+KB-2
+KB-1
+UCM Division
+AnyCalibgen
+Dense
+free
+2.139 2.138 2.140
+2.137
+2.169
+Dense
+fixed 2.134 2.134 2.135
+2.131
+2.165
+5 × 5
+free
+2.110 2.119 2.113
+2.109
+2.154
+5 × 5
+fixed 2.113 2.110 2.101
+2.097
+2.142
+AnyCalibours
+Dense
+free
+1.243 1.243 1.238
+1.234
+1.268
+Dense
+fixed 1.223 1.222 1.217
+1.213
+1.247
+5 × 5
+free
+1.276 1.276 1.269
+1.264
+1.371
+5 × 5
+fixed 1.235 1.233 1.226
+1.220
+1.326
+Ours
+5 × 5
+free
+1.507 1.395 1.332
+1.334
+1.369
+5 × 5
+fixed 1.488 1.316 1.233
+1.193
+1.273
+95th Percentile Error
+Network
+Points
+c, a
+KB-4
+KB-2
+KB-1
+UCM Division
+AnyCalibgen
+Dense
+free
+4.527 4.528 4.537
+4.542
+4.548
+Dense
+fixed 4.529 4.532 4.539
+4.543
+4.551
+5 × 5
+free
+4.514 4.526 4.508
+4.504
+4.550
+5 × 5
+fixed 4.529 4.519 4.511
+4.504
+4.540
+AnyCalibours
+Dense
+free
+2.862 2.862 2.868
+2.861
+2.869
+Dense
+fixed 2.860 2.859 2.858
+2.854
+2.861
+5 × 5
+free
+2.878 2.877 2.869
+2.858
+2.908
+5 × 5
+fixed 2.857 2.858 2.863
+2.852
+2.890
+Ours
+5 × 5
+free
+3.050 2.765 2.779
+2.780
+2.795
+5 × 5
+fixed 3.138 2.740 2.732
+2.723
+2.755
+before the positional encoding above and the sparse head
+does not read the dense field. The dense branch is initialized
+randomly, its width is 256 for ViT-L, 128 for ViT-B and 64
+for ViT-S.
+12. Datasets
+This section gives the details of the evaluation and training
+data of Sec. 5.
+ScanNet++. Seven of the images used by [73] are no longer
+part of the official release of ScanNet++ [87], so we score
+every method on the remaining 1993 images.
+InFlux and InFlux++ Real. Since only the validation splits
+of InFlux [44] and InFlux++ Real [45] have public ground
+truth, we use these and keep them as two separate bench-
+marks. We take 30 evenly spaced frames per video at half of
+the original resolution, 1712 × 1101 pixels. This gives 1860
+images from the 62 InFlux videos that have ground truth
+and 1484 images from the 50 InFlux++ videos, one of which
+has only 14 frames. The ground truth is the Brown-Conrady
+model. The model includes very small tangential distortion.
+Since none of the evaluated models, including ours, estimate
+tangential distortion we as the reference camera parameters
+we keep only the two radial coefficients with focal length,
+aspect ratio and the principal point and drop the tangential
+coefficients. In terms of mean angular error the choice to
+exclude the tangential coefficients during evaluation would
+change the reported values by at most 0.01◦which is negli-
+gible.
+Cathedral. The Cathedral scene of [33] was calibrated
+in RealityCapture,2 and its images come from GoPro and
+Samsung cameras and from Flickr.3 Most of its images are
+video frames, so we group them into the 42 distinct cameras
+and take up to 50 evenly spaced images per camera, 1 253
+images in total out of the 2 734 images in the original dataset.
+The images are downscaled by exact integer factors to a long
+side of about 1000 pixels.
+CommonsPano. We collected the 360◦panoramas from
+Wikimedia Commons4 in two rounds, the first under public
+domain, CC0 and CC BY licenses and the second adding
+CC BY-SA. We keep panoramas at least 4096 pixels wide,
+downscale wider ones to 8192 pixels, reject partial spheres,
+and limit the number of panoramas to 500 per uploader.
+The train and validation splits are separated by uploader. We
+removed the 465 panoramas that duplicate another panorama
+of OpenPano V1 [78] or V2 [73], as Commons mirrors some
+of the sources of OpenPano. Tab. 12 lists the licenses of
+the remaining 9891 panoramas. All are equirectangular,
+with a 2:1 aspect ratio up to 1% in four of them, and range
+from 4096 × 2048 to 8192 × 4096 pixels, with a median of
+6080 × 3040 (Tab. 13). The height H of a panorama spans
+2https://www.realityscan.com
+3https://www.flickr.com
+4https://commons.wikimedia.org/
+
+
+Table 11. Pinhole benchmarks at ViT-L. Median hFoV error (◦) and its mAA at a 5◦threshold (%) per benchmark, as mean and standard
+deviation over seeds where there are several. Total time per image, averaged over the benchmarks on A100 GPU. Gray: the benchmark’s
+dataset is in the model’s training data. Bold: best mean among the other cells.
+Stanford2D3D
+TartanAir
+MegaDepth
+LaMAR
+InFlux
+InFlux++
+Method
+Median (◦) ↓
+mAA (5◦) ↑
+Median (◦) ↓
+mAA (5◦) ↑
+Median (◦) ↓
+mAA (5◦) ↑
+Median (◦) ↓
+mAA (5◦) ↑
+Median (◦) ↓
+mAA (5◦) ↑
+Median (◦) ↓
+mAA (5◦) ↑
+Time (ms) ↓
+GeoCalibpinhole
+3.56
+37.2
+5.12
+29.6
+4.91
+30.0
+2.61
+45.8
+21.15
+4.2
+15.76
+9.7
+85.0
+MoGe
+4.98
+30.3
+1.69
+65.5
+2.31
+50.9
+1.69
+60.6
+15.76
+6.7
+15.24
+8.4
+83.3
+MoGe-2
+4.64
+29.3
+6.69
+9.5
+3.32
+39.1
+1.98
+56.9
+26.20
+4.6
+21.23
+8.4
+58.5
+MoGe-3
+6.12
+18.4
+7.63
+5.2
+3.50
+37.8
+2.23
+54.1
+26.96
+5.1
+21.03
+8.0
+340.0
+SurGe
+4.68
+30.9
+3.21
+36.9
+2.78
+45.0
+1.40
+65.8
+18.67
+7.4
+15.82
+10.8
+215.2
+UniDepth
+16.72
+7.7
+35.10
+1.5
+11.10
+14.9
+2.89
+32.4
+32.11
+1.8
+22.89
+4.9
+81.0
+UniDepthV2
+7.11
+19.2
+3.00
+44.5
+2.45
+49.6
+2.04
+57.1
+14.91
+4.3
+19.64
+6.1
+47.0
+Depth Anything 3
+5.35
+31.2
+0.24
+99.1
+1.11
+72.2
+0.60
+82.0
+17.95
+5.9
+11.07
+15.3
+92.3
+MapAnything
+5.51
+25.0
+3.08
+40.6
+1.31
+68.1
+2.72
+48.6
+19.89
+5.5
+12.48
+10.9
+64.3
+VGGT-Ω
+4.50
+33.2
+3.32
+34.4
+1.21
+71.4
+2.25
+52.5
+8.33
+13.7
+7.46
+19.3
+57.8
+AnyCalibgen
+3.24
+40.4
+4.09
+33.4
+3.84
+34.5
+2.49
+48.3
+12.02
+10.1
+9.89
+15.2
+35.9
+AnyCalibpinhole
+2.88
+43.3
+3.93
+34.7
+3.36
+39.3
+1.92
+57.1
+12.59
+7.7
+9.60
+13.2
+34.4
+AnyCalib, our data
+2.40 ± 0.04
+48.9 ± 0.5
+3.22 ± 0.22
+40.6 ± 1.3
+1.62 ± 0.04
+62.1 ± 0.8
+1.60 ± 0.06
+62.5 ± 0.8
+6.39 ± 0.58
+21.1 ± 2.9
+6.01 ± 0.15
+24.9 ± 1.0
+14.1
+Ours, 5 × 5 ω
+2.55 ± 0.04
+47.1 ± 0.2
+3.26 ± 0.16
+40.3 ± 1.0
+1.64 ± 0.03
+61.8 ± 0.9
+1.61 ± 0.08
+62.4 ± 0.9
+6.19 ± 0.32
+21.2 ± 0.8
+6.32 ± 0.17
+24.0 ± 0.8
+9.7
+Table 12. CommonsPano licenses. Number of panoramas per
+license and split.
+License
+Train
+Val Total
+Public domain
+60
+3
+63
+CC0
+1815
+28
+1843
+CC BY 2.0
+275
+10
+285
+CC BY 2.5
+1
+0
+1
+CC BY 3.0
+376
+0
+376
+CC BY 4.0
+1857 260
+2117
+CC BY-SA 2.0
+79
+7
+86
+CC BY-SA 3.0
+170
+19
+189
+CC BY-SA 3.0 AU
+0
+38
+38
+CC BY-SA 3.0 DE
+20
+0
+20
+CC BY-SA 4.0
+4683 190
+4873
+Total
+9336 555
+9891
+Table 13. CommonsPano panorama sizes. Number of panoramas
+per width and the smallest vertical field of view of a view of height h
+pixels that does not sample the panorama beyond its own resolution.
+Min. vFoV (◦)
+Width (px)
+Panoramas
+h = 640
+h = 320
+4096
+167
+56.2
+28.1
+4097–5999
+4656 38.4–55.0 19.2–27.5
+6000–7999
+1695 28.9–38.4 14.4–19.2
+8000–8192
+3373 28.1–28.8 14.1–14.4
+180◦, so a view of height h samples it no more densely than
+its own resolution when its vertical field of view is at least
+180◦·h/H, the scale used by the view generator of [73]. For
+the rendered 640 × 640 views this is 37.9◦for the median
+panorama and between 28.1◦and 56.2◦over all of them. At
+the network’s input of 322×322 every panorama can provide
+views with the smallest FoV of 28.1◦without upsampling,
+with 68% of the panoramas having high enough resolution
+to sample 20◦FoV views. During training we use sampled
+views using the OPg recipe from AnyCalib [73]. In very few
+instances, the sampler produces physically implausible views
+such as one pixel of the panorama projected to two or more
+parts of the same image due to high distortion coefficients.
+We drop such views from the training set.
+MegaScenes.
+We
+use
+the
+reconstructions
+of
+MegaScenes [75] with at least 20 photos. Each photo is
+center-cropped to the closest of the aspect ratios 1:1, 4:3 and
+3:2, which keeps the principal point centered, and resized
+to a short side of 600 pixels. We drop photos whose crop
+has a short side below 480 pixels, whose distortion profile
+folds before the image corner, and failed self-calibrations,
+i.e. cameras with a half-diagonal field of view below 1◦or
+a radial shift over 50% at the image corner. To keep the
+MegaDepth benchmark held out, we exclude the scenes that
+show its eight landmarks. We also exclude scenes that show
+the landmarks from the Cathedral and Rotunda datasets [33].
+Validation splits. Each source has its own validation split
+with separate panoramas or scenes: 2872 views from the
+202 validation panoramas of OpenPano, 8851 views from
+555 Commons panoramas and 10 779 views from 160
+MegaScenes scenes, about 1% of the scenes with views.
+13. Direct Evaluation
+13.1. Pinhole Benchmarks
+Tab. 11 reports the four pinhole benchmarks of Any-
+Calib [73] alone: Stanford2D3D, TartanAir, MegaDepth
+and LaMAR, all fitted with the pinhole model. It adds In-
+Flux [44] and InFlux++ [45]: their ground truth has two
+radial distortion coefficients, but every method is fitted with
+the pinhole model there too, so that the calibration networks
+are compared with the pinhole intrinsics of the foundation
+models on equal terms. The metrics, the hardware and the
+seeds are those of Sec. 6.3. AnyCalib trained on our data
+uses our GPU implementation of its fit. Many of the evalu-
+ated methods were trained on portions of the same datasets
+
+
+Table 14. Edited Images Median relative errors of the focal length
+ef and the principal point ec, and median angular error AE (◦), of
+the pinhole model with four degrees of freedom.
+Stanford2D3D
+TartanAir
+LaMAR
+Method
+ef ↓ec ↓AE ↓ef ↓ec ↓AE ↓ef ↓ec ↓AE ↓
+AnyCalibedit 0.15 0.26 7.44 0.19 0.28 9.86 0.22 0.41 9.46
+Oursedit
+0.17 0.29 7.96 0.19 0.24 8.96 0.18 0.31 7.40
+and data leakage is not easily verifiable. Moreover, even if
+individual images are different in the test and training sets
+the cameras that have taken them might be the same. We
+gray out those datasets.
+The results show that compared to MDEs [31, 34, 59, 61,
+81, 82] and feed-forward multi-view 3D reconstruction meth-
+ods [29, 47, 80, 84] ours and AnyCalibours perform much
+better (with the exception of DepthAnything v3 and SurGe
+on LaMAR) on the benchmarks while being significantly
+faster.
+13.2. Edited Images
+Tab. 14 evaluates our network on the edited (stretched and
+cropped) images of Stanford2D3D, TartanAir and LaMAR
+from [73], on which the principal point is not at the image
+center and the pixels are not square. We train our network
+with AnyCalib’s edits: with probability 0.5 a training view is
+cropped by up to half of its height and width, each from one
+side, and stretched to the training shape. The fit estimates
+c and a. We train it on OPp with the step-decay schedule
+of AnyCalibedit [73], which was trained on the same data.
+Following [73], we evaluate median ef = |fGT −f|/fGT
+and ec = 2|cGT −c|/max(W, H). Our sparse output learns
+to estimate the full pinhole camera from edited images: it is
+more accurate than AnyCalibedit on TartanAir and LaMAR,
+with an equal ef on TartanAir, and less accurate on Stan-
+ford2D3D. This shows that our sparse representation is suffi-
+cient to represent pinhole camera models with c off-center
+and a̸ = 1 with similar or better accuracy as AnyCalib.
+13.3. Output Representation Variants
+Tab. 3 compares four output representations. All of them use
+the same backbone, decoder layers and training recipe, and
+differ in what the queries predict and how the intrinsics are
+obtained from it.
+Ray map ω. Our network: K2 queries predict the two
+signed angles of (6) at the K × K grid points, trained with
+the L1 loss (8). The rays follow from (7) and the intrinsics
+are fitted to the pixel-ray pairs. We evaluate K = 5 and
+K = 7.
+Log map θ. The same network and points, predicting Any-
+Calib’s θ of Sec. 3.1 with the same loss. Its rays follow from
+the inverse mapping of Sec. 3.1 and are fitted in the same
+way, so only the parameterization of the ray differs.
+Radial profile. Since the code and weights for VaCR [14]
+are not public we implement our own variant with a 1D
+radial profile. The network predicts the polar angle θ of the
+ray as a function of the distance ρ from the image center
+alone, which assumes that the principal point is at the center
+and the pixels are square; the positional encoding therefore
+encodes only ρ. It predicts θk at 12 radii ρk = ρmax
+p
+k/12,
+k = 1, . . . , 12, up to the half-diagonal ρmax, so that each
+radius represents about the same image area. One query per
+radius and one global query are decoded into logits zk and s,
+and
+Θ = π sigmoid(s),
+θk = Θ
+X
+i≤k
+softmax(z)i,
+(9)
+which makes the profile monotone with θ12 = Θ at the image
+corner. The training loss is the L1 error of θk weighted by
+the share of the image pixels closest to each radius. The
+intrinsics η are fitted by minimizing P
+k(θk −ψ(ρk; η))2
+with the principal point held at the center, where ψ is the
+polar angle given by the camera model at radius ρ, using the
+linear solution and two iterations.
+Direct regression. Two queries predict the focal length
+and the distortion of the one-parameter division model [20]
+directly: log(f/ρmax) and κ = 1 −softplus(x), the division
+coefficient measured in units of the half-diagonal, for which
+every output is a valid camera. The network is trained on the
+12 angles of the radial profile rendered from its output:
+θ(ρ) = atan2
+ ρ
+f , 1 + κ ρ2
+ρ2max
+
+,
+(10)
+with the same loss. The network needs no fit as it outputs
+this camera on every benchmark, whichever model the other
+variants fit there.
+Significance Test. Table 3 uses an exact two-sided permu-
+tation test on the difference of means. Each cell is tested
+against the table’s first row.
+Extended Results. Tab. 15 repeats Tab. 3 with all four
+metrics, and Tab. 16 and Tab. 17 report the variants for each
+of the ten benchmarks.
+13.4. Per-benchmark Results
+Tab. 18 and Tab. 19 report the results of Sec. 6.3 for each of
+the ten benchmarks, with additional baselines where applica-
+ble.
+13.5. Embedded runtime
+We measure runtime on an NVIDIA Jetson Orin Nano 8
+GB (JetPack 6.2.1, CUDA 12.6, TensorRT 10.3) in its 15 W
+power mode and one model per process. Each network is
+exported to ONNX (opset 17) at a fixed input size with about
+
+
+Table 15. Representation Ablation, all metrics Tab. 3 of the main paper with the reprojection and vFoV errors. Mean and standard
+deviation over seeds of the median error and the mAA (%), each averaged over the ten benchmarks. ∗significant against the first row with
+p < 0.05.
+AE (◦)
+RE (px)
+vFoV (◦)
+hFoV (◦)
+Variant
+Aux
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (50 px) ↑
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (5◦) ↑
+5 × 5 ω
+θ
+1.165 ± 0.016
+73.7 ± 0.3
+33.1 ± 0.4
+49.7 ± 0.2
+2.44 ± 0.04
+51.9 ± 0.3
+3.01 ± 0.04
+47.5 ± 0.3
+5 × 5 ω, free c, a
+θ
+1.173 ± 0.015
+73.6 ± 0.2
+33.3 ± 0.4
+49.5 ± 0.2
+2.44 ± 0.04
+51.9 ± 0.3
+3.01 ± 0.04
+47.4 ± 0.3
+5 × 5 ω
+✗
+1.204 ± 0.021∗
+72.7 ± 0.5∗
+33.6 ± 0.5
+48.6 ± 0.4∗
+2.54 ± 0.04∗
+50.4 ± 0.5∗
+3.08 ± 0.05∗
+46.3 ± 0.3∗
+5 × 5 ω
+ω
+1.183 ± 0.008
+73.5 ± 0.1
+33.4 ± 0.6
+49.6 ± 0.2
+2.48 ± 0.02
+51.6 ± 0.2
+3.05 ± 0.03
+47.3 ± 0.2
+7 × 7 ω
+θ
+1.186 ± 0.012
+73.3 ± 0.3∗
+33.8 ± 0.5
+49.5 ± 0.1
+2.49 ± 0.03
+51.4 ± 0.3
+3.08 ± 0.04∗
+47.1 ± 0.2
+5 × 5 θ
+θ
+1.174 ± 0.014
+73.5 ± 0.4
+33.3 ± 0.6
+49.7 ± 0.3
+2.46 ± 0.03
+51.6 ± 0.4
+3.06 ± 0.06
+46.9 ± 0.4∗
+5 × 5 θ
+✗
+1.194 ± 0.024
+73.1 ± 0.2∗
+33.7 ± 1.2
+49.0 ± 0.2∗
+2.53 ± 0.05∗
+50.7 ± 0.2∗
+3.06 ± 0.08
+46.5 ± 0.2∗
+Radial profile
+θ
+1.184 ± 0.015
+73.4 ± 0.2
+33.5 ± 0.4
+49.6 ± 0.2
+2.49 ± 0.03
+51.3 ± 0.3∗
+3.06 ± 0.05
+47.0 ± 0.3∗
+Direct regression
+θ
+1.204 ± 0.022∗
+73.3 ± 0.5
+34.1 ± 0.8∗
+49.5 ± 0.3
+2.53 ± 0.04∗
+51.1 ± 0.6∗
+3.12 ± 0.07∗
+46.8 ± 0.5∗
+102k pixels: 280×364 for the ViTs and 320×384 for Geo-
+Calib. UniK3D is exported after its own resize, at 658×854.
+Each graph is compiled into an fp16 TensorRT engine with
+trtexec and timed at batch size 1. Two export details were
+needed for the fp16 engines to match the fp32 networks.
+First, the head’s Fourier positional encoding is constant for
+a fixed input size, so we evaluate it in fp32 at export time
+and store it as a constant, because its arguments overflow
+fp16. Second, we export attention as explicit matrix products
+rather than as SDPA, which TensorRT 10.3 fuses into a ker-
+nel that is inaccurate on real images. With both, the engines
+reproduce the fp32 networks to within 0.01° median error on
+every benchmark. Total runtime is the engine latency plus
+the camera fit, measured on the board. Our fit (AnyCalib’s
+fit on our 25 rays, with the principal point and aspect ratio
+held) runs on the CPU, compiled with Numba. The dense
+∼100k-ray fit of AnyCalib and UniK3D runs on the GPU
+through our Numba CUDA port of AnyCalib’s fit, which
+is its fastest option on the board. GeoCalib uses its own
+GPU optimizer. Fit times are averaged over the six camera
+models.
+
+
+Table 16. Representation ablation on pinhole benchmarks. Median error and mAA per benchmark of the variants of Tab. 3, as mean and
+standard deviation over five seeds. Bold: best mean. Each variant fits the pinhole model, except the direct regression, which has no fit.
+AE (◦)
+RE (px)
+vFoV (◦)
+hFoV (◦)
+Method
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (50 px) ↑
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (5◦) ↑
+Stanford2D3D [2]
+5 × 5 ω
+0.997 ± 0.009
+72.8 ± 0.3
+10.9 ± 0.1
+66.5 ± 0.4
+2.24 ± 0.02
+50.5 ± 0.2
+2.55 ± 0.04
+47.1 ± 0.2
+5 × 5 ω, free c, a
+1.000 ± 0.008
+72.8 ± 0.3
+11.0 ± 0.1
+66.4 ± 0.4
+2.24 ± 0.03
+50.6 ± 0.3
+2.56 ± 0.03
+46.9 ± 0.3
+5 × 5 ω, no dense loss
+1.068 ± 0.019
+71.3 ± 0.2
+11.4 ± 0.3
+65.2 ± 0.3
+2.41 ± 0.04
+48.7 ± 0.4
+2.71 ± 0.05
+45.2 ± 0.5
+5 × 5 ω, ω aux
+1.004 ± 0.017
+72.6 ± 0.4
+10.8 ± 0.1
+66.3 ± 0.3
+2.26 ± 0.04
+50.1 ± 0.5
+2.54 ± 0.04
+46.7 ± 0.5
+7 × 7 ω
+1.015 ± 0.031
+72.3 ± 0.2
+11.0 ± 0.3
+66.0 ± 0.2
+2.29 ± 0.07
+49.9 ± 0.4
+2.58 ± 0.07
+46.5 ± 0.4
+5 × 5 θ
+1.001 ± 0.028
+72.6 ± 0.3
+11.0 ± 0.3
+66.3 ± 0.5
+2.25 ± 0.06
+50.1 ± 0.6
+2.56 ± 0.06
+46.7 ± 0.6
+5 × 5 θ, no dense loss
+1.082 ± 0.015
+71.1 ± 0.2
+11.8 ± 0.2
+65.0 ± 0.2
+2.44 ± 0.03
+48.0 ± 0.2
+2.75 ± 0.03
+44.6 ± 0.3
+Radial profile
+1.014 ± 0.027
+72.7 ± 0.4
+10.9 ± 0.3
+66.5 ± 0.4
+2.29 ± 0.06
+49.9 ± 0.7
+2.58 ± 0.06
+46.5 ± 0.7
+Direct regression
+1.006 ± 0.018
+72.7 ± 0.5
+10.9 ± 0.2
+66.4 ± 0.6
+2.26 ± 0.04
+50.2 ± 0.3
+2.56 ± 0.05
+46.6 ± 0.4
+TartanAir [83]
+5 × 5 ω
+1.383 ± 0.066
+64.2 ± 0.9
+12.4 ± 0.6
+62.2 ± 0.8
+3.12 ± 0.15
+41.5 ± 1.0
+3.26 ± 0.16
+40.3 ± 1.0
+5 × 5 ω, free c, a
+1.387 ± 0.068
+64.1 ± 0.9
+12.4 ± 0.6
+62.1 ± 0.8
+3.02 ± 0.13
+42.2 ± 0.8
+3.33 ± 0.18
+39.8 ± 1.2
+5 × 5 ω, no dense loss
+1.334 ± 0.022
+65.1 ± 1.0
+11.9 ± 0.1
+63.0 ± 1.0
+3.00 ± 0.05
+42.2 ± 0.5
+3.13 ± 0.06
+41.1 ± 0.5
+5 × 5 ω, ω aux
+1.337 ± 0.062
+65.1 ± 1.4
+12.0 ± 0.6
+63.2 ± 1.3
+3.01 ± 0.14
+42.4 ± 1.4
+3.15 ± 0.15
+41.3 ± 1.4
+7 × 7 ω
+1.364 ± 0.045
+64.2 ± 0.9
+12.2 ± 0.4
+62.2 ± 0.8
+3.07 ± 0.10
+41.7 ± 0.7
+3.21 ± 0.11
+40.6 ± 0.7
+5 × 5 θ
+1.305 ± 0.037
+65.4 ± 0.7
+11.7 ± 0.3
+63.4 ± 0.6
+2.94 ± 0.08
+42.8 ± 0.5
+3.07 ± 0.08
+41.6 ± 0.5
+5 × 5 θ, no dense loss
+1.333 ± 0.081
+65.2 ± 1.2
+11.9 ± 0.8
+63.1 ± 1.2
+3.00 ± 0.18
+42.2 ± 1.4
+3.14 ± 0.20
+41.0 ± 1.4
+Radial profile
+1.291 ± 0.021
+65.8 ± 0.4
+11.5 ± 0.2
+63.8 ± 0.4
+2.91 ± 0.04
+42.9 ± 0.4
+3.04 ± 0.04
+41.8 ± 0.3
+Direct regression
+1.344 ± 0.044
+64.7 ± 0.7
+11.9 ± 0.4
+62.7 ± 0.6
+3.03 ± 0.11
+42.2 ± 0.7
+3.16 ± 0.10
+41.1 ± 0.7
+MegaDepth [43]
+5 × 5 ω
+0.640 ± 0.016
+86.8 ± 0.5
+22.2 ± 0.5
+49.3 ± 0.8
+1.53 ± 0.06
+64.7 ± 0.9
+1.64 ± 0.03
+61.8 ± 0.9
+5 × 5 ω, free c, a
+0.642 ± 0.015
+86.8 ± 0.5
+22.3 ± 0.4
+49.0 ± 0.8
+1.53 ± 0.07
+64.6 ± 1.0
+1.64 ± 0.02
+61.8 ± 0.8
+5 × 5 ω, no dense loss
+0.665 ± 0.018
+86.1 ± 0.3
+23.1 ± 0.5
+48.2 ± 0.7
+1.59 ± 0.06
+63.4 ± 0.4
+1.71 ± 0.05
+60.5 ± 0.7
+5 × 5 ω, ω aux
+0.655 ± 0.030
+86.6 ± 0.6
+22.7 ± 0.8
+48.8 ± 0.9
+1.56 ± 0.06
+64.1 ± 1.1
+1.69 ± 0.07
+61.3 ± 1.2
+7 × 7 ω
+0.645 ± 0.010
+86.7 ± 0.3
+22.7 ± 0.2
+48.9 ± 0.2
+1.54 ± 0.02
+64.3 ± 0.4
+1.67 ± 0.04
+61.4 ± 0.4
+5 × 5 θ
+0.627 ± 0.013
+86.9 ± 0.5
+22.0 ± 0.5
+49.7 ± 0.8
+1.49 ± 0.04
+65.1 ± 0.8
+1.62 ± 0.04
+62.3 ± 0.8
+5 × 5 θ, no dense loss
+0.665 ± 0.020
+86.4 ± 0.6
+23.0 ± 0.5
+48.3 ± 0.6
+1.58 ± 0.05
+63.6 ± 0.7
+1.70 ± 0.05
+60.8 ± 0.8
+Radial profile
+0.656 ± 0.032
+86.2 ± 0.3
+22.7 ± 1.0
+48.8 ± 1.1
+1.55 ± 0.07
+63.7 ± 1.0
+1.70 ± 0.08
+60.9 ± 1.2
+Direct regression
+0.630 ± 0.018
+87.0 ± 0.6
+21.9 ± 0.7
+49.7 ± 0.8
+1.52 ± 0.07
+64.8 ± 1.0
+1.65 ± 0.06
+61.7 ± 1.0
+LaMAR [67]
+5 × 5 ω
+0.705 ± 0.034
+84.4 ± 0.4
+23.9 ± 1.0
+47.3 ± 1.1
+1.87 ± 0.09
+57.5 ± 1.0
+1.61 ± 0.08
+62.4 ± 0.9
+5 × 5 ω, free c, a
+0.707 ± 0.034
+84.4 ± 0.4
+23.9 ± 1.0
+47.0 ± 1.1
+1.88 ± 0.10
+57.2 ± 1.2
+1.58 ± 0.07
+62.8 ± 0.8
+5 × 5 ω, no dense loss
+0.728 ± 0.022
+83.4 ± 0.5
+24.8 ± 0.7
+45.7 ± 0.5
+1.93 ± 0.06
+55.9 ± 0.5
+1.66 ± 0.05
+60.8 ± 0.4
+5 × 5 ω, ω aux
+0.693 ± 0.033
+84.7 ± 0.7
+23.6 ± 1.0
+47.4 ± 1.3
+1.84 ± 0.08
+57.6 ± 1.2
+1.58 ± 0.08
+62.5 ± 1.1
+7 × 7 ω
+0.698 ± 0.025
+84.3 ± 0.1
+23.7 ± 0.8
+47.2 ± 0.5
+1.85 ± 0.06
+57.5 ± 0.3
+1.59 ± 0.06
+62.3 ± 0.2
+5 × 5 θ
+0.670 ± 0.030
+84.8 ± 0.2
+22.8 ± 1.0
+48.0 ± 0.8
+1.77 ± 0.08
+58.3 ± 0.8
+1.53 ± 0.06
+63.1 ± 0.8
+5 × 5 θ, no dense loss
+0.748 ± 0.029
+83.0 ± 0.4
+25.2 ± 1.0
+45.4 ± 0.9
+1.98 ± 0.08
+55.4 ± 0.8
+1.70 ± 0.06
+60.3 ± 0.8
+Radial profile
+0.677 ± 0.019
+84.7 ± 0.5
+23.0 ± 0.6
+48.0 ± 0.7
+1.79 ± 0.05
+58.3 ± 0.8
+1.54 ± 0.04
+63.1 ± 0.7
+Direct regression
+0.696 ± 0.024
+84.7 ± 0.3
+23.6 ± 0.8
+47.6 ± 0.7
+1.86 ± 0.05
+57.9 ± 0.6
+1.58 ± 0.06
+62.9 ± 0.6
+
+
+Table 17. Representation ablation on distorted benchmarks. Median error and mAA per benchmark of the variants of Tab. 3, as mean
+and standard deviation over five seeds. Bold: best mean. Each variant fits the camera model of Sec. 6.1, except the direct regression, which
+has no fit.
+AE (◦)
+RE (px)
+vFoV (◦)
+hFoV (◦)
+Method
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (50 px) ↑
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (5◦) ↑
+MegaDepth-radial [43]
+5 × 5 ω
+0.586 ± 0.006
+87.3 ± 0.3
+19.8 ± 0.1
+51.2 ± 0.4
+1.43 ± 0.02
+65.8 ± 0.5
+1.52 ± 0.02
+63.3 ± 0.6
+5 × 5 ω, free c, a
+0.588 ± 0.006
+87.3 ± 0.3
+19.8 ± 0.1
+50.9 ± 0.4
+1.44 ± 0.03
+65.6 ± 0.6
+1.52 ± 0.02
+63.3 ± 0.5
+5 × 5 ω, no dense loss
+0.609 ± 0.016
+86.8 ± 0.3
+20.5 ± 0.6
+50.1 ± 0.5
+1.49 ± 0.05
+64.6 ± 0.6
+1.60 ± 0.05
+61.9 ± 0.5
+5 × 5 ω, ω aux
+0.604 ± 0.023
+87.1 ± 0.4
+20.4 ± 0.8
+50.6 ± 0.5
+1.47 ± 0.04
+65.1 ± 0.5
+1.57 ± 0.05
+62.6 ± 0.5
+7 × 7 ω
+0.595 ± 0.013
+87.2 ± 0.2
+20.2 ± 0.4
+51.0 ± 0.3
+1.43 ± 0.03
+65.5 ± 0.2
+1.56 ± 0.01
+63.0 ± 0.3
+5 × 5 θ
+0.590 ± 0.016
+87.3 ± 0.4
+20.0 ± 0.6
+51.3 ± 0.6
+1.44 ± 0.03
+65.7 ± 0.7
+1.56 ± 0.04
+63.1 ± 0.7
+5 × 5 θ, no dense loss
+0.600 ± 0.011
+87.1 ± 0.4
+20.1 ± 0.3
+50.9 ± 0.4
+1.46 ± 0.03
+65.2 ± 0.6
+1.57 ± 0.02
+62.7 ± 0.5
+Radial profile
+0.613 ± 0.015
+87.0 ± 0.3
+20.7 ± 0.7
+50.6 ± 0.4
+1.49 ± 0.03
+65.0 ± 0.5
+1.59 ± 0.04
+62.5 ± 0.5
+Direct regression
+0.608 ± 0.009
+87.0 ± 0.4
+20.7 ± 0.2
+50.5 ± 0.2
+1.47 ± 0.02
+64.9 ± 0.3
+1.57 ± 0.02
+62.4 ± 0.4
+ScanNet++ [87]
+5 × 5 ω
+1.010 ± 0.015
+80.2 ± 1.6
+12.8 ± 0.1
+67.0 ± 1.1
+1.95 ± 0.07
+56.9 ± 1.1
+2.30 ± 0.05
+51.8 ± 0.6
+5 × 5 ω, free c, a
+1.058 ± 0.018
+79.6 ± 1.1
+13.5 ± 0.4
+66.2 ± 0.8
+1.97 ± 0.04
+56.9 ± 0.8
+2.30 ± 0.07
+52.0 ± 0.8
+5 × 5 ω, no dense loss
+1.116 ± 0.078
+76.4 ± 3.3
+14.2 ± 1.0
+63.7 ± 2.6
+2.24 ± 0.12
+52.0 ± 2.5
+2.39 ± 0.13
+49.8 ± 1.7
+5 × 5 ω, ω aux
+1.041 ± 0.016
+79.7 ± 1.0
+13.3 ± 0.3
+66.5 ± 0.7
+2.00 ± 0.05
+56.4 ± 0.7
+2.36 ± 0.11
+50.5 ± 1.2
+7 × 7 ω
+1.009 ± 0.014
+80.7 ± 0.8
+12.8 ± 0.2
+67.3 ± 0.7
+1.98 ± 0.03
+56.8 ± 1.1
+2.31 ± 0.07
+51.6 ± 0.7
+5 × 5 θ
+1.023 ± 0.031
+80.9 ± 1.1
+13.2 ± 0.5
+67.1 ± 1.3
+1.99 ± 0.10
+56.7 ± 1.3
+2.51 ± 0.22
+49.1 ± 3.2
+5 × 5 θ, no dense loss
+1.070 ± 0.043
+79.7 ± 1.3
+13.7 ± 0.7
+66.0 ± 1.4
+2.16 ± 0.10
+53.6 ± 1.4
+2.45 ± 0.19
+49.7 ± 2.7
+Radial profile
+1.038 ± 0.020
+81.0 ± 0.7
+13.4 ± 0.3
+67.0 ± 0.9
+2.03 ± 0.07
+56.2 ± 1.1
+2.40 ± 0.13
+50.5 ± 1.7
+Direct regression
+1.035 ± 0.020
+81.2 ± 0.4
+13.6 ± 0.3
+66.7 ± 0.6
+2.00 ± 0.07
+56.9 ± 1.1
+2.40 ± 0.15
+50.1 ± 2.2
+Mono [19]
+5 × 5 ω
+1.358 ± 0.028
+68.2 ± 0.9
+18.1 ± 0.4
+53.4 ± 0.6
+2.94 ± 0.07
+42.8 ± 1.1
+3.21 ± 0.10
+40.1 ± 1.1
+5 × 5 ω, free c, a
+1.361 ± 0.028
+68.1 ± 0.8
+18.2 ± 0.4
+53.3 ± 0.6
+3.00 ± 0.07
+42.3 ± 1.3
+3.20 ± 0.13
+40.2 ± 1.1
+5 × 5 ω, no dense loss
+1.463 ± 0.070
+66.2 ± 1.2
+19.4 ± 1.0
+51.5 ± 1.2
+3.20 ± 0.18
+40.3 ± 2.2
+3.44 ± 0.17
+38.1 ± 1.7
+5 × 5 ω, ω aux
+1.385 ± 0.059
+68.0 ± 1.0
+18.4 ± 0.8
+53.2 ± 0.8
+3.01 ± 0.15
+42.4 ± 1.5
+3.22 ± 0.15
+40.0 ± 1.5
+7 × 7 ω
+1.385 ± 0.037
+67.5 ± 1.0
+18.5 ± 0.6
+52.6 ± 1.0
+3.00 ± 0.08
+42.3 ± 0.8
+3.29 ± 0.09
+39.6 ± 0.8
+5 × 5 θ
+1.338 ± 0.091
+68.1 ± 1.1
+17.8 ± 1.1
+53.1 ± 1.0
+2.88 ± 0.24
+43.3 ± 1.6
+3.18 ± 0.17
+40.3 ± 1.4
+5 × 5 θ, no dense loss
+1.405 ± 0.018
+66.8 ± 0.9
+18.7 ± 0.3
+52.1 ± 0.7
+3.07 ± 0.04
+41.4 ± 0.6
+3.25 ± 0.15
+39.5 ± 1.1
+Radial profile
+1.382 ± 0.051
+67.3 ± 1.1
+18.5 ± 0.7
+52.3 ± 1.0
+2.99 ± 0.12
+42.4 ± 1.3
+3.30 ± 0.16
+39.5 ± 1.2
+Direct regression
+1.391 ± 0.077
+67.6 ± 1.3
+18.5 ± 1.1
+52.8 ± 1.3
+3.01 ± 0.18
+42.5 ± 1.8
+3.21 ± 0.20
+40.3 ± 1.9
+Cathedral [33]
+5 × 5 ω
+0.812 ± 0.053
+83.7 ± 0.8
+9.3 ± 0.5
+76.5 ± 0.5
+1.15 ± 0.10
+73.7 ± 1.6
+1.51 ± 0.10
+62.8 ± 2.5
+5 × 5 ω, free c, a
+0.826 ± 0.052
+83.6 ± 0.9
+9.4 ± 0.6
+76.5 ± 0.5
+1.14 ± 0.05
+73.9 ± 0.9
+1.54 ± 0.13
+62.2 ± 2.9
+5 × 5 ω, no dense loss
+0.845 ± 0.036
+82.8 ± 1.3
+9.8 ± 0.6
+75.7 ± 1.1
+1.21 ± 0.11
+72.0 ± 2.8
+1.57 ± 0.10
+60.6 ± 2.3
+5 × 5 ω, ω aux
+0.794 ± 0.034
+84.0 ± 0.8
+9.0 ± 0.5
+76.5 ± 0.7
+1.11 ± 0.05
+74.2 ± 1.1
+1.46 ± 0.11
+63.9 ± 2.2
+7 × 7 ω
+0.825 ± 0.063
+83.2 ± 1.3
+9.4 ± 0.8
+76.2 ± 1.0
+1.18 ± 0.15
+72.9 ± 2.8
+1.51 ± 0.10
+62.6 ± 2.3
+5 × 5 θ
+0.876 ± 0.017
+82.1 ± 0.7
+10.0 ± 0.1
+75.3 ± 0.3
+1.28 ± 0.06
+70.3 ± 1.2
+1.64 ± 0.05
+59.3 ± 0.7
+5 × 5 θ, no dense loss
+0.866 ± 0.055
+82.8 ± 1.6
+9.9 ± 0.7
+75.7 ± 0.9
+1.28 ± 0.11
+71.1 ± 2.3
+1.60 ± 0.12
+60.8 ± 3.0
+Radial profile
+0.841 ± 0.044
+82.6 ± 1.2
+9.6 ± 0.5
+75.8 ± 0.7
+1.28 ± 0.04
+70.8 ± 1.5
+1.53 ± 0.14
+61.6 ± 2.8
+Direct regression
+0.862 ± 0.061
+82.7 ± 1.0
+9.7 ± 0.5
+75.8 ± 0.7
+1.31 ± 0.11
+70.3 ± 1.9
+1.63 ± 0.10
+60.9 ± 1.5
+InFlux [44]
+5 × 5 ω
+1.981 ± 0.106
+57.9 ± 1.4
+117.3 ± 3.8
+11.5 ± 0.6
+3.99 ± 0.22
+32.5 ± 1.3
+6.17 ± 0.32
+21.2 ± 0.8
+5 × 5 ω, free c, a
+1.984 ± 0.109
+57.8 ± 1.4
+117.0 ± 3.5
+11.2 ± 0.6
+4.05 ± 0.20
+32.2 ± 1.4
+6.15 ± 0.32
+21.3 ± 0.8
+5 × 5 ω, no dense loss
+2.058 ± 0.114
+57.2 ± 1.7
+116.3 ± 3.8
+11.2 ± 1.0
+4.15 ± 0.24
+31.6 ± 2.0
+6.42 ± 0.34
+20.4 ± 1.8
+5 × 5 ω, ω aux
+2.126 ± 0.064
+56.3 ± 1.8
+118.7 ± 6.0
+11.1 ± 0.6
+4.30 ± 0.12
+30.8 ± 1.4
+6.64 ± 0.17
+20.2 ± 1.2
+7 × 7 ω
+2.143 ± 0.068
+56.1 ± 2.1
+122.0 ± 3.8
+10.6 ± 1.0
+4.33 ± 0.14
+30.6 ± 2.0
+6.65 ± 0.24
+19.9 ± 1.7
+5 × 5 θ
+2.146 ± 0.185
+55.7 ± 2.8
+122.5 ± 7.1
+10.6 ± 1.2
+4.34 ± 0.36
+30.6 ± 2.6
+6.68 ± 0.59
+19.9 ± 1.9
+5 × 5 θ, no dense loss
+2.025 ± 0.169
+57.5 ± 2.4
+117.6 ± 9.0
+11.5 ± 1.2
+4.09 ± 0.35
+32.7 ± 2.0
+6.27 ± 0.51
+21.5 ± 1.3
+Radial profile
+2.157 ± 0.101
+55.8 ± 1.2
+122.0 ± 2.8
+10.9 ± 1.0
+4.38 ± 0.22
+30.4 ± 1.7
+6.71 ± 0.29
+19.8 ± 1.7
+Direct regression
+2.267 ± 0.142
+54.2 ± 3.1
+125.9 ± 5.4
+10.4 ± 1.6
+4.57 ± 0.28
+28.6 ± 2.8
+7.07 ± 0.44
+18.1 ± 2.7
+InFlux++ [45]
+5 × 5 ω
+2.176 ± 0.057
+51.2 ± 0.5
+84.8 ± 1.3
+12.5 ± 0.5
+4.21 ± 0.12
+33.4 ± 0.8
+6.30 ± 0.15
+24.1 ± 0.8
+5 × 5 ω, free c, a
+2.179 ± 0.051
+51.1 ± 0.4
+85.3 ± 1.2
+12.3 ± 0.5
+4.19 ± 0.13
+33.4 ± 0.8
+6.28 ± 0.15
+24.1 ± 0.8
+5 × 5 ω, no dense loss
+2.152 ± 0.048
+51.5 ± 1.1
+84.1 ± 1.5
+12.1 ± 0.4
+4.20 ± 0.11
+33.2 ± 0.8
+6.23 ± 0.20
+24.1 ± 0.8
+5 × 5 ω, ω aux
+2.190 ± 0.035
+50.9 ± 1.1
+85.2 ± 2.9
+12.2 ± 0.5
+4.22 ± 0.07
+33.0 ± 1.0
+6.32 ± 0.15
+23.7 ± 1.0
+7 × 7 ω
+2.184 ± 0.059
+50.8 ± 1.0
+85.8 ± 2.9
+12.5 ± 0.5
+4.23 ± 0.12
+32.9 ± 0.7
+6.38 ± 0.19
+23.9 ± 0.9
+5 × 5 θ
+2.162 ± 0.029
+51.6 ± 0.6
+82.1 ± 1.0
+12.4 ± 0.3
+4.18 ± 0.08
+33.4 ± 0.5
+6.31 ± 0.13
+23.9 ± 0.6
+5 × 5 θ, no dense loss
+2.144 ± 0.108
+51.4 ± 1.3
+85.1 ± 4.0
+12.4 ± 0.5
+4.19 ± 0.26
+33.4 ± 1.5
+6.20 ± 0.34
+24.3 ± 1.3
+Radial profile
+2.173 ± 0.068
+51.1 ± 1.0
+82.6 ± 2.4
+12.4 ± 0.7
+4.24 ± 0.13
+33.0 ± 1.2
+6.27 ± 0.24
+23.7 ± 1.3
+Direct regression
+2.200 ± 0.090
+50.9 ± 1.5
+84.3 ± 3.3
+12.7 ± 0.5
+4.27 ± 0.15
+32.9 ± 1.2
+6.36 ± 0.27
+24.0 ± 1.0
+
+
+Table 18. Extended results on pinhole benchmarks. Median error and mAA per benchmark, as mean and standard deviation over seeds
+where there are several. Fit: the camera model the intrinsics are fitted in (Tab. 7); GeoCalib uses its pinhole weights. Bold: best mean. ∗: our
+GPU implementation of AnyCalib’s fit. ViT-S / B / L: the network’s backbone. Foundation models and UniK3D are left out of benchmarks
+whose dataset is in their training data.
+AE (◦)
+RE (px)
+vFoV (◦)
+hFoV (◦)
+Method
+Fit
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (50 px) ↑
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (5◦) ↑
+Stanford2D3D [2]
+GeoCalibpinhole
+Pinhole
+1.436
+65.2
+15.2
+60.0
+3.21
+39.9
+3.56
+37.2
+MoGe [81]
+Pinhole
+1.921
+54.6
+21.6
+49.4
+4.34
+33.7
+4.98
+30.3
+MoGe-2 [82]
+Pinhole
+1.838
+58.9
+18.7
+55.8
+4.15
+31.7
+4.64
+29.3
+MoGe-3 [34]
+Pinhole
+2.528
+48.2
+23.9
+47.5
+5.67
+19.9
+6.12
+18.4
+SurGe [31]
+Pinhole
+1.796
+57.4
+20.3
+51.9
+4.06
+34.5
+4.68
+30.9
+UniDepth [59]
+Pinhole
+6.555
+19.1
+73.6
+16.2
+14.66
+8.5
+16.72
+7.7
+UniDepthV2 [61]
+Pinhole
+2.937
+41.8
+30.9
+38.5
+6.59
+20.8
+7.11
+19.2
+Depth Anything 3 [47]
+Pinhole
+2.018
+52.3
+23.0
+46.7
+4.47
+34.5
+5.35
+31.2
+MapAnything [29]
+Pinhole
+2.324
+49.5
+24.4
+45.5
+5.04
+27.2
+5.51
+25.0
+VGGT-Ω[80]
+Pinhole
+1.723
+56.9
+19.2
+51.0
+3.87
+36.9
+4.50
+33.2
+UniK3D∗
+Pinhole
+1.788
+59.8
+18.5
+54.5
+3.86
+35.3
+4.48
+31.0
+AnyCalibpinhole
+Pinhole
+1.129
+70.5
+12.1
+64.4
+2.55
+46.9
+2.88
+43.3
+AnyCalibgen
+Pinhole
+1.297
+67.6
+13.9
+61.6
+2.95
+43.6
+3.24
+40.4
+AnyCalib∗
+ours ViT-S
+Pinhole
+1.720 ± 0.039
+59.6 ± 0.2
+18.6 ± 0.7
+54.3 ± 0.4
+3.86 ± 0.08
+35.0 ± 0.7
+4.37 ± 0.13
+31.8 ± 0.7
+AnyCalib∗
+ours ViT-L
+Pinhole
+0.957 ± 0.025
+75.3 ± 0.6
+10.1 ± 0.2
+69.0 ± 0.7
+2.14 ± 0.05
+52.4 ± 0.6
+2.40 ± 0.04
+48.9 ± 0.5
+Ours ViT-S
+Pinhole
+1.719
+59.5
+18.6
+54.4
+3.85
+35.2
+4.28
+31.9
+Ours ViT-B
+Pinhole
+1.337
+65.6
+14.4
+60.0
+3.01
+41.7
+3.40
+38.4
+Ours ViT-L
+Pinhole
+0.997 ± 0.009
+72.8 ± 0.3
+10.9 ± 0.1
+66.5 ± 0.4
+2.24 ± 0.02
+50.5 ± 0.2
+2.55 ± 0.04
+47.1 ± 0.2
+TartanAir [83]
+GeoCalibpinhole
+Pinhole
+2.182
+53.1
+19.2
+53.3
+4.92
+30.5
+5.12
+29.6
+UniDepth [59]
+Pinhole
+13.993
+3.1
+204.1
+3.6
+32.15
+1.6
+35.10
+1.5
+AnyCalibpinhole
+Pinhole
+1.645
+61.1
+15.0
+59.2
+3.62
+36.4
+3.93
+34.7
+AnyCalibgen
+Pinhole
+1.764
+59.3
+16.0
+58.2
+4.06
+33.5
+4.09
+33.4
+AnyCalib∗
+ours ViT-S
+Pinhole
+1.959 ± 0.076
+54.8 ± 1.2
+17.5 ± 0.7
+54.3 ± 1.2
+4.42 ± 0.18
+31.6 ± 1.2
+4.60 ± 0.16
+30.7 ± 1.2
+AnyCalib∗
+ours ViT-L
+Pinhole
+1.378 ± 0.090
+64.1 ± 1.7
+12.2 ± 0.9
+62.1 ± 1.6
+3.11 ± 0.20
+41.7 ± 1.3
+3.22 ± 0.22
+40.6 ± 1.3
+Ours ViT-S
+Pinhole
+1.793
+59.0
+15.9
+58.2
+4.04
+35.4
+4.21
+34.4
+Ours ViT-B
+Pinhole
+1.728
+58.6
+15.5
+57.5
+3.90
+35.5
+4.06
+34.4
+Ours ViT-L
+Pinhole
+1.383 ± 0.066
+64.2 ± 0.9
+12.4 ± 0.6
+62.2 ± 0.8
+3.12 ± 0.15
+41.5 ± 1.0
+3.26 ± 0.16
+40.3 ± 1.0
+MegaDepth [43]
+GeoCalibpinhole
+Pinhole
+1.893
+54.9
+58.2
+25.4
+4.51
+31.6
+4.91
+30.0
+UniDepth [59]
+Pinhole
+4.515
+30.4
+128.1
+9.7
+10.82
+16.2
+11.10
+14.9
+AnyCalibpinhole
+Pinhole
+1.306
+67.0
+39.5
+33.2
+3.14
+40.8
+3.36
+39.3
+AnyCalibgen
+Pinhole
+1.489
+63.4
+47.1
+28.5
+3.58
+36.6
+3.84
+34.5
+AnyCalib∗
+ours ViT-S
+Pinhole
+1.012 ± 0.021
+76.3 ± 0.2
+34.0 ± 0.9
+36.8 ± 0.6
+2.40 ± 0.06
+49.7 ± 0.5
+2.59 ± 0.07
+47.1 ± 0.6
+AnyCalib∗
+ours ViT-L
+Pinhole
+0.632 ± 0.023
+86.9 ± 0.5
+22.0 ± 0.7
+49.3 ± 0.8
+1.52 ± 0.06
+64.7 ± 1.1
+1.62 ± 0.04
+62.1 ± 0.8
+Ours ViT-S
+Pinhole
+0.951
+77.9
+32.2
+38.3
+2.26
+51.1
+2.45
+48.7
+Ours ViT-B
+Pinhole
+0.830
+81.3
+27.9
+42.0
+1.97
+56.2
+2.15
+53.5
+Ours ViT-L
+Pinhole
+0.640 ± 0.016
+86.8 ± 0.5
+22.2 ± 0.5
+49.3 ± 0.8
+1.53 ± 0.06
+64.7 ± 0.9
+1.64 ± 0.03
+61.8 ± 0.9
+LaMAR [67]
+GeoCalibpinhole
+Pinhole
+1.148
+70.5
+39.6
+32.6
+3.04
+41.3
+2.61
+45.8
+MoGe [81]
+Pinhole
+0.740
+84.1
+25.6
+44.6
+1.97
+55.3
+1.69
+60.6
+MoGe-2 [82]
+Pinhole
+0.873
+82.8
+29.1
+41.2
+2.31
+51.2
+1.98
+56.9
+MoGe-3 [34]
+Pinhole
+0.979
+81.7
+32.3
+38.2
+2.59
+48.2
+2.23
+54.1
+SurGe [31]
+Pinhole
+0.618
+86.6
+21.1
+50.2
+1.64
+60.9
+1.40
+65.8
+UniDepth [59]
+Pinhole
+1.142
+59.1
+37.0
+26.4
+2.47
+37.1
+2.89
+32.4
+UniDepthV2 [61]
+Pinhole
+0.916
+83.0
+30.3
+38.7
+2.30
+52.2
+2.04
+57.1
+Depth Anything 3 [47]
+Pinhole
+0.259
+92.3
+8.8
+69.0
+0.68
+79.1
+0.60
+82.0
+MapAnything [29]
+Pinhole
+1.401
+74.7
+44.8
+20.1
+3.17
+40.6
+2.72
+48.6
+VGGT-Ω[80]
+Pinhole
+0.893
+81.8
+29.9
+39.6
+2.22
+51.4
+2.25
+52.5
+UniK3D∗
+Pinhole
+2.776
+47.4
+84.5
+7.9
+7.22
+11.5
+6.38
+13.1
+AnyCalibpinhole
+Pinhole
+0.848
+80.8
+28.6
+41.5
+2.26
+51.6
+1.92
+57.1
+AnyCalibgen
+Pinhole
+1.082
+75.9
+35.9
+34.6
+2.81
+44.1
+2.49
+48.3
+AnyCalib∗
+ours ViT-S
+Pinhole
+1.142 ± 0.024
+72.7 ± 0.5
+38.7 ± 0.8
+33.0 ± 0.7
+3.01 ± 0.06
+42.1 ± 0.7
+2.60 ± 0.05
+46.9 ± 0.7
+AnyCalib∗
+ours ViT-L
+Pinhole
+0.701 ± 0.023
+84.6 ± 0.3
+23.9 ± 0.8
+46.9 ± 0.8
+1.85 ± 0.06
+57.7 ± 0.7
+1.60 ± 0.06
+62.5 ± 0.8
+Ours ViT-S
+Pinhole
+1.101
+73.6
+37.4
+34.4
+2.92
+43.4
+2.49
+48.1
+Ours ViT-B
+Pinhole
+0.897
+78.6
+30.5
+39.9
+2.38
+49.5
+2.03
+54.4
+Ours ViT-L
+Pinhole
+0.705 ± 0.034
+84.4 ± 0.4
+23.9 ± 1.0
+47.3 ± 1.1
+1.87 ± 0.09
+57.5 ± 1.0
+1.61 ± 0.08
+62.4 ± 0.9
+
+
+Table 19. Extended results on distorted benchmarks. Median error and mAA per benchmark, as mean and standard deviation over seeds
+where there are several. Fit: the camera model the intrinsics are fitted in (Tab. 7); GeoCalib uses its distorted weights. Bold: best mean. ∗:
+our GPU implementation of AnyCalib’s fit. ViT-S / B / L: the network’s backbone. UniK3D is left out of benchmarks whose dataset is in its
+training data.
+AE (◦)
+RE (px)
+vFoV (◦)
+hFoV (◦)
+Method
+Fit
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (50 px) ↑
+Median ↓
+mAA (5◦) ↑
+Median ↓
+mAA (5◦) ↑
+MegaDepth-radial [43]
+GeoCalibdist
+BC-1
+1.924
+55.0
+56.4
+26.4
+4.56
+31.8
+5.06
+30.5
+AnyCalibdist
+BC-1
+1.621
+62.0
+46.8
+28.5
+3.78
+35.6
+4.02
+33.3
+AnyCalibgen
+BC-1
+1.460
+63.9
+44.6
+29.1
+3.55
+37.1
+3.79
+34.6
+AnyCalib∗
+ours ViT-S
+BC-1
+0.999 ± 0.029
+76.2 ± 0.6
+33.3 ± 1.6
+37.2 ± 1.1
+2.42 ± 0.07
+49.1 ± 1.1
+2.62 ± 0.07
+46.8 ± 1.1
+AnyCalib∗
+ours ViT-L
+BC-1
+0.590 ± 0.009
+87.4 ± 0.4
+19.7 ± 0.2
+51.2 ± 0.5
+1.42 ± 0.03
+65.8 ± 0.6
+1.54 ± 0.02
+63.1 ± 0.6
+Ours ViT-S
+BC-1
+0.929
+77.7
+31.7
+38.9
+2.22
+51.0
+2.47
+48.5
+Ours ViT-B
+BC-1
+0.803
+81.7
+26.7
+43.3
+1.92
+56.3
+2.04
+54.3
+Ours ViT-L
+BC-1
+0.586 ± 0.006
+87.3 ± 0.3
+19.8 ± 0.1
+51.2 ± 0.4
+1.43 ± 0.02
+65.8 ± 0.5
+1.52 ± 0.02
+63.3 ± 0.6
+ScanNet++ [87]
+GeoCalibdist
+Division
+4.985
+23.7
+71.6
+16.0
+10.27
+11.8
+14.24
+9.8
+AnyCalibdist
+KB-4
+1.571
+67.3
+20.6
+53.1
+3.91
+31.8
+3.38
+39.0
+AnyCalibgen
+KB-4
+1.884
+60.8
+24.8
+46.1
+4.27
+29.5
+5.04
+23.7
+AnyCalib∗
+ours ViT-S
+KB-4
+1.814 ± 0.094
+60.2 ± 2.1
+23.2 ± 1.1
+47.4 ± 1.9
+4.02 ± 0.23
+33.2 ± 1.7
+4.33 ± 0.24
+31.1 ± 1.5
+AnyCalib∗
+ours ViT-L
+KB-4
+1.002 ± 0.020
+81.7 ± 0.5
+12.7 ± 0.2
+68.2 ± 0.7
+1.97 ± 0.07
+57.5 ± 1.4
+2.28 ± 0.06
+52.3 ± 1.0
+Ours ViT-S
+KB-4
+2.038
+55.7
+25.9
+43.9
+4.14
+31.9
+4.33
+30.6
+Ours ViT-B
+KB-4
+1.520
+66.2
+19.5
+53.4
+3.14
+39.9
+3.51
+35.8
+Ours ViT-L
+KB-4
+1.010 ± 0.015
+80.2 ± 1.6
+12.8 ± 0.1
+67.0 ± 1.1
+1.95 ± 0.07
+56.9 ± 1.1
+2.30 ± 0.05
+51.8 ± 0.6
+Mono [19]
+GeoCalibdist
+Division
+3.932
+33.0
+56.6
+22.5
+9.04
+16.3
+10.63
+14.0
+UniK3D∗
+UCM
+6.963
+14.0
+161.4
+2.1
+15.76
+5.9
+23.12
+2.0
+AnyCalibdist
+UCM
+1.606
+62.4
+21.7
+47.9
+3.60
+37.4
+3.94
+34.2
+AnyCalibgen
+UCM
+1.641
+61.3
+22.5
+46.3
+3.66
+36.8
+3.95
+34.3
+AnyCalib∗
+ours ViT-S
+UCM
+2.008 ± 0.042
+54.4 ± 0.7
+26.9 ± 0.7
+41.0 ± 0.7
+4.58 ± 0.11
+29.9 ± 0.7
+4.96 ± 0.17
+28.2 ± 0.6
+AnyCalib∗
+ours ViT-L
+UCM
+1.481 ± 0.044
+65.2 ± 1.1
+19.5 ± 0.6
+50.9 ± 1.1
+3.26 ± 0.12
+40.1 ± 1.0
+3.48 ± 0.10
+38.0 ± 0.9
+Ours ViT-S
+UCM
+1.992
+55.7
+26.4
+42.1
+4.54
+31.3
+5.03
+28.4
+Ours ViT-B
+UCM
+1.595
+62.2
+21.1
+48.0
+3.56
+36.8
+3.86
+34.5
+Ours ViT-L
+UCM
+1.358 ± 0.028
+68.2 ± 0.9
+18.1 ± 0.4
+53.4 ± 0.6
+2.94 ± 0.07
+42.8 ± 1.1
+3.21 ± 0.10
+40.1 ± 1.1
+Cathedral [33]
+GeoCalibdist
+Division
+1.054
+76.7
+11.7
+70.1
+1.82
+59.3
+2.13
+51.7
+UniK3D∗
+Division
+2.165
+53.8
+27.1
+39.8
+2.96
+44.4
+5.47
+22.4
+AnyCalibdist
+Division
+2.019
+60.2
+22.9
+51.9
+4.30
+30.1
+4.51
+28.8
+AnyCalibgen
+Division
+1.853
+64.2
+20.7
+56.3
+3.85
+33.4
+4.53
+29.8
+AnyCalib∗
+ours ViT-S
+Division
+1.109 ± 0.030
+77.3 ± 0.6
+12.0 ± 0.6
+70.0 ± 0.6
+1.79 ± 0.07
+59.9 ± 1.3
+2.39 ± 0.08
+49.2 ± 1.6
+AnyCalib∗
+ours ViT-L
+Division
+0.877 ± 0.078
+82.3 ± 1.1
+9.8 ± 0.8
+75.3 ± 0.8
+1.43 ± 0.14
+68.2 ± 2.6
+1.57 ± 0.23
+62.4 ± 3.6
+Ours ViT-S
+Division
+1.009
+80.2
+11.4
+72.9
+1.48
+65.5
+2.13
+52.9
+Ours ViT-B
+Division
+0.937
+81.2
+10.7
+73.4
+1.39
+68.3
+1.79
+57.3
+Ours ViT-L
+Division
+0.812 ± 0.053
+83.7 ± 0.8
+9.3 ± 0.5
+76.5 ± 0.5
+1.15 ± 0.10
+73.7 ± 1.6
+1.51 ± 0.10
+62.8 ± 2.5
+InFlux [44]
+GeoCalibdist
+BC-1
+6.803
+15.7
+276.0
+3.8
+13.97
+7.0
+20.54
+5.1
+UniK3D∗
+BC-2
+3.641
+34.1
+183.5
+4.3
+7.30
+15.6
+11.17
+9.7
+AnyCalibdist
+BC-2
+4.062
+29.6
+209.9
+5.6
+8.23
+12.9
+12.54
+8.0
+AnyCalibgen
+BC-2
+3.886
+32.7
+205.7
+7.2
+7.80
+15.5
+12.11
+10.1
+AnyCalib∗
+ours ViT-S
+BC-2
+3.416 ± 0.137
+38.9 ± 0.8
+180.1 ± 2.9
+8.1 ± 0.3
+6.96 ± 0.25
+21.6 ± 0.3
+10.53 ± 0.42
+14.6 ± 0.5
+AnyCalib∗
+ours ViT-L
+BC-2
+2.061 ± 0.196
+58.3 ± 3.2
+117.7 ± 10.2
+11.4 ± 1.7
+4.17 ± 0.43
+32.0 ± 3.8
+6.38 ± 0.55
+21.3 ± 2.8
+Ours ViT-S
+BC-2
+3.090
+41.9
+168.5
+8.4
+6.28
+22.8
+9.49
+15.3
+Ours ViT-B
+BC-2
+2.749
+46.2
+150.1
+9.5
+5.57
+25.1
+8.52
+17.9
+Ours ViT-L
+BC-2
+1.981 ± 0.106
+57.9 ± 1.4
+117.3 ± 3.8
+11.5 ± 0.6
+3.99 ± 0.22
+32.5 ± 1.3
+6.17 ± 0.32
+21.2 ± 0.8
+InFlux++ [45]
+GeoCalibdist
+BC-1
+4.921
+26.7
+176.0
+6.2
+10.04
+15.1
+14.59
+11.2
+UniK3D∗
+BC-2
+5.427
+21.6
+185.7
+3.0
+10.97
+11.8
+15.88
+8.6
+AnyCalibdist
+BC-2
+3.493
+34.2
+125.2
+8.5
+6.91
+20.5
+10.32
+13.9
+AnyCalibgen
+BC-2
+3.396
+35.5
+121.1
+9.3
+6.70
+22.0
+10.00
+15.5
+AnyCalib∗
+ours ViT-S
+BC-2
+3.149 ± 0.075
+38.9 ± 0.7
+126.9 ± 3.5
+7.6 ± 0.3
+6.33 ± 0.15
+22.3 ± 0.6
+9.29 ± 0.20
+15.4 ± 0.6
+AnyCalib∗
+ours ViT-L
+BC-2
+2.074 ± 0.050
+52.9 ± 0.6
+80.2 ± 2.1
+12.4 ± 0.4
+4.05 ± 0.12
+34.1 ± 0.9
+5.93 ± 0.20
+25.3 ± 1.1
+Ours ViT-S
+BC-2
+2.901
+41.1
+120.7
+7.9
+5.79
+23.8
+8.71
+16.0
+Ours ViT-B
+BC-2
+2.625
+44.5
+111.5
+9.8
+5.20
+27.4
+7.67
+19.4
+Ours ViT-L
+BC-2
+2.176 ± 0.057
+51.2 ± 0.5
+84.8 ± 1.3
+12.5 ± 0.5
+4.21 ± 0.12
+33.4 ± 0.8
+6.30 ± 0.15
+24.1 ± 0.8
+
+
+14. Downstream Applications
+14.1. Relative Pose Estimation
+Fig. 3 in the main paper evaluates the calibration inside
+the relative camera pose estimation task on Cathedral [33],
+which has 2734 images from 42 cameras with ground truth
+poses and intrinsics from its reconstruction. We use the im-
+age pairs of [33], sampled among the pairs whose shared
+reconstructed points cover more than 10% of both images,
+with their SuperPoint [15] and LightGlue [48] matches. That
+figure uses all 10 000 pairs of the general set, no pair is
+discarded, and they cover 2 527 images from 40 cameras.
+Of these pairs, 8 320 have two different cameras and 1 680
+the same camera. We run PoseLib [39] with a fixed num-
+ber of RANSAC iterations, 10, 20, 50, 100, 200, 500 or 1
+000, and an inlier threshold of 3 pixels. We compute mAA
+following [27]. The baselines are the non-minimal 10-point
+solver [36] and the 7-point solver with λ1 and λ2 sampled
+from {0, −0.6, −1.2} [33]. In terms of runtime, each net-
+work adds two forward passes and two fits, 19 ms per pair
+for our ViT-L, 12 ms for our ViT-B, 79 ms for AnyCalibdist,
+132 ms for UniK3D and 236 ms for GeoCalibdist.
+Fig. 4 repeats this experiment for two views taken by the
+same camera. We use the second set of 10 000 pairs of [33],
+sampled in the same way among images sharing a calibration
+group in the reconstruction. All 10 000 pairs are used and all
+of them have the same camera, covering 2 673 images from
+28 cameras. Every network fits the one-parameter division
+model [20] with the principal point at the image center, as
+the solvers assume, and sees each image upright.
+Since the two views share their intrinsics, we estimate
+one camera per pair from the two images together. Each
+network runs on both images separately, and only the fit is
+joint: it estimates a single (f, λ) from the outputs of both.
+For our network, AnyCalib and UniK3D this is the same fit
+as for one image, on the rays of the two images stacked. For
+GeoCalib we use its own optimizer with shared intrinsics
+on the two perspective fields, with its default number of
+iterations. A pair therefore costs two forward passes and one
+joint fit, measured on one A100, which gives 19 ms for our
+ViT-L, 12 ms for our ViT-B, 28 ms for AnyCalibours, 106 ms
+for UniK3D and 216 ms for GeoCalibdist.
+The joint camera is then used by the 5-point solver [55] in
+PoseLib [39], as in Fig. 3, and the equality is kept during the
+refinement: one (f, λ) is optimized for both views. With a
+dashed line, local optimization refines only the pose and the
+final refinement also refines the shared intrinsics, of which
+only the pose is kept. With a solid line, local optimization
+and the final refinement both refine the pose and the shared
+intrinsics. The baselines estimate the same shared camera:
+the non-minimal 9-point solver [20, 33] and the 6-point
+solver with λ sampled from {0, −0.6, −1.2} [33].
+Similarly to the results for the case of two different cam-
+eras in the main paper (Fig. 3) our network provides the best
+accuracy while being the fastest.
+14.2. Structure from Motion
+The top part of Tab. 5 in the main paper uses the test scenes
+of the PhotoTourism benchmark of the Image Matching
+Challenge [27], keeping the five scenes whose landmarks
+do not appear in our training or validation data: Lincoln
+Memorial Statue, Mount Rushmore, Milan Cathedral, British
+Museum, and Sagrada Fam´ılia. Their images are undistorted,
+have no EXIF metadata and were taken with many different
+cameras and focal lengths. From each scene we sample 100
+30
+50
+100
+200
+300
+500
+45
+55
+65
+75
+85
+Mean runtime per pair (ms)
+Pose mAA at 10◦(%)
+Ours ViT-L
+Ours ViT-B
+AnyCalibours
+AnyCalibdist [73]
+GeoCalibdist [78]
+UniK3D [60]
+6pt + sampling [33]
+9pt [20, 33]
+Figure 4. Relative Pose of Radially Distorted Cameras with
+Equal Intrinsics. Pose mAA at 10◦over 10 000 image pairs of
+Cathedral [33] against the mean runtime per pair, one point per
+RANSAC budget from 10 to 1000 PoseLib [39] iterations using
+SuperPoint [15] and LightGlue [48] matches. A network adds its
+forward pass on both images and one joint fit on an A100 to the
+RANSAC runtime on the CPU. The shared intrinsics provided by
+networks were combined with the 5-point solver [55] to obtain
+initial models with local optimization either only for pose (dashed
+lines) or also for the shared intrinsics (solid lines).
+Table 20. Structure-from-Motion on EuRoC. mAA of the relative
+pose error over all image pairs and the share of registered images
+(%), averaged over 100 subsets of 10 keyframes from each of five
+EuRoC [10] sequences; mean ± standard deviation over 5 runs of
+COLMAP.
+Incremental [69]
+Global [57]
+Prior
+mAA(10◦) ↑
+Reg. ↑
+mAA(10◦) ↑
+Reg. ↑
+None
+72.6 ± 0.6
+95.4 ± 0.1
+79.5 ± 0.3
+98.6 ± 0.2
+GeoCalibdist [78]
+75.5 ± 0.5
+95.6 ± 0.3
+81.2 ± 0.2
+99.5 ± 0.0
+AnyCalibdist [73]
+75.9 ± 0.2
+95.3 ± 0.2
+81.5 ± 0.1
+99.5 ± 0.0
+AnyCalibours
+76.0 ± 0.4
+95.6 ± 0.2
+81.4 ± 0.1
+99.4 ± 0.1
+Ours
+76.3 ± 0.5
+95.8 ± 0.1
+81.4 ± 0.1
+99.5 ± 0.1
+
+
+random subsets of 10 images, the same subsets for every
+prior, and reconstruct each subset with the default pipeline
+of COLMAP [69]: SIFT [52] features, exhaustive matching
+and either the incremental mapper or the global mapper of
+GLOMAP [57]. Each image has its own pinhole camera
+with a single focal length. Since the input images are already
+undistorted we do not estimate distortion. Without a prior,
+COLMAP initializes the focal length to 1.2 max(w, h) and
+the principal point to the image center. With a prior, each
+network calibrates each image with the pinhole model, and
+its focal length and principal point initialize that image’s
+camera, which COLMAP then treats as a known prior and
+refines in bundle adjustment. We report the mAA of the
+relative pose error [27] of all image pairs in a subset, where
+the error of a pair is the larger of its rotation and translation
+direction errors and a pair with an unregistered image counts
+as failed, averaged over the 500 subsets.
+The bottom part of Tab. 5 in the main paper uses the Ro-
+tunda scene from [33]. It includes 157 photos with ground
+truth poses and one-parameter division cameras from its
+reconstruction. The images come from four cameras: two
+smartphone cameras with almost no distortion (69 and 26
+photos) and two wide-angle action cameras with strong bar-
+rel distortion (46 and 16 photos). We sample 100 random
+subsets of 10 images, the same for every prior, and run the
+same pipeline with COLMAP’s one-parameter division cam-
+era. The images of a subset are grouped into cameras as
+COLMAP groups them from their EXIF metadata, which
+gives one camera per physical camera, and this grouping
+is used for every prior. From the available EXIF metadata,
+COLMAP finds no usable focal length for the smartphone
+cameras and uses its default, and its focal lengths for the
+action cameras are 37% and 84% too long, since they assume
+a pinhole camera. Without EXIF, every camera starts from
+the default. With a prior, each network calibrates each image
+with the one-parameter division model, with the principal
+point held at the image center and the image upright, and one
+camera per group is fitted jointly to the outputs of the group’s
+images in the subset. For GeoCalib we use the GeoCalibdist
+model. For AnyCalib we used AnyCalibdist. The registered
+share is the fraction of a subset’s images registered in the
+largest reconstruction.
+Tab. 20 uses the left camera of five EuRoC [10]
+sequences, V1 02 medium, V1 03 difficult, V2 01 easy,
+V2 02 medium, and V2 03 difficult, with 752 × 480
+grayscale frames and ground truth poses from each se-
+quence’s ground truth trajectory and the camera’s extrinsics.
+Each subset consists of 10 frames. To sample them, we
+start at a random frame of the i-th of 100 equal parts of the
+sequence. As the next frame in the subset we add the first
+one in the sequence that is either at least 0.2 m from the
+previous one or rotated at least 10◦from the previous one.
+We run the same pipeline with COLMAP’s one-parameter
+division camera, shared by all frames of a subset. Without
+a prior, it starts at a focal length of 1.2 max(w, h) and no
+distortion. With a prior, each network calibrates each frame
+with the one-parameter division model, with the principal
+point held at the image center and the image upright, and the
+shared camera is fitted jointly to the outputs of the subset’s
+10 frames. GeoCalib and the released AnyCalib use their
+distorted models. With COLMAP’s default one-parameter
+polynomial camera instead of the division camera, the recon-
+structions without a prior are far less accurate.
+Every network prior improves both mappers, but only by
+few points. This is mostly due to initialization as bundle
+adjustment brings all reconstructions, COLMAP’s included,
+to within 2% of the true focal length. Due to the same bundle
+adjustment strategy the networks are also within 0.8 points
+of each other. The networks thus provide a small, but clear
+benefit with our network being the most efficient choice.
+14.3. 3D Reconstruction
+Tab. 6 in Sec. 6.5 uses four Zip-NeRF [3] scenes, Alameda,
+Berlin, London and NYC, with 876×584 frames and ground
+truth poses from the COLMAP reconstructions released
+with the dataset. Each subset consists of 10 consecutive
+frames from a random start. Each network calibrates each
+frame as on EuRoC. For each subset one camera is fitted
+to all images in the subset with the one-parameter division
+model. UniK3D’s rays are fitted with our implementation
+of AnyCalib’s fit. Pi3X [84], MapAnything [29], DA3 [47]
+(DA3-GIANT-1.1) and VGGT-Ω[80] (its 512-pixel model)
+reconstruct each subset with their default inference. Without
+a prior, they get the raw frames and no intrinsics. With a
+prior, each frame is undistorted with the subset’s camera to
+a 696 × 396 pinhole image at the fitted focal length with the
+principal point at the center. Pi3X and MapAnything also
+use the estimated pinhole intrinsics at input. DA3 accepts
+a camera only together with its pose, and VGGT-Ωtakes
+images only, so these two get the undistorted images alone.
+With the ground truth camera intrinsics in place of a prior,
+the mAA at 5◦is 75.1 for Pi3X, 41.5 for MapAnything, 72.8
+for DA3 and 67.4 for VGGT-Ω.
+Tab. 21 repeats the experiment on Rotunda, with the sub-
+sets and the division cameras of Tab. 5: one camera model
+fitted jointly per camera group of each subset. Each image is
+undistorted with its group’s camera model to a pinhole image
+of its own aspect ratio, at most 1024 pixels on the long side,
+with the principal point at the center. The smartphone pho-
+tos are stored sideways with an EXIF orientation tag; every
+model sees each image upright, and its predicted poses are
+rotated back about the optical axis before scoring. A good
+prior helps every model, while GeoCalib’s inaccurate focal
+length given as intrinsics makes Pi3X and MapAnything
+worse than no prior; the priors of ours and AnyCalibours give
+the most accurate poses.
+
+
+Table 21.
+Feed-Forward 3D Reconstruction on Rotunda.
+mAA(5◦) ↑of the relative pose error over all image pairs, av-
+eraged over 100 subsets of 10 images of Rotunda [33]. † Takes no
+intrinsics: with a prior it gets the undistorted images only. Bold:
+the best in each column, the GT camera aside.
+Prior
+Pi3X [84]
+MapAnything [29] DA3† [47]
+VGGT-Ω† [80]
+GT camera
+73.1
+47.2
+31.8
+48.4
+None
+33.6
+23.0
+22.5
+15.3
+GeoCalibdist [78]
+23.9
+19.9
+24.6
+33.4
+AnyCalibdist [73]
+51.4
+33.8
+25.0
+34.6
+AnyCalibours
+51.3
+34.6
+26.4
+36.5
+Ours
+52.4
+35.1
+26.5
+36.1
+The bottom part of Tab. 6 uses Cathedral [33], all 2734
+of its images with ground truth poses and one-parameter
+division cameras from its reconstruction. Most of them are
+video frames, 42 in total. The scene spans about 45 units of
+the reconstruction, and 10 images drawn from it at random
+rarely see the same part of it: in such subsets the median
+angle between the optical axes of two images is 78◦. We
+therefore sample subsets of covisible images from the ground
+truth poses. A subset starts at a random anchor image, never
+used as an anchor again, and its other nine images are drawn
+from the images whose camera center lies within 8 units of
+the anchor’s and whose optical axis lies within 45◦of the
+anchor’s. To keep several cameras in every subset, one image
+each of two cameras other than the anchor’s is drawn first and
+the rest at random. In the resulting 100 subsets the median
+angle between the optical axes of two images is 18.5◦and
+a subset holds images of a median of six cameras. The rest
+of the setup is that of Rotunda: the same subsets for every
+prior, one division camera fitted jointly per camera of each
+subset, each image undistorted with its camera to at most
+1024 pixels on the long side with the principal point at the
+center, and the models seeing every image upright. With the
+ground truth camera, the mAA at 5◦is 50.6 for Pi3X, 40.6
+for MapAnything, 35.9 for DA3 and 40.0 for VGGT-Ω. With
+Pi3X and MapAnything, which take the intrinsics, our prior
+gives the most accurate poses, 10.4 and 6.9 points ahead of
+AnyCalibdist, whose focal lengths are off by a median of 7%
+against 2% for ours. DA3 and VGGT-Ωestimate the focal
+length themselves and get only the undistorted images, so
+every prior but UniK3D’s gives results within one point of
+the others. UniK3D’s rays are fitted as on Zip-NeRF; its
+cameras miss the barrel distortion of Cathedral’s cameras,
+so its prior is worse than none for every model.
+Similar to the results presented in the main paper, the re-
+sults in Table 21 show that undistorting images before using
+Feed-Forward networks significantly improves performance
+with our method performing the best.
+Table 22. Localization. Share of the Aachen Day-Night v1.1 [68,
+90] test queries (%) localized within each position and rotation
+threshold, by day and by night. Bold: the best in each column, GT
+intrinsics aside.
+Day
+Night
+Prior
+Solver
+0.25m, 2◦
+0.5m, 5◦
+5m, 10◦
+0.25m, 2◦
+0.5m, 5◦
+5m, 10◦
+GT intrinsics
+P3P
+90.3
+96.5
+99.2
+75.9
+91.1
+99.5
+None
+P3.5Pf
+60.6
+82.5
+99.2
+74.3
+90.6
+99.5
+None
+P5Pfr
+64.7
+85.4
+99.2
+70.2
+90.1
+99.5
+UniK3D [60]
+P3P
+62.6
+83.4
+99.2
+71.7
+89.5
+99.5
+GeoCalib [78]
+P3P
+63.6
+84.7
+98.9
+70.2
+90.6
+99.0
+AnyCalibgen [73]
+P3P
+63.3
+84.2
+99.2
+69.1
+90.6
+99.5
+AnyCalibours
+P3P
+64.1
+84.8
+99.2
+69.1
+90.1
+99.0
+Ours
+P3P
+64.1
+85.0
+99.2
+69.6
+90.1
+99.0
+14.4. Localization
+We evaluate whether a calibration prior helps to localize
+query images with unknown intrinsics against a 3D map on
+the Aachen Day-Night v1.1 benchmark [68, 90]: 824 day
+and 191 night queries, scored by its online evaluation server.
+The map is triangulated from all 6 697 database images
+with their reference poses, using SuperPoint [15] features
+matched by LightGlue [48] to the 50 database images re-
+trieved by NetVLAD [1], as in hloc [66]. Each query’s pose
+is estimated from its 2D-3D matches with LO-RANSAC in
+PoseLib [39]. Without a prior, the minimal solver also esti-
+mates the intrinsics: P3.5Pf [40] the focal length, P5Pfr [35]
+also one radial distortion coefficient. With a prior, the query’s
+camera is the network’s estimated one-parameter Brown-
+Conrady [9] radial camera and the pose is estimated with
+P3P [58]; the final refinement on the inliers also refines the
+focal length and the distortion, and the estimation is repeated
+once from the refined camera. Tab. 22 shows that with any
+network prior P3P localizes as many queries as P5Pfr by
+day, more than P3.5Pf at the two tighter thresholds, while at
+night P3.5Pf is the most accurate. The calibration networks
+are within about one point of each other. UniK3D localizes
+about one point fewer queries than the rest by day and two
+more at night at the tightest threshold. These results show
+that for localization the existing solvers with refinement al-
+ready estimate the intrinsics well enough and networks do
+not bring significant improvement.

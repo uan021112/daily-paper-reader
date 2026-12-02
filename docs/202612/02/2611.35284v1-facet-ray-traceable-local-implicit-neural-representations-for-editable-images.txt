@@ -1,0 +1,2588 @@
+FACET: Ray-Traceable Local Implicit Neural Representations for Editable
+Images*
+Rafał Tobiasz1,3
+Grzegorz Wilczy´nski1,3
+Mikołaj Zieli´nski1,2,4
+Krzysztof Byrski1
+Dominik Belter2
+Przemysław Spurek1,3
+1Jagiellonian University
+2Pozna´n University of Technology
+3IDEAS Research Institute
+4Jagiellonian Center for Artificial Intelligence
+Figure 1. FACET brings 3D scene interactions to a single 2D image. Fitted planar components are lifted into depth, supporting appearance
+stylization and composition with glass and mirror objects through ray tracing. Reflections, refractions, shadows, and caustics remain
+consistent with the edited appearance. The magnifier shows the fitted components and their local coordinates.
+Abstract
+Implicit neural representations (INRs) encode images com-
+pactly as continuous functions, but they expose no surfaces
+that could be moved, lifted to 3D, or lit. Gaussian-based
+representations expose such surfaces. Some fix appearance
+to each primitive, so detail costs many primitives or mem-
+ory. Others compute it from neighboring primitives, so edits
+change the appearance. Existing image representations can-
+not at once be deformed by hand or by physics simulation,
+be lifted into 3D, and be placed in a scene with added lights,
+mirrors, and glass, while keeping their fitted appearance.
+We introduce FACET, an editable representation that brings
+3D scene interactions to a single image. FACET couples
+oriented planar components with continuous local neural
+appearance. A shared decoder predicts color and opacity
+from local coordinates and compact component descrip-
+tors, allowing fitted detail to follow geometry without per-
+component texture maps. Planar editing, mesh-driven simu-
+*Code: https://github.com/rtobiasz/FACET
+lation, depth-guided lifting, and ray tracing with reflection
+and refraction reuse the fitted appearance without retrain-
+ing. Experiments on Kodak-24 and DIV2K-100 demonstrate
+higher reconstruction quality and smaller inference models
+than the evaluated editing-oriented baselines. Controlled
+editing and lifting experiments further demonstrate improved
+appearance preservation.
+1. Introduction
+An image used in geometric editing must do more than re-
+produce its original pixels. Its content should bend with
+an edit, follow a physical simulation, and enter a three-
+dimensional scene where shadows, reflections, and refrac-
+tions respond to geometry, as in Figs. 1 and 2. These op-
+erations require the fitted appearance to stay attached to
+the geometry that moves. Implicit neural representations
+(INRs) [22, 27, 34, 37, 40] offer continuous, compact image
+fits, but edits must remap their global image coordinates,
+and the image field supplies no geometry to lift or ray trace.
+1
+arXiv:2611.35284v1  [cs.CV]  25 Nov 2026
+
+
+(a) Input image
+(b) Monocular depth
+(c) Moving light, flat
+(d) Moving light, lifted
+(e) Glass spheres
+Figure 2. One fitted image, lifted with monocular depth and ray-traced. An inserted car mesh shares the scene with the fitted image and casts
+shadows on it (c, d). Under the same moving light, lifting introduces depth-dependent shadows and occlusions. Inserted glass refracts the
+fitted scene.
+Explicit Gaussians [43, 51, 53] are movable, but their con-
+stant colors require many primitives for detail. Per-primitive
+textures [4, 39] add variation while storing a map for each
+component. Decoding color from features aggregated over
+nearby points [13] instead ties appearance to neighborhoods
+that an edit can change. As a result, none of them lets a
+single fitted image be deformed by hand or by physics sim-
+ulation, lifted into depth, and ray traced with added lights,
+mirrors, and glass.
+We introduce FACET (Flat Anisotropic Components for
+Editing and Tracing), which brings 3D scene interactions
+to a single image by combining explicit planar components
+with continuous local appearance. Unlike a global implicit
+field, each component can be manipulated directly, and its
+local coordinates capture spatially varying content rather
+than one color. One decoder shared by all components eval-
+uates this function from local coordinates and a compact per-
+component descriptor, so detail is stored in shared weights
+rather than per-component textures, and a component’s ap-
+pearance does not depend on its neighbors. Geometry and
+appearance are thus coupled locally: component transfor-
+mations change where image content is placed, while its
+appearance remains defined in the component’s coordinate
+system. To support spatial interactions, we lift the fitted com-
+ponents into depth and render them through ray–component
+intersections. At each intersection, the local appearance func-
+tion is evaluated at the corresponding coordinates, allowing
+the same image content to be queried along both camera rays
+and secondary rays. The lifted representation can therefore
+be composed with conventional mesh objects, supporting
+reflections, refractions, shadows, and caustics. These opera-
+tions also remain connected to appearance editing: stylizing
+the component appearance changes what is seen directly,
+through glass, and in mirrors. FACET thereby combines a
+continuous image representation, explicit geometric control,
+and ray-based scene composition within one model, allow-
+ing a fitted 2D image to participate in spatial effects while
+remaining editable.
+Our contributions are:
+• FACET, a local INR with a shared decoder predicting
+spatially varying color and opacity in movable planar com-
+ponent frames.
+• Frame transport and depth-guided lifting enabling planar
+editing, mesh-driven simulation, and recursive ray tracing
+without refitting appearance.
+• Higher reconstruction accuracy with a smaller inference
+state, better appearance preservation after smudge editing,
+and higher full-image PSNR after lifting than the evaluated
+baselines.
+2. Related Work
+Continuous image representations. Coordinate networks
+capture image detail through Fourier features [40] or peri-
+odic, wavelet, or adaptive activations, as in SIREN [37],
+WIRE [34], and FINER [22].
+Multiresolution hash en-
+codings in Instant-NGP [27] and adaptive radial bases in
+NeuRBF [7] offer other continuous parameterizations. These
+compact image fields index appearance by global coordi-
+nates. Geometric edits must invert or remap that coordinate
+map, and the fields provide no explicit geometry for lifting
+or secondary-ray intersections.
+Gaussian image representations. Gaussian image meth-
+ods prioritize reconstruction, compression, and fitting speed.
+GaussianImage [51] and GaussianImage++ [20] optimize
+image representation and compression. Image-GS [53] and
+Large Images Are Gaussians [55] use hierarchies to recover
+coarse structure and fine detail. Instant GaussianImage [49]
+amortizes initialization across images. SGI [28] decodes
+Gaussians from structured seeds and small MLPs for com-
+pact large-image storage. Their constant-color Gaussians
+require many primitives for detail and carry no spatial color
+variation within a deformed primitive. FACET instead de-
+codes spatially varying color inside each component, so
+detail moves with the component.
+Editable image representations. Image vectorization fits
+editable shapes to photographs with texture-encapsulated pa-
+rameters [5], multi-layer features [6], or illumination-aware
+layers [21], but targets 2D editing rather than simulation,
+lifting, or ray queries. MiraGe [43] edits flat, constant-
+color Gaussians fitted from one view through geometric and
+2
+
+
+Figure 3. FACET overview. Fitting - The image is represented by oriented planar components, each with a local frame and a learned
+descriptor zi. At every ray hit, a shared decoder maps the local coordinates ui, the descriptor, and the fixed ray direction d to color and
+opacity (Ci, αi). Hits are composited in ray order, and the image loss jointly optimizes components and decoder. Reuse - Deformations
+transport each component’s frame, so its fitted pattern moves with it. Stylization optimizes appearance while geometry stays fixed. Lifting
+with an external depth map places the components in 3D, where reflected and refracted rays from inserted objects query the same decoder.
+2.5× stretch
+Reference
+Centers only
+Transported frames
+180° swirl
+Figure 4. Stretch and 180◦swirl on crops of Kodak images: refer-
+ence, moved centers only, and transported frames. Transport closes
+the gaps under stretch and rotates local appearance with the swirl.
+physics-driven manipulation. GaINeR [13] decodes color
+from features aggregated over nearby Gaussians and demon-
+strates edits, simulation, and lifting. These are our main
+image-editing baselines. Their appearance is either constant
+within a primitive or depends on a neighborhood that defor-
+mation can change, leaving compact detail attached to each
+moving primitive unresolved. FACET conditions its decoder
+on the component’s own descriptor and local coordinates,
+so moving other components does not change its decoded
+appearance.
+Appearance within Gaussian primitives. 3DGS [16] rep-
+resents a scene with volumetric Gaussians, while 2DGS [11]
+uses oriented planar disks with perspective-correct ray–splat
+intersections. Textured Gaussians [4] attach RGB and al-
+pha texture maps to Gaussian supports. BBSplat [39] uses
+textured planar billboards with learnable RGB and alpha
+maps, including ray-tracing effects. GStex [33] assigns RGB
+texture maps to 2D Gaussians to separate appearance detail
+from geometry and enable retexturing. Neural Texture Splat-
+ting [44] predicts per-primitive local appearance by querying
+a global neural field at each primitive’s position, for multi-
+view reconstruction. Neural Shell Texture Splatting [52]
+queries a shared scene-space texture at ray–primitive in-
+tersections. FACET works on a single image: one shared
+network, conditioned on a compact descriptor that each com-
+ponent carries, decodes each component in its own local
+frame, so moving the frame carries fitted appearance without
+storing or resampling a per-component texture.
+Local neural fields and ray queries. Scaffold-GS [23]
+decodes Gaussians from anchor features for view-adaptive
+rendering. EKS [56] and IRIS [47] use Gaussian anchors for
+multi-view 3D editing. REdiSplats [3] edits flat Gaussians,
+while 3DGRT [25] supports secondary rays through volu-
+metric Gaussians. PhysGaussian [48] transports Gaussian
+geometry using the material point method (MPM) [38]. Lay-
+ered depth images [35] store occluded surfaces, and single-
+image 3D photography [36, 42] inpaints hidden content,
+while FACET does not. These methods establish geometric
+3
+
+
+MiraGe
+Frame 0
+Frame 75
+Frame 149
+FACET (ours)
+Figure 5. Cloth renders on the same mesh and simulation: The
+cloth falls onto a sphere (arrow). Oblique views expose boundary
+spikes already before motion and washed-out colors on MiraGe’s
+folds. FACET carries cleaner fitted appearance through the folds.
+Input
+Exact
+resampling
+24.2 dB
+GaINeR
+29.2 dB
+Image-GS
+35.3 dB
+FACET (ours)
+18.5 dB
+28.9 dB
+32.5 dB
+21.5 dB
+27.8 dB
+32.1 dB
+Figure 6. Smudge edits with shared warps. Exact resampling is
+the bicubic inverse warp of the input. Image-GS centers follow
+the warp and its covariances follow the Jacobian, as for FACET’s
+components. White arrows mark brush paths, and scores measure
+PSNR on brushed pixels.
+manipulation and ray queries, but do not address carrying
+appearance fitted to a single image through both edits and
+depth-guided lifting.
+Stylization. Neural style transfer [9] and CLIPstyler [19]
+restyle pixels. CLIPGaussian [10] and OmniStyle-INR [15]
+optimize Gaussian or implicit appearance using multimodal
+style objectives. For geometric reuse, restyled appearance
+must also stay attached to movable geometry. We use their
+style sets to evaluate this combination.
+3. Method
+FACET attaches a small neural appearance field to each ori-
+ented planar component. Fig. 3 summarizes the pipeline.
+During fitting, each ray hit is expressed in a component’s
+local frame, decoded into color and opacity, and blended
+with the other hits to reconstruct the source image. The im-
+age loss jointly optimizes component geometry, appearance
+parameters, and the shared decoder. After fitting, geomet-
+ric operations move the components and their local frames
+while retaining the learned appearance.
+3.1. Local neural image representation
+We center an image of width W and height H at the origin
+and scale its coordinates so the width spans two units, pre-
+serving its aspect ratio. Pixel spacing is ∆= 2/W, and
+orthographic fitting rays pass through the pixel centers, per-
+pendicular to the plane. Rendering at another resolution
+samples the same image region on a different grid. We rep-
+resent the image with a set of components. Component i has
+center µi ∈R2, orientation θi ∈R, log-scales si ∈R2, and
+support shape parameter ki ∈R. Its appearance is parame-
+terized by base color ci ∈R3, opacity logit ai ∈R, and a
+learned descriptor zi ∈R4. A ray meets the image plane at
+x. In component i’s frame, this point has local coordinates
+ui and support function gi:
+ui = diag(e−si)R(θi)⊤(x −µi),
+(1)
+gi = exp
+
+−∥ui∥2κi
+2κi
+
+,
+κi = 1 + softplus(ki).
+(2)
+Here R(θi) is the 2D rotation by θi, and the local coordi-
+nates ui = (u, v) are measured in units of the component’s
+scales. The support function gi is a generalized Gaussian.
+Its support is the elliptical region of the plane where gi is
+non-negligible, with shape set by the scales, angle, and κi.
+The edge becomes sharper as κi grows. At each ray inter-
+section, the shared appearance decoder returns four values
+Dϕ(ui, zi, d) = (qi, qα
+i ), where d is the ray direction. The
+decoder uses a learned four-level grid encoding of local co-
+ordinates, two hidden layers of width 64 with hard-swish
+activations, and four outputs. Its encoding and weights are
+shared by all components and negligible in size relative to
+them. The ray direction is constant during single-image fit-
+ting and held at that direction after lifting, so the decoded
+appearance is view-independent. With a single direction, this
+input acts as a learned bias. The decoded RGB values modu-
+late the base color, while decoded opacity modulates the spa-
+tial support: Ci = ci ⊙ReLU(qi) and αi = σ(ai)giσ(qα
+i ).
+For hits i1, . . . , im in ray order, front-to-back alpha com-
+positing [31] gives the image color
+bI(x) =
+X
+j
+TjαijCij +Tm+1b,
+Tj =
+Y
+ℓ<j
+(1−αiℓ), (3)
+where b is the background and Tj is the fraction of light
+transmitted through earlier hits. All components lie in one
+plane, so a ray meets them at the same depth and geometry
+does not define their compositing order. We composite them
+in a fixed order given by their index, and the fit adapts to this
+order.
+4
+
+
+Hotdog
+Source view
+Target view
+20.23 dB
+GaINeR
+30.68 dB
+FACET (ours)
+Error GaINeR
+Error FACET
+DTU 114
+16.68 dB
+19.67 dB
+Figure 7. Single-image lifting on Hotdog and DTU 114: source, target, GaINeR, FACET, and mean absolute RGB-error maps on a shared
+scale. Panels use the same GT-depth renders as Table 3. Tile scores are per-view PSNR.
+Fitting a coplanar field. We randomly initialize a fixed
+set of coplanar components and jointly optimize their ge-
+ometry, appearance parameters, and shared decoder without
+densification. The default model fits 500k components for
+30k iterations and stores 14 float32 scalars per component,
+giving a 28 MB inference state including the shared decoder.
+The source image supplies all supervision. The loss com-
+bines mean squared RGB error between clamped renders
+and normalized input pixels with scale regularization. At
+the default budget, component scales are bounded above by
+about one pixel (∆) and below by half of that bound.
+Rendered colors are clamped to the valid range, and out-
+of-range channels receive no image-loss gradient. We let the
+gradient pass through the clamp only when it points back
+into the valid range, which stabilizes fitting without changing
+the rendered image.
+3.2. Transport under planar deformations
+An edit moves component centers, but center motion alone
+leaves their supports and local appearance frames unchanged
+(Fig. 4). We also apply the local deformation to each frame.
+We call this frame transport: the component’s support and
+appearance frame move, rotate, and stretch with the local
+deformation. For a deformation that is locally x′ −µ′
+i =
+Fi(x −µi) around the component, with det Fi > 0, the full
+transported frame gives
+Ai = FiR(θi) diag(esi),
+u′
+i = A−1
+i (x′ −µ′
+i) = A−1
+i Fi(x −µi) = ui.
+(4)
+The decoder receives the same local coordinates and descrip-
+tor, preserving appearance under this exact affine transport.
+A singular value decomposition (SVD) of Ai gives the axes
+and scales of the deformed ellipse. Singular axes have sign
+and permutation ambiguities that would mirror or swap the
+decoder’s uv frame. Among equivalent proper frames, we
+select the one nearest the original frame rotated by the polar
+factor of Fi. Our two-scale, one-angle ellipse frame realizes
+this invariance exactly for similarity transforms, but only
+approximately under anisotropic stretch and shear. Query-
+ing the decoder through the exact local affine map changes
+PSNR by at most 0.14 dB on our warp tests. In elastic MPM
+simulations, Fi comes from the solver. For sand-like plastic
+flow we estimate a regularized total deformation from neigh-
+boring primitive centers, because the solver’s elastic factor
+omits plastic motion.
+Mesh-driven deformation. For mesh-cage deformation,
+we bind each component to a triangle of a regular image-
+plane grid. Barycentric coordinates move its center with
+the triangle, while interpolated vertex tangents transport its
+two local axes. An SVD restores a representable tangent
+frame. The fitted descriptor and decoder remain unchanged.
+In the cloth examples (Fig. 5), the cage surface provides
+the visibility depth and shading normal for ray tracing with
+inserted geometry. Fig. 6 shows planar brush edits under the
+same transport.
+3.3. Depth-guided lifting and ray tracing
+A depth map, from a monocular estimator such as Depth
+Pro [2] or from ground truth when a benchmark provides it,
+places the fitted image in 3D (Fig. 7). A component centered
+at source pixel p = (px, py) with depth Z(p) moves to
+P = Z(p)
+
+(px −cx)/fx, (py −cy)/fy, 1
+⊤,
+(5)
+where fx, fy are focal lengths and (cx, cy) is the principal
+point. With r(p) =
+
+(px −cx)/fx, (py −cy)/fy, 1
+⊤, the
+5
+
+
+Input crop
+4.09% exact
+Instant-NGP
+0.26% exact
+FINER
+10.27% exact
+GaussianImage*
+36.83% exact
+Image-GS
+98.71% exact
+MiraGe
+99.28% exact
+GaINeR
+99.89% exact
+FACET (ours)
+13.22% exact
+8.05% exact
+30.06% exact
+65.49% exact
+98.58% exact
+99.16% exact
+99.79% exact
+1
+2
+4
+8
+|error| in 8-bit levels (black = exact)
+Figure 8. Local reconstruction errors on Kodak images 5 and 20. The color scale spans 1–8 eight-bit levels (black is exact, errors of 8 or
+more saturate). Each displayed cell is the maximum error over a 2 × 2 pixel block so isolated errors remain visible at print size. Labels give
+unchanged full-image exact RGB-pixel fractions. GaussianImage∗as in Table 1.
+Table 1. Reconstruction quality and cost on one RTX 4090. PSNR is the mean float PSNR over three seeds. DIV2K-100 uses the validation
+images downsampled by two. Training time is a per-image mean on Kodak-24 and DIV2K images 0801–0810. Mem. is the uncompressed
+inference state. FACET, GaINeR, MiraGe, and Image-GS start from 500k primitives. Training times use the optimized kernel, which
+matches the reference kernel’s Kodak quality. FPS is a static native-size render averaged over three images per dataset. Bold marks the best
+and underline the second-best value within each group. ∗70k Gaussians, 50k steps. † 219-entry hash table.
+Method
+PSNR (dB)
+Train (min)
+Mem. (MB)
+FPS
+Kodak
+DIV2K-100
+Kodak
+DIV2K
+Kodak
+DIV2K
+Kodak
+DIV2K
+Coordinate
+networks
+SIREN [37]
+37.58
+33.42
+6.3
+11.2
+0.8
+0.8
+65
+40
+WIRE [34]
+32.00
+29.92
+10.7
+19.0
+0.8
+0.8
+22
+13
+FINER [22]
+39.31
+34.26
+4.2
+7.5
+0.8
+0.8
+38
+22
+Instant-NGP† [27]
+44.27
+41.91
+0.6
+0.6
+30.7
+30.7
+4433
+3953
+2D GS
+GaussianImage∗[51]
+44.03
+39.52
+0.9
+1.0
+2.2
+2.2
+2434
+2349
+GaussianImage++ [20]
+53.56
+50.48
+0.7
+0.9
+5.2
+7.6
+2022
+1578
+Image-GS [53]
+50.37
+48.58
+2.5
+2.8
+16.0
+16.0
+402
+400
+Edit-
+oriented
+MiraGe [43]
+71.33
+65.66
+7.3
+12.1
+212.7
+258.9
+206
+194
+GaINeR [13]
+72.97
+61.34
+24.4
+42.7
+44.1
+44.1
+76
+49
+FACET (ours)
+81.35
+70.29
+15.5
+20.3
+28.0
+28.0
+120
+95
+Jacobian of this back-projection is
+J = ∂P
+∂p = Z(p)
+
+
+1/fx
+0
+0
+1/fy
+0
+0
+
++ r(p) ∇Z(p)⊤.
+(6)
+The lifted axes are the columns of JR(θi) diag(esi), with
+the in-plane axes expressed in pixels. Their polar factor gives
+the 3D tangent frame and their lengths give the scales. Each
+lifted component acts as an oriented surface element [29,
+57]. The depth-gradient term tilts components on slanted
+surfaces, such as a table seen at an angle. Descriptors, base
+colors, base opacity, and the decoder are reused unchanged.
+Fits used for lifting draw a random background color in
+each iteration. With a fixed background, nearly transparent
+components can reproduce the image as well as opaque ones,
+so opacity is ambiguous. Random backgrounds remove this
+ambiguity, and lifted surfaces do not let the background show
+through.
+Three rendering choices keep the fitted appearance after
+lifting. First, the fit learned its appearance under the fixed
+index order of coplanar components. After lifting, overlap-
+ping components lie at different depths and that order would
+change. We therefore sort hits by t + δ ρ i/219, where t is
+the hit distance, ρ the hit’s distance from the source cam-
+era, i the component index, and δ = 0.01. Since indices
+stay below 219, two hits can swap order only when their
+distances differ by less than 1% of ρ. Separated surfaces
+keep their geometric order, while nearly coincident supports
+tend to follow the fitted source order. Without this offset,
+full-image PSNR of the lifted views drops by 1.2–2.6 dB on
+6
+
+
+1
+2
+5
+10
+20
+50
+100
+300
+Inference memory (MB, log scale)
+30
+40
+50
+60
+70
+80
+Kodak-24 PSNR (dB)
+50k
+100k
+250k
+500k
+Instant-NGP
+GaussianImage
+GaussianImage++
+Image-GS
+FACET (ours)
+GaINeR
+4 × 4 texture
+MiraGe
+Figure 9. Kodak-24 quality versus inference memory (log scale),
+single-seed. FACET and GaINeR use 50k–500k components. The
+texture stores 4 × 4 RGB values per component. MiraGe starts
+from 50k–500k Gaussians, and densification brings every run to
+a similar size. Dashed lines show image-fitting methods without
+editing support at several budgets. Instant-NGP varies its hash table
+from 215 to 219 entries.
+the GT-depth scenes of Table 3. Second, the decoder was
+fitted from a single view direction, so lifted views use that
+same direction. Third, depth-edge gradients use bounded
+minmod of one-sided differences with an 85◦slant threshold
+to avoid streaks. Primary and secondary rays, including re-
+flections and refractions, can intersect the lifted components
+in a recursive ray tracer.
+4. Experiments
+We test three claims enabled by component-local appearance:
+accurate image fitting, appearance preserved through edits,
+and higher full-image PSNR after lifting than the evaluated
+baselines. Baselines use official code. PSNR is computed on
+unquantized renders against the 8-bit input scaled to [0, 1].
+All fitted methods report their best training-PSNR check-
+point, and memory denotes the uncompressed inference state.
+Exact fitting settings, per-method protocols, and further re-
+sults, including MPM examples, are in Appendix A.
+4.1. Reconstruction and computational cost
+FACET reaches the highest reconstruction PSNR of all com-
+pared methods on both Kodak-24 [8] and DIV2K [1] (Table 1
+and Fig. 8). At the same 500k primitive budget as Image-GS,
+FACET fits far more accurately because its decoder models
+spatial variation inside each component.
+FACET has the smallest inference state among the eval-
+uated edit-oriented methods and trains and renders faster
+than GaINeR (Table 1). Sharing one decoder avoids storing
+detailed appearance separately in every component, while
+training uses less than a quarter of GaINeR’s peak GPU
+memory on the measured Kodak image. MiraGe trains and
+Table 2. Single-seed component ablations on Kodak-24: mean float
+PSNR (dB) and change from full FACET. Local appearance and
+coordinates account for the largest gains. Constant per-primitive
+color disables the decoder, while without local uv the decoder sees
+only the descriptor.
+Variant
+PSNR
+∆
+Full FACET
+81.49
+–
+Constant per-primitive color
+72.19
+−9.30
+Without local uv
+73.64
+−7.85
+Without descriptor
+80.14
+−1.35
+Table 3. Full-image novel-view PSNR and uncovered target-object
+pixels (holes) after lifting one image with hole-filled ground-truth
+(GT) or Depth Pro (DP) depth. The textured mesh uses the same
+image and depth, removing triangles above FACET’s 85◦limit.
+Scene
+Depth
+PSNR (dB)
+Holes (%)
+GaINeR Mesh FACET Mesh FACET
+Hotdog
+GT
+20.15 22.95
+30.65
+2.3
+0.1
+Hotdog
+DP
+19.29 18.85
+20.68
+3.7
+0.7
+Lego
+GT
+16.27 16.45
+21.41
+13.9
+2.8
+Lego
+DP
+15.65 14.66
+15.78
+15.8
+8.6
+DTU 114 GT
+17.31 19.16
+20.55
+2.9
+1.6
+DTU 114 DP
+16.48 18.55
+19.04
+3.1
+1.7
+DTU 110 GT
+13.91 15.14
+16.74
+5.7
+2.3
+DTU 110 DP
+13.43 18.45
+19.16
+2.3
+0.6
+renders faster but uses a far larger model. Rebuilding and
+rendering during edits takes about 10 ms per frame. The
+28 MB inference state targets editing and ray tracing, not
+compression. Shared appearance thus makes accurate fits
+practical to edit.
+4.2. Capacity and component analysis
+FACET exceeds GaINeR on every image at every tested
+budget with less memory (Fig. 9). Every MiraGe fit uses
+more memory than the largest FACET model while recon-
+structing worse, and a per-component texture needs several
+times more memory for comparable quality. The ablations in
+Table 2 explain the reconstruction advantage in Table 1: con-
+stant color and removing local coordinates cause the largest
+losses. Sharing one decoder makes spatially varying appear-
+ance affordable without storing a texture per component.
+4.3. Geometric manipulation and lifting
+Ellipse transport under controlled warps. Transporting
+component frames outperforms moving only centers in every
+tested image–warp pair, most under stretch (Fig. 4). Cen-
+ter motion leaves support sizes and orientations unchanged,
+opening gaps in stretched regions. Transporting the frame
+carries the local appearance with the deformation, as mea-
+sured against bicubic [17] inverse warping. Under unit shear,
+updating rotation or scales alone falls well short of full trans-
+port. Rotation alone suffices for pure rotation, but both
+7
+
+
+Table 4. DIV2K 8× super-resolution on 23 images. Operator
+marks methods that use the bicubic degradation model.
+Method
+Operator PSNR ↑SSIM ↑LPIPS ↓
+Bicubic
+no
+23.14
+.637
+.520
+GaINeR
+no
+23.16
+.636
+.520
+MiraGe
+no
+23.26
+.639
+.514
+IBP (20 steps)
+yes
+23.55
+.648
+.501
+FACET
+yes
+23.85
+.658
+.489
+rotation and scale are needed to preserve appearance under
+more general warps.
+FACET has the best brushed-region fidelity, against a
+direct bicubic warp of the input (Fig. 6). The brush rear-
+ranges the neighborhoods on which GaINeR’s appearance
+depends, whereas each FACET component carries its own
+locally decoded appearance. Image-GS transports its geome-
+try correctly but starts from a less accurate constant-color fit.
+FACET wins every case against GaINeR across all Kodak
+images and stroke sets for each tested FACET seed, and
+also wins every case at the smaller tested budgets, where the
+gap widens. At matched memory, a per-component texture
+loses to FACET in 91 of 96 cases for the default seed. Local
+appearance and transported frames therefore preserve detail
+beyond what movable geometry alone provides.
+Edits and simulation. One fitted representation handles
+geometric edits, cloth motion, and sand-like flow (Figs. 10
+and 5). A mesh textured with the source image can handle
+cloth, but FACET also works without a mesh and follows
+flow that breaks image connectivity. Transported frames
+carry each component’s local appearance through these mo-
+tions. Learned per-component opacity keeps thin silhouettes,
+while GaINeR’s binary mask gives staircase edges. MiraGe’s
+front-fitted flat Gaussians show spikes in oblique views and
+washed-out colors on folds.
+Depth-guided lifting. FACET has higher full-image PSNR
+than GaINeR and the textured mesh in every tested setting,
+with fewer holes than the mesh (Table 3 and Fig. 7). These
+held-out views cover Hotdog, Lego [24], and DTU [14] with
+GT or Depth Pro [2] depth. Lifted components retain their
+local frames, descriptors, and shared decoder, so their fitted
+appearance is reused unchanged. Overlapping components
+cover small gaps that the mesh leaves at cut depth edges.
+Lego with Depth Pro is a near-tie with GaINeR, and the
+mesh has higher SSIM [45] or better LPIPS [50] in some
+settings.
+Lifted components also preserve fitted detail in reflec-
+tions and refractions (Figs. 1 and 2). Rays from inserted
+objects [46] query the same local decoder without refitting
+appearance. With an inserted glass ball, a 1024 × 768 frame
+renders in about 50 ms with 2×2 supersampling on one RTX
+4090. Source illumination stays baked in, so added lights
+cast shadows and caustics but materials are not recovered.
+4.4. Super-resolution and stylization
+FACET improves over iterative back-projection [12] on ev-
+ery evaluated super-resolution image and has the best mean
+PSNR, SSIM, and LPIPS among the compared methods
+(Table 4). Fitting continuous local appearance through the
+known bicubic degradation operator allows the shared de-
+coder to sample a finer output grid. Stylization optimizes
+appearance with CLIP [32] while keeping component ge-
+ometry fixed (Fig. 3, bottom). On the image-style set of
+OmniStyle-INR [15], FACET reaches a CLIP-based style
+similarity of 71.7, versus 70.0 for OmniStyle-INR and 66.4
+for CLIPGaussian [10]. With text prompts it matches CLIP-
+Gaussian’s style similarity while preserving more content.
+Both applications retain the local appearance representation,
+so their results remain editable and can be deformed or lifted.
+Elephant trunk raise
+MiraGe
+GaINeR
+FACET (ours)
+Crocodile cut
+Figure 10. Geometric edits under the same warp and object mask
+for all methods. MiraGe shows spikes and blur, GaINeR’s binary
+mask leaves staircasing and light fringes, and FACET preserves
+smooth silhouettes. All four edits appear in Fig. 16.
+5. Conclusion
+Continuous image fields lack movable geometry, while Gaus-
+sian appearance is constant, stored per primitive, or tied to
+neighbors. FACET instead queries one shared decoder in
+each planar component’s frame, keeping appearance attached
+through deformation, lifting, and ray tracing. It reconstructs
+best among compared methods on both datasets, with the
+smallest model among the edit-oriented methods, and better
+preserves appearance after smudging and lifting. The same
+fit supports simulation, reflections, refractions, and restyling,
+turning one image into a reusable asset beyond its pixel grid.
+Limitations. Depth-guided lifting depends on the supplied
+depth and, since FACET is not generative, leaves holes where
+surfaces were hidden in the source image. Fitting takes
+minutes per image on one GPU, so FACET targets preparing
+an image for later editing rather than fast encoding.
+8
+
+
+References
+[1] Eirikur Agustsson and Radu Timofte. NTIRE 2017 chal-
+lenge on single image super-resolution: Dataset and study.
+In Proceedings of the IEEE Conference on Computer Vision
+and Pattern Recognition Workshops, pages 1122–1131. IEEE,
+2017. 7, 12
+[2] Aleksei Bochkovskii, Amaël Delaunoy, Hugo Germain, Mar-
+cel Santos, Yichao Zhou, Stephan R. Richter, and Vladlen
+Koltun. Depth Pro: Sharp monocular metric depth in less
+than a second. In International Conference on Learning Rep-
+resentations, pages 75602–75637, 2025. 5, 8, 17, 20
+[3] Krzysztof Byrski, Grzegorz Wilczy´nski, Weronika Smolak-
+Dy˙zewska, Piotr Borycki, Dawid Baran, Sławomir Tadeja,
+and Przemysław Spurek. REdiSplats: Ray tracing for editable
+Gaussian splatting. arXiv preprint arXiv:2503.12284, 2025.
+3
+[4] Brian Chao, Hung-Yu Tseng, Lorenzo Porzi, Chen Gao, Tuo-
+tuo Li, Qinbo Li, Ayush Saraf, Jia-Bin Huang, Johannes Kopf,
+Gordon Wetzstein, and Changil Kim. Textured Gaussians for
+enhanced 3D scene appearance modeling. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 8964–8974, 2025. 2, 3
+[5] Ye Chen, Bingbing Ni, Jinfan Liu, Xiaoyang Huang, and
+Xuanhong Chen. Towards high-fidelity artistic image vec-
+torization via texture-encapsulated shape parameterization.
+In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition, pages 15877–15886, 2024. 2
+[6] Ye Chen, Zhangli Hu, Zhongyin Zhao, Yupeng Zhu, Yue
+Shi, Yuxuan Xiong, and Bingbing Ni. Easy-editable image
+vectorization with multi-layer multi-scale distributed visual
+feature embedding. In Proceedings of the IEEE/CVF Con-
+ference on Computer Vision and Pattern Recognition, pages
+23345–23354, 2025. 2
+[7] Zhang Chen, Zhong Li, Liangchen Song, Lele Chen, Jingyi
+Yu, Junsong Yuan, and Yi Xu. NeuRBF: A neural fields repre-
+sentation with adaptive radial basis functions. In Proceedings
+of the IEEE/CVF International Conference on Computer Vi-
+sion, pages 4159–4171. IEEE, 2023. 2
+[8] Rich Franzen. Kodak lossless true color image suite. https:
+//r0k.us/graphics/kodak/, 1999. 7, 12
+[9] Leon A. Gatys, Alexander S. Ecker, and Matthias Bethge.
+Image style transfer using convolutional neural networks. In
+Proceedings of the IEEE Conference on Computer Vision and
+Pattern Recognition, pages 2414–2423, 2016. 4, 22
+[10] Kornel Howil, Joanna Waczy´nska, Piotr Borycki, Tadeusz
+Dziarmaga, Marcin Mazur, and Przemysław Spurek. CLIP-
+Gaussian: Universal and multimodal style transfer based on
+Gaussian splatting. In Advances in Neural Information Pro-
+cessing Systems, pages 124284–124327, 2025. 4, 8, 22, 23
+[11] Binbin Huang, Zehao Yu, Anpei Chen, Andreas Geiger, and
+Shenghua Gao. 2D Gaussian splatting for geometrically ac-
+curate radiance fields. In ACM SIGGRAPH 2024 Conference
+Papers, 2024. 3
+[12] Michal Irani and Shmuel Peleg. Improving resolution by
+image registration. CVGIP: Graphical Models and Image
+Processing, 53(3):231–239, 1991. 8, 21
+[13] Weronika Jakubowska, Mikołaj Zieli´nski, Rafał Tobiasz,
+Krzysztof Byrski, Maciej Zi˛eba, Dominik Belter, and Prze-
+mysław Spurek. GaINeR: Geometry-aware implicit neural
+representation for image editing. In Proceedings of the Eu-
+ropean Conference on Computer Vision (ECCV), pages 355–
+372. Springer, 2026. 2, 3, 6, 12, 17
+[14] Rasmus Jensen, Anders Dahl, George Vogiatzis, Engin Tola,
+and Henrik Aanaes. Large scale multi-view stereopsis evalua-
+tion. In Proceedings of the IEEE Conference on Computer
+Vision and Pattern Recognition, pages 406–413, 2014. 8, 17
+[15] Rafał Kajca, Michał Miziołek, Kornel Howil, Rafał Tobi-
+asz, and Przemysław Spurek. OmniStyle-INR: Universal
+and multimodal style transfer for INRs.
+arXiv preprint
+arXiv:2607.16362, 2026. 4, 8, 22, 23
+[16] Bernhard Kerbl, Georgios Kopanas, Thomas Leimkühler, and
+George Drettakis. 3D Gaussian splatting for real-time radi-
+ance field rendering. ACM Transactions on Graphics, 42(4),
+2023. 3
+[17] Robert G. Keys. Cubic convolution interpolation for digital
+image processing. IEEE Transactions on Acoustics, Speech,
+and Signal Processing, 29(6):1153–1160, 1981. 7, 12
+[18] Diederik P. Kingma and Jimmy Ba.
+Adam: A method
+for stochastic optimization. In International Conference on
+Learning Representations, 2015. 12
+[19] Gihyun Kwon and Jong Chul Ye. CLIPstyler: Image style
+transfer with a single text condition.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 18062–18071, 2022. 4, 22
+[20] Tiantian Li, Xinjie Zhang, Xingtong Ge, Tongda Xu, Dailan
+He, Jun Zhang, and Yan Wang. GaussianImage++: Boosted
+image representation and compression with 2D Gaussian
+splatting. In Proceedings of the AAAI Conference on Artificial
+Intelligence, pages 6442–6449, 2026. 2, 6, 12
+[21] Xingyue Lin, Shuai Peng, Xiangyu Xie, Jianhua Zhu, Yuxuan
+Zhou, and Liangcai Gao. Clair Obscur: An illumination-
+aware method for real-world image vectorization. In Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 9161–9170, 2026. 2
+[22] Zhen Liu, Hao Zhu, Qi Zhang, Jingde Fu, Weibing Deng,
+Zhan Ma, Yanwen Guo, and Xun Cao. FINER: Flexible
+spectral-bias tuning in implicit NEural representation by
+variable-periodic activation functions.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 2713–2722. IEEE, 2024. 1, 2, 6, 14
+[23] Tao Lu, Mulin Yu, Linning Xu, Yuanbo Xiangli, Limin
+Wang, Dahua Lin, and Bo Dai.
+Scaffold-GS: Structured
+3D Gaussians for view-adaptive rendering. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 20654–20664, 2024. 3
+[24] Ben Mildenhall, Pratul P. Srinivasan, Matthew Tancik,
+Jonathan T. Barron, Ravi Ramamoorthi, and Ren Ng. NeRF:
+Representing scenes as neural radiance fields for view synthe-
+sis. In Proceedings of the European Conference on Computer
+Vision (ECCV), 2020. 8, 17
+[25] Nicolas Moenne-Loccoz, Ashkan Mirzaei, Or Perel, Riccardo
+de Lutio, Janick Martinez Esturo, Gavriel State, Sanja Fidler,
+Nicholas Sharp, and Zan Gojcic. 3D Gaussian ray tracing:
+9
+
+
+Fast tracing of particle scenes. ACM Transactions on Graph-
+ics, 43(6), 2024. 3
+[26] Thomas Müller. tiny-cuda-nn. GitHub repository, 2021. 14
+[27] Thomas Müller, Alex Evans, Christoph Schied, and Alexan-
+der Keller. Instant neural graphics primitives with a multires-
+olution hash encoding. ACM Transactions on Graphics, 41
+(4):1–15, 2022. 1, 2, 6, 14
+[28] Zixuan Pan, Kaiyuan Tang, Jun Xia, Yifan Qin, Lin Gu,
+Chaoli Wang, Jianxu Chen, and Yiyu Shi. SGI: Structured
+2D Gaussians for efficient and compact large image represen-
+tation. In Proceedings of the IEEE/CVF Conference on Com-
+puter Vision and Pattern Recognition, pages 12162–12172,
+2026. 2
+[29] Hanspeter Pfister, Matthias Zwicker, Jeroen van Baar, and
+Markus Gross. Surfels: Surface elements as rendering prim-
+itives. In Proceedings of the 27th Annual Conference on
+Computer Graphics and Interactive Techniques, pages 335–
+342, 2000. 6
+[30] Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann,
+Tim Dockhorn, Jonas Müller, Joe Penna, and Robin Rombach.
+SDXL: Improving latent diffusion models for high-resolution
+image synthesis. In International Conference on Learning
+Representations, 2024. 20
+[31] Thomas Porter and Tom Duff. Compositing digital images.
+In Proceedings of the 11th Annual Conference on Computer
+Graphics and Interactive Techniques, pages 253–259, 1984.
+4
+[32] Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya
+Ramesh, Gabriel Goh, Sandhini Agarwal, Girish Sastry,
+Amanda Askell, Pamela Mishkin, Jack Clark, Gretchen
+Krueger, and Ilya Sutskever. Learning transferable visual
+models from natural language supervision. In Proceedings
+of the 38th International Conference on Machine Learning,
+pages 8748–8763, 2021. 8, 22
+[33] Victor Rong, Jingxiang Chen, Sherwin Bahmani, Kiriakos N.
+Kutulakos, and David B. Lindell. GStex: Per-primitive tex-
+turing of 2D Gaussian splatting for decoupled appearance
+and geometry modeling. In Proceedings of the IEEE/CVF
+Winter Conference on Applications of Computer Vision, pages
+3508–3518, 2025. 3
+[34] Vishwanath Saragadam, Daniel LeJeune, Jasper Tan, Guha
+Balakrishnan, Ashok Veeraraghavan, and Richard G. Bara-
+niuk. WIRE: Wavelet implicit neural representations. In
+Proceedings of the IEEE/CVF Conference on Computer Vi-
+sion and Pattern Recognition, pages 18507–18516. IEEE,
+2023. 1, 2, 6, 14
+[35] Jonathan Shade, Steven Gortler, Li-wei He, and Richard
+Szeliski. Layered depth images. In Proceedings of the 25th
+Annual Conference on Computer Graphics and Interactive
+Techniques, pages 231–242, 1998. 3
+[36] Meng-Li Shih, Shih-Yang Su, Johannes Kopf, and Jia-Bin
+Huang. 3D photography using context-aware layered depth
+inpainting. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition, pages 8028–8038,
+2020. 3
+[37] Vincent Sitzmann, Julien N. P. Martel, Alexander W.
+Bergman, David B. Lindell, and Gordon Wetzstein. Implicit
+neural representations with periodic activation functions. In
+Advances in Neural Information Processing Systems, pages
+7462–7473, 2020. 1, 2, 6, 14
+[38] Alexey Stomakhin, Craig Schroeder, Lawrence Chai, Joseph
+Teran, and Andrew Selle. A material point method for snow
+simulation. ACM Transactions on Graphics, 32(4):102, 2013.
+3
+[39] David Svitov, Pietro Morerio, Lourdes Agapito, and Alessio
+Del Bue. BillBoard splatting (BBSplat): Learnable textured
+primitives for novel view synthesis. In Proceedings of the
+IEEE/CVF International Conference on Computer Vision,
+pages 25029–25039, 2025. 2, 3
+[40] Matthew Tancik, Pratul P. Srinivasan, Ben Mildenhall, Sara
+Fridovich-Keil, Nithin Raghavan, Utkarsh Singhal, Ravi Ra-
+mamoorthi, Jonathan T. Barron, and Ren Ng. Fourier features
+let networks learn high frequency functions in low dimen-
+sional domains. In Advances in Neural Information Process-
+ing Systems, 2020. 1, 2
+[41] The Diffusers Team. SD-XL Inpainting 0.1 model card. Hug-
+ging Face model repository, 2023. 20
+[42] Richard Tucker and Noah Snavely. Single-view view synthe-
+sis with multiplane images. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition,
+pages 551–560, 2020. 3
+[43] Joanna Waczy´nska, Tomasz Szczepanik, Piotr Borycki, Sła-
+womir Tadeja, Thomas Bohné, and Przemysław Spurek. Mi-
+raGe: Editable 2D images using Gaussian splatting. In Pro-
+ceedings of the 42nd International Conference on Machine
+Learning, pages 61868–61884, 2025. 2, 6, 13
+[44] Yiming Wang, Shaofei Wang, Marko Mihajlovic, and Siyu
+Tang. Neural Texture Splatting: Expressive 3D Gaussian
+splatting for view synthesis, geometry, and dynamic recon-
+struction. In SIGGRAPH Asia 2025 Conference Papers, 2025.
+3
+[45] Zhou Wang, Alan C. Bovik, Hamid R. Sheikh, and Eero P.
+Simoncelli. Image quality assessment: From error visibility to
+structural similarity. IEEE Transactions on Image Processing,
+13(4):600–612, 2004. 8
+[46] Turner Whitted. An improved illumination model for shaded
+display. Communications of the ACM, 23(6):343–349, 1980.
+8
+[47] Grzegorz Wilczy´nski, Mikołaj Zieli´nski, Krzysztof Byrski,
+Joanna Szelewska, Dominik Belter, and Przemysław Spurek.
+IRIS: Intersection-aware ray-based implicit editable scenes.
+In Proceedings of the European Conference on Computer
+Vision (ECCV), pages 696–712. Springer, 2026. 3
+[48] Tianyi Xie, Zeshun Zong, Yuxing Qiu, Xuan Li, Yutao Feng,
+Yin Yang, and Chenfanfu Jiang. PhysGaussian: Physics-
+integrated 3D Gaussians for generative dynamics. In Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and
+Pattern Recognition, pages 4389–4398. IEEE, 2024. 3
+[49] Zhaojie Zeng, Yuesong Wang, Tao Guan, Chao Yang, and
+Lili Ju. Instant GaussianImage: A generalizable and self-
+adaptive image representation via 2D Gaussian splatting. In
+Proceedings of the IEEE/CVF International Conference on
+Computer Vision, pages 27896–27905. IEEE, 2025. 2
+[50] Richard Zhang, Phillip Isola, Alexei A. Efros, Eli Shechtman,
+and Oliver Wang. The unreasonable effectiveness of deep
+10
+
+
+features as a perceptual metric. In Proceedings of the IEEE
+Conference on Computer Vision and Pattern Recognition,
+pages 586–595, 2018. 8
+[51] Xinjie Zhang, Xingtong Ge, Tongda Xu, Dailan He, Yan
+Wang, Hongwei Qin, Guo Lu, Jing Geng, and Jun Zhang.
+GaussianImage: 1000 FPS image representation and com-
+pression by 2D Gaussian splatting. In Proceedings of the
+European Conference on Computer Vision (ECCV), pages
+327–345. Springer, 2024. 2, 6, 12
+[52] Xin Zhang, Anpei Chen, Jincheng Xiong, Pinxuan Dai, Yujun
+Shen, and Weiwei Xu. Neural Shell Texture Splatting: More
+details and fewer primitives. In Proceedings of the IEEE/CVF
+International Conference on Computer Vision, pages 25229–
+25238, 2025. 3
+[53] Yunxiang Zhang, Bingxuan Li, Alexandr Kuznetsov, Akshay
+Jindal, Stavros Diolatzis, Kenneth Chen, Anton Sochenov,
+Anton Kaplanyan, and Qi Sun. Image-GS: Content-adaptive
+image representation via 2D Gaussians. In ACM SIGGRAPH
+2025 Conference Papers, 2025. 2, 6, 13
+[54] Qian-Yi Zhou, Jaesik Park, and Vladlen Koltun. Open3D:
+A modern library for 3D data processing. arXiv preprint
+arXiv:1801.09847, 2018. 17
+[55] Lingting Zhu, Guying Lin, Jinnan Chen, Xinjie Zhang, Zhen-
+chao Jin, Zhao Wang, and Lequan Yu. Large images are
+Gaussians: High-quality large image representation with lev-
+els of 2D Gaussian splatting. In Proceedings of the AAAI
+Conference on Artificial Intelligence, pages 10977–10985,
+2025. 2
+[56] Mikołaj Zieli´nski, Krzysztof Byrski, Tomasz Szczepanik, Do-
+minik Belter, and Przemysław Spurek. Affine-equivariant
+kernel space encoding for NeRF editing. In Proceedings
+of the 43rd International Conference on Machine Learning,
+pages 168322–168339. PMLR, 2026. 3
+[57] Matthias Zwicker, Hanspeter Pfister, Jeroen van Baar, and
+Markus Gross. Surface splatting. In Proceedings of the 28th
+Annual Conference on Computer Graphics and Interactive
+Techniques, pages 371–378, 2001. 6
+11
+
+
+Appendix
+A. Protocols and implementation
+Code. Configuration files for all reported results are pro-
+vided at https://github.com/rtobiasz/FACET.
+Image sources. The Venice input image of the main-text
+teaser (Fig. 1) was generated with an image-generation
+model (ChatGPT). The checkerboard-room image was edited
+with SDXL inpainting to remove a chair before fitting. All
+other inputs are photographs, paintings, or images from the
+evaluated datasets.
+Model variants. RGBA and lifting fits randomize back-
+grounds (Tables 13 and 15). Capacity fits vary scale bounds
+with budget (Table 10). The qualitative examples in Fig. 13
+use depth-lattice lifting, while quantitative lifting uses per-
+spective back-projection (Fig. 13, Table 15). The 2D, lifted-
+view, and recursive renderers serve fitting, lifting, and mir-
+rors or glass (Fig. 14).
+Reconstruction scores are per-image fits on observed sam-
+ples. Image-GS, MiraGe, GaINeR, and FACET use 500k
+primitives and 30k steps. GaussianImage uses 70k Gaus-
+sians and 50k steps. GaussianImage++ starts at 250k, runs
+for 30k steps with a 500k cap, and prunes. Instant-NGP uses
+a 219-entry hash table and 30k steps. Kodak-24 [8] has 24
+images at 768×512. DIV2K [1] uses 100 validation images
+downsampled by two with bicubic [17] filtering. The de-
+fault FACET fit uses a 4D descriptor and source-resolution
+samples. Capacity and component ablations use a single
+seed.
+Fitting settings and scale bounds. In the horizontal [−1, 1]
+frame, pixel spacing is 2/W. The default scale ceiling is
+about one pixel spacing, with a floor at half that value. We
+select the best clamped, pre-quantization training fit every
+100 steps.
+The shared decoder takes a learned four-level 2D grid en-
+coding of local coordinates, a four-frequency ray-direction
+encoding, and the 4D descriptor. Its two width-64 hidden lay-
+ers use hard-swish and multiplicatively modulate base color
+and opacity. The direction stays fixed during fitting and after
+lifting, making appearance view-independent. Adam [18]
+optimizes all parameters with per-group learning rates
+ηg(t) = max(ηg,0 exp(cgt), ηg,min) over 30k steps, with
+cg = −8.66 × 10−5 except for centers, where cg = −1.5 ×
+10−4. The scale regularizer is R = λN −1 PN
+i=1 ∥σi∥2,
+where σi = exp(si) is the positive scale vector, N the com-
+ponent count, and λ = 5 × 10−4.
+Support truncation and compositing.
+Each compo-
+nent’s ray-tracing proxy is an eight-sided polygon of radius
+√
+11.3449 ≈3.37 in local units, shrunk with opacity so the
+truncated contribution is below exp(−11.3449/2) ≈0.0034
+of its peak opacity weight. Front-to-back compositing stops
+when transmittance falls below 0.01.
+B. Reconstruction
+This section reports reconstruction variability, baseline pro-
+tocols, and small-budget fits. For Table 5, each method uses
+its own default seed and the next two. SD is the sample
+standard deviation of the three dataset means.
+Table 5. Reconstruction seeds: mean float PSNR (dB) ± sample
+SD over three seeds.
+Method
+Kodak-24
+DIV2K-100
+SIREN
+37.58 ± 0.09
+33.42 ± 0.06
+WIRE
+32.00 ± 0.03
+29.92 ± 0.05
+FINER
+39.31 ± 0.07
+34.26 ± 0.04
+Instant-NGP
+44.27 ± 0.02
+41.91 ± 0.01
+GaussianImage
+44.03 ± 0.04
+39.52 ± 0.01
+GaussianImage++
+53.56 ± 0.08
+50.48 ± 0.10
+Image-GS
+50.37 ± 0.01
+48.58 ± 0.00
+MiraGe
+71.33 ± 0.01
+65.66 ± 0.01
+GaINeR
+72.97 ± 0.08
+61.34 ± 0.01
+FACET
+81.35 ± 0.18
+70.29 ± 0.03
+The GaINeR baseline uses the authors’ official code at a
+fixed commit with a 500k budget, 30k steps, no densification
+or pruning, and one indexing fix in its KNN instance genera-
+tor. FACET also exceeds GaINeR’s published 500k means:
+81.35 versus 77.09 dB on Kodak and 70.29 versus 62.20 dB
+on DIV2K [13]. Reconstruction PSNR is measured directly
+during training, before image export.
+Additional reconstruction baselines. GaussianImage [51]
+is reported at its published setting of 70k Gaussians and
+50k iterations. Our three-seed Kodak and DIV2K means
+in Table 5 closely reproduce its published 44.08 dB on
+Kodak and 39.53 dB on DIV2K. At the alternative 500k-
+Gaussian, 30k-step setting, PSNR is 30.38 dB on Kodak and
+28.63 dB on DIV2K, close to GaINeR’s quoted 30.46 dB and
+28.58 dB [13]. The table uses the best observed post-step
+PSNR, evaluated every 100 iterations. Thus the main com-
+parison does not weaken this baseline by forcing it into the
+common primitive setting.
+GaussianImage++
+[20]
+uses
+the
+authors’
+official
+covariance-model code, unmodified apart from a per-image
+seed for reproducibility, with adaptive densification, pruning,
+and best-iterate selection. It starts from 250k Gaussians, has
+a 500k limit, and runs for 30k iterations. Table 5 gives its
+three-seed quality. Pruning leaves averages of 163k Gaus-
+sians and 5.2 MB on Kodak-24, and 232k Gaussians and
+7.4 MB on DIV2K-100 (7.6 MB on the DIV2K subset of
+Table 1). Each Gaussian stores two position, three covari-
+ance, and three color float32 values. Training takes 44 s per
+Kodak image and 54 s per DIV2K image on one RTX 4090.
+The final model is therefore smaller than its initial budget
+12
+
+
+Table 6. Kodak-24, default 4D, single seed: best-checkpoint float PSNR per image. The 24-image mean is 81.49 dB. These values are
+separate from the three-seed main PSNR.
+Image
+PSNR
+Image
+PSNR
+kodim01
+82.62
+kodim13
+85.69
+kodim02
+82.95
+kodim14
+79.59
+kodim03
+79.48
+kodim15
+76.29
+kodim04
+83.68
+kodim16
+84.09
+kodim05
+78.66
+kodim17
+77.81
+kodim06
+83.83
+kodim18
+78.76
+kodim07
+80.58
+kodim19
+78.16
+kodim08
+81.69
+kodim20
+75.87
+kodim09
+84.24
+kodim21
+83.20
+kodim10
+83.60
+kodim22
+85.87
+kodim11
+76.56
+kodim23
+79.79
+kodim12
+88.68
+kodim24
+84.14
+suggests.
+MiraGe [43] uses 500k primitives and 30k iterations in
+2D-plus-mirror mode, its best-performing mode in our tests.
+Its three-seed best-training PSNR exceeds both the published
+GaINeR result and our GaINeR rerun on DIV2K, making it
+the stronger DIV2K reconstruction comparator. All methods
+report best training PSNR. Table 5 shows the three-seed vari-
+ation for FACET. The descriptor-free control varies more
+than the full model across three seeds: its means range from
+80.14 to 80.72 dB on Kodak and from 67.85 to 67.99 dB on
+DIV2K. Per-image ranges can be larger still (median 1.64 dB
+on Kodak). Single-seed ablation differences below about
+0.3 dB on the dataset mean are therefore within seed varia-
+tion. The descriptor-free ablation remains in the component
+analysis.
+Image-GS reproduction. We use the official Image-GS [53]
+code with all 500k Gaussians present from initialization, 30k
+optimization steps, no progressive addition, no learning-rate
+decay, and no early stopping. Best training float PSNR is
+evaluated every 100 iterations. This protocol exceeds the
+official code’s default recipe at a 500k budget (41.73 dB
+on Kodak and 42.91 dB on DIV2K in our runs), so Table 1
+uses the stronger three-seed result. The Image-GS paper
+reports no Kodak or DIV2K means for a reproduction check.
+For DIV2K image 0843x2 only, we increased the uniform-
+initialization ratio from 0.30 to 0.73 because the official
+sampler otherwise fails when too few pixels have nonzero
+gradient.
+Reconstruction comparison. Table 6 lists per-image recon-
+struction scores from a single seed. The main-table means
+show that FACET has the highest PSNR on both datasets.
+With one seed per method, it exceeds GaINeR, the strongest
+Kodak baseline, on all 24 Kodak images and MiraGe, the
+strongest DIV2K baseline, on 97 of 100 DIV2K images. It
+also exceeds GaINeR on 96 of 100 DIV2K images. This
+broad per-image pattern is consistent with the shared decoder
+kodim24
+Target crop
+GaINeR error
+Ours error
+kodim05
+Figure 11. Two Kodak-24 crops at 50k primitives (single seed): tar-
+get and 20× amplified mean absolute RGB error maps for GaINeR
+and FACET. All maps use the same scale and colormap. On
+these images, rounded 8-bit PSNR is 38.8/48.6 dB (image 24)
+and 39.2/47.5 dB (image 05) for GaINeR/FACET. The capacity
+curve reports float PSNR.
+representing detail within each component while keeping a
+smaller inference state than the edit-oriented baselines.
+Reconstruction error visualization. The main-text crops
+in Fig. 8 come from Kodak images 5 and 20 at top-left pixel
+coordinates (192, 64) and (64, 128). Each map shows the
+largest rounded eight-bit RGB-channel error, with 2×2 max
+pooling to keep isolated errors visible. Tile labels give the
+fraction of exact RGB pixels over the full image, whereas
+the reconstruction table uses training-time float PSNR.
+Coordinate-network INRs with official code. Table 1
+reports the same official settings over three seeds on all
+100 DIV2K images (Table 5), while Table 7 retains a ten-
+image subset with its FACET comparison. Table 7 reports
+13
+
+
+SIREN [37], WIRE [34], FINER [22], and Instant-NGP [27]
+runs on all 24 Kodak images and DIV2K 2× validation im-
+ages 0801–0810. We use official model code and optimiza-
+tion settings, with best training float PSNR measured every
+100 steps and at the final step, using the same clipped-render
+metric as FACET. FINER and its benchmark variants use
+the official FINER repository. The independent SIREN im-
+plementation uses the official SIREN repository. WIRE runs
+through the FINER benchmark because the WIRE repository
+has no image-fitting script. Instant-NGP uses the official
+tiny-cuda-nn [26] image-fitting example. Images are fitted
+at their native dataset resolution rather than the original pa-
+pers’ 512-pixel crops or resized images, so these results are
+not directly comparable with their published tables. Their
+official models are much smaller than FACET’s inference
+state. As a memory-matched control, we enlarge only the
+hash table of the official Instant-NGP configuration from 215
+to 219 entries (30.66 MB). It improves by 5.6 and 6.5 dB but
+remains below FACET by 37.2 and 29.4 dB on Kodak-24
+and the DIV2K subset. On the full DIV2K-100 validation
+set it reaches 41.91 dB.
+The FACET row uses a single seed. Its 71.32 dB DIV2K
+mean is restricted to the same ten bicubic-input images and
+is distinct from the full-validation result. INR training times
+are CUDA-synchronized per-image means on one RTX 4090
+and exclude evaluation renders.
+Small-budget reconstruction. Fig. 11 visualizes the 50k
+capacity comparison. Their amplified error maps share the
+same scale. The caption identifies the rounded-8-bit metric,
+distinct from the float PSNR in the capacity curve.
+C. Appearance and transport
+We first examine the component budget, then test frame
+transport and smudge editing with their controls.
+C.1. Component analysis and budget settings
+Table 8 retains all component controls from the single-seed
+Kodak ablation. Constant per-primitive color keeps learned
+base RGB, opacity, and spatial support while disabling neu-
+ral modulation, leaving the descriptor inactive. Other rows
+disable the named component. Removing local appearance
+or local coordinates causes the largest losses, consistent with
+detail being decoded inside each component. The single-
+seed descriptor gap differs from the three-seed gains of
+0.98 dB on Kodak and 2.37 dB on DIV2K. Smaller abla-
+tion differences should be read against the seed variation
+above. Best comparable results are bold, and near-ties re-
+main unranked.
+Per-component texture at matched memory. Table 9 com-
+pares single-seed best training PSNR on Kodak-24. The
+texture replaces the shared decoder with a bilinearly sampled
+4 × 4 RGB map per component and uses the FACET recipe.
+Its 127,649 components match the full model’s 28.08 MB in-
+ference memory. Fewer components make portrait coverage
+sensitive to scale bounds, so we measure the texture’s cap
+on the long image side. At most 0.7% of full-model compo-
+nents reach the cap. At equal memory, sharing the decoder
+across components leaves room for more components and a
+more accurate fit.
+Table 10 retains the full model, no-descriptor ablation,
+and GaINeR across budgets. At 50k components the no-
+descriptor variant falls below GaINeR, while the full model
+exceeds it, supporting the role of learned local appearance
+at a small budget.
+We adjust the FACET scale cap as
+0.0025
+p
+500,000/N, with a floor at half the cap, so this
+is a budget-dependent recipe rather than a count-only sweep.
+Across all tested budgets, FACET exceeds GaINeR on every
+image with less memory. Its shared decoder also leads the
+per-component texture by 3.4 dB at matched memory, while
+MiraGe densifies to a much larger state.
+C.2. Controlled transport
+The controlled transport evaluation uses single-seed fits of
+Kodak images 01, 05, and 23. Rotation is 30 degrees, hor-
+izontal stretch is 2.5×, and the swirl rotates by 90 degrees
+within a 240-pixel radius. Fig. 4 uses a stronger 180◦swirl
+within a 160-pixel radius from the same fits. Each target is
+the original eight-bit image sampled bicubically through the
+inverse warp. PSNR includes only pixels mapped at least
+two source pixels inside the image, so it reflects both fitting
+error and target interpolation. Table 11 shows that carrying
+each component’s frame consistently beats moving only its
+center, especially where stretch would otherwise open gaps
+between supports.
+Transport components and shear. Table 12 uses the same
+fits, reference, and valid-pixel rule. Every variant moves cen-
+ters. Rotation-only transport updates the angle, scales-only
+transport updates the scales, and full transport updates both.
+We also test horizontal shear (x, y) 7→(x + ky, y) about
+the image center. Rotation alone suffices for pure rotation,
+and scales alone recover some coverage under stretch. Both
+updates are needed under stretch, swirl, and shear, consistent
+with a decoded pattern that must move with the whole local
+frame.
+Let A = FR(θ) diag(s) be the exact local affine map
+and A′ = R(θ′) diag(s′) its representable frame, where
+s, s′ denote positive scales. Both map the unit disk to the
+same ellipse, but the residual rotation Q = A′−1A changes
+the local coordinates queried by the decoder. We report the
+absolute angle of Q: this measures the local-coordinate ro-
+tation omitted by the SVD frame approximation under any
+non-similarity map. It averages about 22◦under stretch and
+shear. Full transport reaches 39.22–41.55 dB on the shear
+sweep, and PSNR decreases by 2.32 dB as shear grows from
+k = 0.25 to k = 1.0. This decrease reflects the harder warp.
+14
+
+
+Table 7. Coordinate-network INR fitting with official settings. PSNR (dB) is the mean of best per-image training scores. INR parameter
+counts and float32 model sizes are shown. The FACET size is its inference state. Times are seconds per image (Kodak / DIV2K).
+Official-setting INRs are smaller than FACET. The enlarged Instant-NGP exceeds its memory. ‡Optimized-kernel training (Table 1).
+Method (code, steps)
+Kodak-24
+DIV2K 2×
+0801–0810
+Params / MB
+Time (s)
+Kodak / DIV2K
+SIREN (FINER benchmark, 5k)
+37.10
+32.97
+198,915 / 0.80
+185 / 324
+SIREN (official SIREN repo, 10k)
+37.48
+33.20
+198,915 / 0.80
+380 / 670
+WIRE (FINER benchmark, 5k)
+31.99
+29.26
+199,287 / 0.80
+640 / 1139
+FINER (official FINER repo, 5k)
+39.25
+34.16
+198,915 / 0.80
+253 / 447
+Instant-NGP (official tcnn, 30k)
+38.69
+35.42
+715,536 / 2.86
+28 / 28
+Instant-NGP (tcnn, 219 hash table, 30k)
+44.26
+41.88
+7,665,552 / 30.66
+37 / 38
+FACET 4D (single seed)
+81.49
+71.32
+7.02M / 28.08
+929 / 1218‡
+Table 8. Complete component analysis on Kodak-24, 500k primi-
+tives, a single seed. PSNR and changes from the full model are in
+dB. Constant per-primitive color disables neural color and opacity
+modulation; the descriptor is inactive. Each other row disables the
+named component.
+Variant
+PSNR
+∆
+Full FACET
+81.49
+–
+Constant per-primitive color
+72.19
+-9.30
+Without local uv
+73.64
+-7.85
+Without descriptor
+80.14
+-1.35
+Without scale floor
+80.60
+-0.89
+Without learned angle
+80.98
+-0.52
+Without opacity modulation
+81.13
+-0.36
+Without generalized shape
+81.45
+-0.05
+Without scale regularization
+81.43
+-0.07
+Table 9. Per-component appearance comparison on Kodak-24,
+single seed. PSNR is in dB. The texture and shared-decoder models
+have matched inference memory.
+Appearance (components)
+Mean
+Median
+FACET 4D (500k)
+81.49
+82.15
+4 × 4 RGB texture (127,649)
+78.13
+78.34
+Constant color (500k)
+72.19
+69.56
+Table 10. Kodak-24 capacity results (single seed). All scores are
+mean float PSNR (dB). The no-descriptor variant is retained here
+as an ablation.
+Primitives
+FACET
+No descriptor
+GaINeR
+50k
+49.82
+39.73
+42.51
+100k
+61.22
+52.31
+49.76
+250k
+77.60
+74.13
+62.85
+500k
+81.49
+80.14
+73.03
+The exact-affine query below isolates the frame approxima-
+tion and changes PSNR by at most 0.14 dB.
+Full affine decoder query. Querying the decoder through
+Table 11. Transport versus moving centers only on Kodak-24 im-
+ages 01, 05, and 23, default 4D single-seed fit. PSNR is computed
+on pixels with valid inverse-mapped source locations.
+Image
+Warp
+Centers
+Transport
+Gain
+kodim01
+rotate
+34.27
+37.70
++3.44
+kodim01
+scale
+13.49
+39.90
++26.41
+kodim01
+swirl 90◦
+33.45
+40.79
++7.35
+kodim01
+swirl 180◦
+32.15
+43.71
++11.56
+kodim05
+rotate
+34.27
+38.01
++3.75
+kodim05
+scale
+14.62
+39.37
++24.75
+kodim05
+swirl 90◦
+33.22
+40.61
++7.39
+kodim05
+swirl 180◦
+31.44
+43.70
++12.26
+kodim23
+rotate
+40.33
+42.18
++1.85
+kodim23
+scale
+12.56
+43.45
++30.88
+kodim23
+swirl 90◦
+37.94
+44.81
++6.87
+kodim23
+swirl 180◦
+37.94
+48.44
++10.50
+the exact local affine map instead of the SVD frame re-
+moves the residual rotation while keeping the same ellipse
+support. On the warp tests above it improves PSNR by
+at most 0.14 dB, at about 1% additional render time, and
+changes brushed-region PSNR in the smudge benchmark by
+−0.02 dB. We therefore keep the SVD frame.
+Smudge-brush protocol. Scoring each edit against the
+inverse warp of its method’s undeformed render changes
+brushed-region PSNR by at most 0.06 dB and leaves all
+rankings unchanged. On frozen geometry, a better-fitting
+texture still loses every case (Table 14). The benchmark uses
+landscape Kodak images 03, 05, 07, 14, 20, and 21 and one
+FACET and GaINeR fit per image. Two six-stroke sets are
+applied to every image. Each stroke is a Catmull–Rom curve
+through four random points with brush radius R between
+28 and 48 pixels. We advance in steps of R/4 and apply
+radial displacement s(1 −(r/R)2)2 inside the brush, with
+s = 0.85. Composing the inverse displacements gives the
+bicubic-warped input reference. PSNR is measured over
+valid pixels and over those moved by more than 0.5 pixels.
+Table 13 averages the 12 image–stroke-set pairs. The 2D
+15
+
+
+Table 12. Transport controls on three Kodak images. The first four columns report mean PSNR (dB). The last two report residual frame
+angles in degrees, averaged over the per-image means and per-image 95th percentiles. All variants use the same checkpoints and references.
+Warp
+Centers only
+Rotation only
+Scales only
+Full transport
+Mean angle
+p95 angle
+Rotation 30◦
+36.29
+39.30
+36.29
+39.30
+0.01
+0.00
+Stretch 2.5×
+13.56
+13.57
+28.65
+40.91
+22.07
+42.95
+Swirl 90◦
+34.87
+35.66
+34.83
+42.07
+9.78
+39.53
+Shear k = 0.25
+38.21
+38.71
+38.25
+41.55
+20.58
+42.23
+Shear k = 0.5
+33.85
+34.63
+33.49
+41.26
+21.98
+42.53
+Shear k = 1.0
+28.77
+29.25
+26.98
+39.22
+22.44
+43.02
+Gaussian baselines use single-seed reconstruction fits: their
+centers follow the warp and covariances transform as JΣJ⊤
+at each center. Moving only their centers yields 12.02 dB
+for GaussianImage, 12.86 dB for GaussianImage++, and
+23.66 dB for Image-GS on brushed pixels. FACET wins
+every case against each transported baseline. Fig. 6 shows
+one measured case and two showcases under this protocol.
+Six-image results. Table 13 shows transport winning every
+case against center-only motion, GaINeR, and the matched-
+memory 4 × 4 texture, which uses the same Jacobian trans-
+port and warps. The full affine query changes brushed-region
+PSNR by only −0.02 dB. On Kodak 20, the texture fits bet-
+ter (77.5 versus 75.9 dB) yet loses after the two strokes by
+5.3 and 2.3 dB. The editing gap therefore does not simply
+inherit reconstruction error. This supports frame-attached
+appearance as the source of the editing advantage.
+Table 13. Smudge-brush PSNR (dB) on six Kodak images and
+two six-stroke sets. Image: valid pixels. Brushed: valid pixels
+moved by more than 0.5 pixels.
+∗70k Gaussians, 50k steps (its
+reconstruction-table setting).
+Variant
+Image
+Brushed
+Centers only
+22.91
+15.63
+Transport
+39.54
+32.31
+Full affine
+39.53
+32.29
+GaINeR
+29.70
+22.50
+GaussianImage∗
+22.86
+16.23
+GaussianImage++
+21.02
+14.47
+Image-GS
+34.68
+28.29
+4 × 4 texture (matched memory)
+36.63
+29.42
+Smaller budgets (image / brushed)
+FACET transport, 50k
+31.11
+24.05
+GaINeR, 50k
+17.07
+11.13
+FACET transport, 100k
+34.27
+27.11
+GaINeR, 100k
+21.71
+14.52
+Wider benchmark and seeds. We extend the same proto-
+col to all 24 Kodak images and four six-stroke sets, giving
+96 cases. Portraits use a 512 × 768 canvas and the tex-
+ture’s long-side scale cap from Table 9. Transported FACET
+reaches 32.59 dB on brushed pixels, above both GaINeR
+Table 14. Texture versus shared decoder on six Kodak images (03,
+05, 07, 14, 20, 21), single seed. Fit is best training PSNR. Smudge
+is brushed-region PSNR over 24 cases (four stroke sets per image),
+against the exact inverse warp of the input. Wins counts the cases
+in which a row beats the texture of its block.
+Appearance
+Comp.
+MB
+Fit
+Smudge Wins
+Matched memory, own geometry
+4 × 4 texture
+127,649
+28.1 77.25
+30.51
+–
+FACET
+500,000
+28.1 79.56
+33.26
+24/24
+Same frozen geometry
+4 × 4 texture
+500,000 110.0 80.17
+32.60
+–
+Shared decoder
+500,000
+28.1 76.75
+33.55
+24/24
+Shared decoder, color only 500,000
+28.1 76.31
+33.59
+24/24
+(22.51 dB) and the texture (30.32 dB). It wins all 96 cases
+against GaINeR and 91 against the texture, including ev-
+ery landscape case. The texture wins five portrait cases by
+0.12–1.44 dB on brushed pixels. Two additional FACET
+seeds reach 32.41 and 32.40 dB and also beat the single-
+seed GaINeR result in every case, by at least 2.33 dB. Their
+per-case range is 0.47 dB on average and at most 3.17 dB.
+Against the texture, the three FACET seeds win 91, 88, and
+86 of 96 cases. The stable advantage over GaINeR is consis-
+tent with appearance being decoded in frames carried by the
+moving components, while the texture’s few portrait wins
+show that the margin is not universal.
+Texture on the same geometry. Table 14 separates appear-
+ance from geometry on six landscape images and four stroke
+sets. The same-geometry rows copy and freeze geometry
+and base opacity from the FACET 4D fit. We refit only ap-
+pearance for 30k iterations: the shared decoder, a 4×4 RGB
+texture, or the decoder with opacity output fixed so that it
+changes only color. The texture fits better but loses after
+all 24 smudges, including against the color-only decoder. A
+more accurate source fit does not by itself preserve detail
+under deformation.
+Smaller budgets. At 50k and 100k components we repeat
+the 12-case benchmark using FACET capacity-curve fits
+and GaINeR retrained at equal budgets with a single seed.
+Transport wins every case at both budgets, and its brushed-
+region margin over GaINeR increases as the budget shrinks.
+16
+
+
+At matched inference memory (2.9 and 5.7 MB), the 4 × 4
+texture also loses every case. It fits the source images 11.9
+and 14.3 dB worse at the two budgets. Each texture uses
+the better of two scale-bound settings. Sharing the decoder
+remains useful when few components and little memory are
+available.
+D. Lifting
+We report held-out views, controls, source ordering, and ray
+queries. We share GaINeR’s single-image lifting task and
+Depth Pro source [13], but define our own views, GT-depth
+comparison, and metrics below. The quantitative Hotdog
+and Lego (NeRF-Synthetic [24]) and DTU [14] scan114 and
+scan110 results use one fitted source view per scene and both
+ground-truth and Depth Pro [2] source depth. Hotdog uses
+source r_14 and targets r_32–r_39. Lego uses source r_90
+and targets r_23–r_30. Each DTU scene uses source view 25
+and targets 24 and 26. Table 3 reports PSNR over full output
+images. Components with invalid depth are deactivated.
+At steep depth edges, a minmod slope limiter bounds the
+depth gradient at an 85◦slant threshold without removing
+components.
+GT-depth completion inside the mask. For all four quan-
+titative scenes, missing GT depth inside the source-view
+object mask is filled from the nearest valid depth, identically
+for both methods. Background pixels stay invalid. The filled-
+pixel counts are 414 for Hotdog, 953 for Lego, 46 for DTU
+114, and 8307 for DTU 110 (4.7% of its source-object mask).
+Co-visibility masks are computed from the original depth.
+Depth Pro rows are unaffected. The remaining GT-depth
+holes on DTU 110 lie at steep depth edges, which Depth Pro
+covers more completely.
+Full lifting metrics. Table 15 reports full-image and source-
+visible PSNR, full-image SSIM, and full-image LPIPS for
+eight scene–depth settings. A target pixel is source-visible
+when a source-object pixel with valid GT depth projects into
+it after a 3 × 3 morphological closing. Across 40 held-out
+views at 10–18◦from the source camera, FACET exceeds
+GaINeR in 39 and the mesh in 39. Its margin over GaINeR
+narrows from 12.1 dB at 10◦to 7.9 dB at 18◦on Hotdog with
+GT depth, consistent with an increasing contribution from
+unseen geometry that neither single-view fit can recover.
+D.1. Additional lifting views
+This subsection collects qualitative lifting examples under
+the protocols above. Fig. 12 shows held-out views of Hotdog,
+Lego, and DTU 114. Fig. 7 shows Hotdog and DTU 114
+from this comparison.
+Hotdog and Lego use the lower-median FACET-PSNR
+view among eight targets, while DTU 114 uses its first target
+view. The selected views are Hotdog r_34, Lego r_28,
+and DTU 114 view 24. Center-crop zoom factors are 1.35,
+1.25, and 1.0, respectively. Cropping does not change the
+full-image scores, and Table 3 retains all four scenes and
+both depth sources.
+Texture versus FACET after lifting. Table 16 compares
+FACET with the matched-memory 4 × 4 texture of Table 9,
+using the same renderer, index offset, random-background fit,
+and depth protocol. FACET leads on every metric in all eight
+settings. On identical frozen geometry with appearance re-
+fitted, the texture has 0.02–0.12 dB higher full-image PSNR
+in all eight settings, while the decoder has lower LPIPS in
+seven. The texture uses 110 MB for the same 500k compo-
+nents. This suggests the matched-memory advantage comes
+chiefly from fitting more geometry and coverage with the
+shared decoder, rather than a PSNR advantage on identical
+geometry.
+The texture model’s scale cap and floor are scaled to
+preserve the per-component pixel coverage of the Kodak
+texture baseline: 1.28× for the 800 × 800 synthetic images.
+DTU has the Kodak resolution and uses the Kodak bounds.
+Qualitative depth-lattice lifting. Fig. 13 compares lifted
+paintings and photographs at matched depth and camera
+pose. These demonstrations use a depth-lattice lift matched
+to GaINeR’s deformation conventions, rather than the per-
+spective back-projection of the quantitative experiments.
+The supplied depth displaces the image lattice. This
+leaves the appearance fit unchanged, so differences in the
+gallery reflect how the two representations respond to the
+same displaced lattice.
+Textured depth mesh. Table 17 compares FACET with
+a textured triangle mesh built from the same source im-
+age and filled GT or Depth Pro depth. Camera intrinsics,
+back-projection, target cameras, and evaluation match the
+protocol of Table 3. Each source-pixel quad gives two trian-
+gles, cast with Open3D [54]. The mesh drops triangles with
+invalid depth or normals beyond the 85◦threshold, while
+FACET limits the depth gradient at that threshold with a min-
+mod slope limiter. Source RGB and alpha are interpolated
+barycentrically. Sampling source RGB bilinearly as a UV
+texture instead changes full-image PSNR by at most 0.01 dB
+in all eight settings. Alpha comes from RGBA sources and is
+one for opaque photographs. There is no texture prefiltering,
+and the first hit is composited over the background.
+FACET has higher full-image and source-visible PSNR
+in every setting and fewer holes. The mesh has higher SSIM
+on all four DTU settings and lower LPIPS in three settings.
+Its sharp source-visible texture can favor structural metrics,
+but slant cuts and hidden surfaces leave uncovered target
+pixels. Overlapping components can cover some of these
+gaps with partial opacity. Thus FACET keeps higher pixel
+accuracy and coverage, while the mesh remains competitive
+on structural metrics for real photographs.
+17
+
+
+Table 15. Lifting metrics with in-mask filled GT depth (GT) or Depth Pro (DP), δ = 0.01. Each cell is GaINeR / FACET. Covis: pixels
+visible from the source view. Higher is better except LPIPS.
+Scene
+Depth
+PSNR full
+PSNR covis
+SSIM
+LPIPS
+Hotdog
+GT
+20.15 / 30.65
+20.44 / 29.97
+.844 / .962
+.183 / .061
+Hotdog
+DP
+19.29 / 20.68
+19.87 / 20.64
+.839 / .876
+.204 / .141
+Lego
+GT
+16.27 / 21.41
+16.03 / 23.79
+.684 / .891
+.261 / .120
+Lego
+DP
+15.65 / 15.78
+12.90 / 12.01
+.685 / .710
+.258 / .200
+DTU 114
+GT
+17.31 / 20.55
+19.24 / 25.66
+.629 / .883
+.310 / .128
+DTU 114
+DP
+16.48 / 19.04
+18.49 / 20.75
+.603 / .738
+.327 / .175
+DTU 110
+GT
+13.91 / 16.74
+17.47 / 21.11
+.751 / .854
+.293 / .158
+DTU 110
+DP
+13.43 / 19.16
+17.37 / 19.54
+.743 / .837
+.296 / .150
+Hotdog
+Source view
+Target view
+20.23 dB
+GaINeR
+30.68 dB
+FACET (ours)
+Error GaINeR
+Error FACET
+Lego
+16.22 dB
+21.43 dB
+DTU 114
+16.68 dB
+19.67 dB
+Figure 12. Single-image lifting on Hotdog, Lego, and DTU 114 with error maps on a shared scale. Panels use the same filled GT-depth
+renders as Table 3. Tile scores are per-view PSNR.
+Table 16. Texture versus FACET after lifting. Each cell is FACET / texture. Covis: pixels visible from the source view. Higher is better
+except LPIPS.
+Scene
+Depth
+PSNR full
+PSNR covis
+SSIM
+LPIPS
+Hotdog
+GT
+30.65 / 26.21
+29.97 / 26.28
+.962 / .899
+.061 / .159
+Hotdog
+DP
+20.68 / 19.89
+20.64 / 19.20
+.876 / .816
+.141 / .219
+Lego
+GT
+21.41 / 19.44
+23.79 / 20.33
+.891 / .845
+.120 / .172
+Lego
+DP
+15.78 / 15.48
+12.01 / 11.74
+.710 / .693
+.200 / .231
+DTU 114
+GT
+20.55 / 19.21
+25.66 / 21.81
+.883 / .755
+.128 / .261
+DTU 114
+DP
+19.04 / 18.24
+20.75 / 19.07
+.738 / .643
+.175 / .294
+DTU 110
+GT
+16.74 / 15.69
+21.11 / 18.47
+.854 / .700
+.158 / .271
+DTU 110
+DP
+19.16 / 18.37
+19.54 / 17.53
+.837 / .683
+.150 / .273
+Sensitivity to the index-order offset. The lifted renderer
+sorts hits by t + δ ρ id/219, where t is the ray-hit distance,
+ρ the hit’s distance from the source camera, and id the com-
+ponent index. We use δ = 0.01, the smallest value tested.
+Since component indices stay below 219, it perturbs hit dis-
+tances by less than 1% of ρ. Consequently, two hits can
+swap order only when their distances along the ray differ by
+less than 1% of ρ. Surfaces separated by more than that keep
+18
+
+
+School of Athens: GaINeR
+School of Athens: FACET
+The Swing: GaINeR
+The Swing: FACET
+Saint Jerome Writing: GaINeR
+Saint Jerome Writing: FACET
+Bedroom in Arles: GaINeR
+Bedroom in Arles: FACET
+Bridge (photo): GaINeR
+Bridge (photo): FACET
+Snake (illustration): GaINeR
+Snake (illustration): FACET
+Figure 13. Qualitative lifting of paintings and photographs, GaINeR versus FACET at the same depth and camera pose (depth-lattice protocol
+in Sec. D.1).
+Table 17. Lifting comparison with a textured depth mesh built from the same source image and depth. Each cell is FACET / mesh. Covis:
+pixels visible from the source view. Holes: target pixels inside the object left uncovered. Higher is better except LPIPS and holes.
+Scene
+Depth
+PSNR full
+PSNR covis
+SSIM
+LPIPS Holes (%)
+Hotdog
+GT
+30.65 / 22.95 29.97 / 22.79 .962 / .956 .061 / .073
+0.1 / 2.3
+Hotdog
+DP
+20.68 / 18.85 20.64 / 17.68 .876 / .875 .141 / .134
+0.7 / 3.7
+Lego
+GT
+21.41 / 16.45 23.79 / 14.82 .891 / .859 .120 / .138
+2.8 / 13.9
+Lego
+DP
+15.78 / 14.66 12.01 / 11.05 .710 / .707 .200 / .202
+8.6 / 15.8
+DTU 114 GT
+20.55 / 19.16 25.66 / 22.91 .883 / .888 .128 / .133
+1.6 / 2.9
+DTU 114 DP
+19.04 / 18.55 20.75 / 19.96 .738 / .754 .175 / .166
+1.7 / 3.1
+DTU 110 GT
+16.74 / 15.14 21.11 / 17.94 .854 / .855 .158 / .183
+2.3 / 5.7
+DTU 110 DP
+19.16 / 18.45 19.54 / 17.97 .837 / .859 .150 / .124
+0.6 / 2.3
+their geometric order, and the offset only decides the order of
+nearly coincident supports, which is where the source-view
+order matters. In a controlled test, two fitted Kodak images
+(250k components each) are lifted onto parallel planes at
+depths 1 and 1 + g and rendered from the source camera
+and from a camera rotated by 10◦, against a reference that
+composites the two layers in exact depth order. When the
+component indices favor the front layer, every gap from
+g = 0.5 down to 0.001 matches the reference (87–89 dB, no
+changed pixels). When they favor the back layer, every gap
+down to g = 0.01, 1% of the distance, still matches, and the
+layers swap at g = 0.005. Because the offset is scaled by
+the distance from the source camera rather than from the ray
+origin, reflected and refracted rays use the same tolerance as
+camera rays. Moving all ray origins onto a mirror plane at
+distance m = 0.5, 0.2, 0.1, or 0.05 in front of the layers con-
+firms this. With the back layer favored, every origin matches
+the reference down to g = 0.01 and swaps at g = 0.005, ex-
+actly as the source camera does. With the front layer favored,
+no gap swaps for any origin. Table 18 varies this offset on
+the four GT-depth scenes with in-mask filled depth and the
+same evaluation as the main lifting table. Across the 30×
+range δ = 0.01–0.3, full-image PSNR spans 0.39 dB on
+Hotdog, 0.29 dB on Lego, and at most 0.11 dB on the DTU
+19
+
+
+scenes. Larger offsets in this range are slightly better than
+the default, which we keep as the smallest tested value rather
+than tuning it on the evaluation views. Removing the offset
+lowers full-image PSNR by 1.2–2.6 dB and SSIM by 0.08–
+0.23, and raises LPIPS by 0.08–0.23 relative to the default.
+To test temporal stability, we render each lifted scene along a
+continuous orbit (yaw −12◦to 12◦in 0.2◦steps) and count
+popping pixels, whose second temporal difference exceeds
+0.1 in any channel. With δ = 0.01, 0.9–2.7% of covered
+pixels pop per frame, versus 1.9–6.3% without the offset.
+Halving the step reduces the remaining pops 3.2–8.7× with
+the offset versus 1.9–4.2× without it, as expected if fewer
+of them come from order changes. The offset therefore
+supports source-view ordering, while performance remains
+stable over a broad range of nonzero values.
+Table 18. Full-image PSNR (dB) for the index-order offset with
+filled GT depth. The default is δ = 0.01. “Off” sorts by hit distance
+with an index tie break.
+Scene
+Off δ = 0.01 δ = 0.03 δ = 0.1 δ = 0.3
+Hotdog
+28.01
+30.65
+30.81
+30.91
+30.52
+Lego
+20.18
+21.41
+21.61
+21.70
+21.69
+DTU 114 18.27
+20.55
+20.63
+20.66
+20.66
+DTU 110 15.43
+16.74
+16.75
+16.76
+16.76
+D.2. Ray queries
+Fig. 14 follows the fitted checkerboard image from its in-
+put and supplied depth to a ray-traced scene. The chair is
+removed with SDXL inpainting [30, 41] before fitting. This
+preprocessing is not performed by FACET. Depth Pro [2]
+then supplies the geometry for lifting. With appearance held
+fixed, the lifted field supports intersections with rays from
+inserted glass and casts geometry-dependent shadows. The
+depth panel visualizes log depth with a common percentile
+normalization (near surfaces are warm). The flat-billboard
+and lifted panels use the same moving light: lifting intro-
+duces the scene’s depth-dependent shadows and occlusions.
+This is a qualitative demonstration rendered with the recur-
+sive ray tracer.
+E. Cost
+This section records training, memory, and rendering costs
+for the comparisons in the main text. Training time and
+memory are per-image means on Kodak-24. The coordinate-
+network and 2D Gaussian render rates are measured with
+each method’s own renderer right after fitting, using the
+same timing protocol. DIV2K costs use validation images
+0801–0810 for training time and memory and images 0801,
+0807, and 0809 for render rates, with the same protocol as
+Kodak. MiraGe’s DIV2K memory is larger than on Kodak
+because densification adds more Gaussians on the larger
+images (258.9 MB on average).
+Memory in the main cost table is the uncompressed in-
+ference state rather than the optimizer checkpoint. MiraGe
+densifies from 500k initialized Gaussians to 0.86M on aver-
+age on Kodak-24. Each Gaussian stores 62 float32 values
+(position, scale, rotation, opacity, and degree-3 SH color). In
+particular, the 28 MB per-image state is designed for editing
+and ray tracing, not image compression. We do not evaluate a
+quantized or entropy-coded bitstream. The three-seed recon-
+struction table uses the reference kernel. Optimized-kernel
+quality checks and rendering rates are specified below.
+Kernel implementation and rendering cost. The optimized
+4D kernel uses less peak training memory than GaINeR
+on one RTX 4090: 906 versus 3969 MiB on Kodak image
+01 and 1423 versus 6436 MiB on DIV2K image 0801. Its
+single-seed Kodak quality is 81.38 dB, within the range of
+the reference-kernel seed means. The reconstruction table
+retains reference-kernel scores. Both kernels use the same
+model state, although floating-point evaluation order differs.
+Static render rates in Table 1 are medians of 20 warmed
+CUDA-timed renders, averaged over Kodak images 05, 18,
+and 19. GaINeR uses a cached KNN state, MiraGe uses
+rasterization, and FACET uses its reference 2D renderer.
+The mirror and glass examples use a separate recursive ray
+tracer. During editing, the acceleration structure is rebuilt
+each frame. On the 60-frame hats smudge sequence, moving
+all 500k components, rebuilding, and rendering a 768 × 512
+frame takes 10.0 ms median (10.8 ms maximum). These
+measurements show that carrying appearance with the com-
+ponents adds little cost to a full edit frame relative to a static
+render, without refitting the decoder.
+Render times. On one RTX 4090 with 500k lifted compo-
+nents, the glass-ball checkerboard scene (1024×768, two
+bounces, point light) renders in a median of 51 ms per frame
+with 2 × 2 supersampling, and in 26 ms without the inserted
+ball. The Ambassadors mirror scene (1200×900) takes
+175 ms with the mirror and 114 ms without it. With one
+ray per pixel, the checkerboard scene takes 28 ms with glass
+and 10 ms without it. The Ambassadors scene takes 69 ms
+with the mirror and 45 ms without it. Times are CUDA-
+synchronized per frame and exclude image writing. These
+recursive ray-tracer timings, separate from 2D fitting rates,
+support interactive previews with moderate added cost from
+glass or the mirror.
+F. Additional applications
+We report super-resolution, stylization, geometric edits, and
+physical simulation with the fitted components.
+Super-
+resolution. For 8× super-resolution, we train on a bicubic-
+downsampled low-resolution image and evaluate against its
+held-out high-resolution source. The 3000-iteration FACET
+20
+
+
+(a) Input image (fitted once)
+(b) Depth Pro depth (lifting)
+(c) Glass spheres, fixed light
+(d) Moving light, flat billboard
+(e) Moving light, lifted to 3D
+(f) Sphere refracting the wall
+Figure 14. Single-image lifting and ray tracing. (a) Input image after SDXL chair removal, before fitting. (b) Depth Pro depth used
+for lifting. (c) Inserted glass spheres under a fixed light. (d,e) The same moving light applied to the image as a flat billboard and to the
+lifted field: the scene’s depth-dependent shadows and occlusions appear after lifting. (f) A sphere refracts the wall. The fitted appearance is
+retained during geometric lifting and ray tracing. The panels are qualitative outputs of the recursive ray tracer.
+fits render at twice the low-resolution sampling rate, down-
+sample with the known antialiased bicubic operator, and eval-
+uate the loss at low resolution. Because the objective uses the
+known degradation operator, iterative back-projection [12]
+(IBP) is the relevant reference. Table 19 identifies which
+methods use this information. On the 20 images not used
+for recipe selection, FACET retains a 0.32 dB PSNR advan-
+tage over IBP. The 23-image mean in Table 19 includes the
+three recipe-selection images. In that table, FACET leads in
+PSNR, SSIM, and LPIPS and beats IBP on every image. The
+MiraGe rerun matches its rasterizer support across output
+scales. Fitting the known degradation operator through the
+same local field lets its components be sampled on a finer
+grid without losing editability.
+Fig. 15 shows the largest gain over IBP, 2.01 dB, among
+the evaluated images. All methods use the same crop, while
+labels report full-image PSNR. GaINeR and MiraGe do not
+use the bicubic degradation operator during optimization, so
+IBP is the more direct comparator for this experiment.
+Geometric edits. Fig. 10 shows two of the four geomet-
+ric edits for MiraGe, GaINeR, and FACET under the same
+warp and a shared object selection expanded by four pixels.
+Fig. 16 shows all four edits.
+MiraGe is fitted on the same RGBA inputs with its
+Target
+Bicubic, 19.43 dB
+GaINeR, 19.62 dB
+MiraGe, 20.27 dB
+IBP, 20.37 dB
+Ours, 22.38 dB
+Figure 15. 8× super-resolution on DIV2K image 0821, the largest
+FACET gain over IBP in our 23-image set. The ground-truth crop
+and five evaluated methods share the same output coordinates. Full-
+image PSNR appears above each reconstruction.
+reconstruction-table setting (2D mirror camera, 500k ini-
+tial Gaussians, 30k iterations) on a white background. A
+Gaussian moves when its projected center lies in the same 4-
+pixel-dilated object mask used for FACET. Its center follows
+the warp, and its two in-plane axes are multiplied by the
+21
+
+
+Table 19. DIV2K 8× super-resolution on 23 images. Operator
+marks methods that use the bicubic degradation model. The groups
+have different information. Best reported values overall are bold.
+Method
+Operator PSNR ↑SSIM ↑LPIPS ↓
+Bicubic
+no
+23.14
+.637
+.520
+GaINeR
+no
+23.16
+.636
+.520
+MiraGe
+no
+23.26
+.639
+.514
+IBP (20 steps)
+yes
+23.55
+.648
+.501
+FACET (ours)
+yes
+23.85
+.658
+.489
+MiraGe
+Lighthouse
+bend
+Eiffel Tower
+bend
+Elephant
+trunk raise
+Crocodile
+cut
+GaINeR
+FACET (ours)
+Figure 16. Geometric edits with the same warp and object selection
+for all methods. Each column shows enlarged crops of the last
+frame, with MiraGe, GaINeR, and FACET from top to bottom.
+2–3× insets enlarge the boxed edges, where GaINeR’s binary mask
+leaves staircasing, light fringes, and a missing spire, while FACET
+preserves smooth silhouettes. MiraGe leaves spikes along the raised
+trunk and ragged, blurred Gaussians at the crocodile cut.
+warp Jacobian at the center. The pipelines handle visibility
+differently: GaINeR derives a binary rendering mask from
+its points, while FACET learns opacity from RGBA supervi-
+sion. Consequently, an edge difference already present at the
+start of an edit cannot be assigned solely to ellipse transport.
+After removing two small detached alpha fragments from the
+lighthouse input, both methods were refitted with unchanged
+settings. The panels are arranged with one column per edit
+and one row per method.
+MPM simulations. Fig. 17 compares a lighthouse under
+matched MPM settings and shows an apple collapsing as
+sand. The latter breaks the source image’s connectivity, illus-
+trating that the component field can follow particle motion
+without a fixed image grid.
+Additional stylization measurements. For stylization, we
+optimize appearance for a target style while holding ge-
+ometry fixed. Four image-style and four text-style exam-
+Lighthouse in wind (elastic): GaINeR
+FACET
+Apple (sand), FACET: start
+Impact
+Collapsing
+Settled
+Figure 17. MPM simulations. Top: lighthouse in wind (elastic)
+with matched solver settings, GaINeR (left) and FACET (right).
+Bottom: an apple collapsing as sand with FACET (start, impact,
+collapsing, settled).
+ples serve as demonstrations under a common CLIP-based
+evaluation, not a general ranking. The objective combines
+directional and patch CLIP [32] style terms [19] with a con-
+tent term. Image-conditioned stylization additionally uses
+a Gram-matrix style term [9]. On the OmniStyle-INR [15]
+image-style set, FACET has higher CLIP-based style sim-
+ilarity (71.7) than OmniStyle-INR (70.0) and CLIPGaus-
+sian [10] (66.4) under a common evaluation. On the separate
+text-style set, it nearly matches CLIPGaussian in style simi-
+larity (26.2 versus 26.3) while retaining more content (SSIM
+0.50 versus 0.45). These small-set results show that opti-
+mizing appearance alone can restyle a fit while leaving its
+geometry available for later deformation or lifting.
+Fig. 18 shows all four image-style examples. Content,
+style references, and comparator renders come from the
+OmniStyle-INR assets [15]. The FACET column uses CLIP-
+and-Gram optimization. Across these examples, the fitted
+appearance changes while the same component geometry
+remains movable.
+Stylization followed by simulation. Fig. 19 follows one
+fitted field from stylization into sand simulation. The style
+remains on the moving components because the simulation
+transports their local frames.
+Matched cloth comparison. Fig. 5 uses identical crops
+for the two methods at each displayed mesh state. Both
+representations follow the same mesh and Warp cloth se-
+quence, cameras, 2× supersampling, and two-sided Lambert
+shading. MiraGe’s cage deformation matches the FACET
+cage to numerical precision. The sphere/background is taken
+from a render with the print transparent and is shared by
+both methods. MiraGe’s full SH colors are evaluated along
+its training rays, corresponding to the fixed view-direction
+22
+
+
+Content
+Style reference
+CLIPGaussian
+OmniStyle-INR
+FACET
+Figure 18. Four examples from the OmniStyle-INR image-style set: content, reference style, CLIPGaussian [10], OmniStyle-INR [15], and
+our CLIP-and-Gram stylization result.
+Fitted photograph
+Starry Night style
+Sand, collapsing
+Sand, settled
+Figure 19. Stylization and simulation combined: the fitted pho-
+tograph, its Starry Night stylization, and the same stylized field
+simulated as sand (collapsing, settled).
+input used by FACET. For each cloth scene, we select the
+MiraGe mode most favorable over the full sequence, with
+training-direction colors held fixed during the oblique-view
+renders.
+For Great Wave, MiraGe’s mirror-camera mode gives its
+best frontal fit (62.3 dB, versus 51.2 and 51.3 dB for the one-
+camera and amorphous modes) and the fewest artifacts over
+the sequence, so the main figure uses it. Oblique views still
+reveal elongated boundary splats before motion and washed-
+out fold colors. The amorphous mode gives depth streaks,
+while the one-camera mode gives color speckle and boundary
+splats. Because mesh motion and rendering conditions are
+shared, these differences are consistent with how each fitted
+representation behaves away from the frontal view.
+Lady with an Ermine. A second image is fitted and attached
+to a flag pinned at its left edge (Fig. 20). The figure compares
+registered undeformed and folded views under the same
+motion.
+MiraGe’s single-camera fit reaches 62.8 dB frontal PSNR.
+The changed camera reveals speckle on the face, hands, and
+ermine, a gray background and back side, and boundary
+spikes. Its mirror-camera fit reaches 65.1 dB frontally but
+shows stronger oblique-view speckle and smearing, with a
+mirrored back layer visible on the fold. We show the more
+favorable single-camera mode. Since these artifacts appear
+in the registered undeformed view, the difference cannot be
+23
+
+
+MiraGe
+Frame 0
+Frame 75
+Frame 149
+FACET
+Figure 20. Rendered Lady with an Ermine on the same pinned-flag mesh and simulation. MiraGe in single-camera mode (top) has a
+62.8 dB frontal fit, but produces speckle, gray regions, and boundary artifacts in the shared oblique camera. FACET (bottom) retains cleaner
+appearance in these views. Both sequences hold fitted appearance fixed and show the same three mesh states.
+assigned to cloth motion alone.
+Origami. The fitted Great Wave appearance can also follow
+a prescribed origami mesh fold (Fig. 21), without appearance
+refitting. This is a qualitative demonstration of the same cage
+binding used for cloth.
+Miura-ori: fitted print with creases
+Folding
+Folded
+Plane: fitted image, creases drawn
+Folding
+Folded plane
+Figure 21. Mesh-driven origami on fitted images. Top: Miura-
+ori, from the fitted print with its crease pattern to the folded sheet.
+Bottom: a paper plane, from the fitted image with the plane’s
+creases drawn to the folded plane.
+24
+
+
+G. Gallery
+Fig. 22 collects further single-image scene assets, including a lifted room with an inserted glass sphere and Miura-ori folding.
+Panel (b) shows the original and styled Tübingen images. The Ambassadors mirror scene appears in Fig. 23(e,f).
+Figure 22. Each panel starts from a fit of one 2D image: (a) a checkerboard room lifted into depth with an inserted glass sphere, (b) a
+photograph restyled as Starry Night, and (c) the fitted Great Wave following a Miura-ori fold. Geometric operations retain fitted appearance.
+Stylization optimizes it.
+Fig. 23 shows further optical effects on fitted and lifted images.
+(a) Anamorphic print, design eye
+(b) The same print from above
+(c) Thin lens, near focus
+(d) Thin lens, far focus
+(e) Ambassadors, lifted, with a mirror
+(f) The mirror reveals the skull
+Figure 23. Additional ray-traced effects on fitted and lifted images (rendered scenes): (a,b) cylindrical anamorphosis seen from the design
+eye and from above, (c,d) a ray-traced thin lens focused near and far, (e,f) The Ambassadors lifted with a planar mirror revealing the skull.
+25
