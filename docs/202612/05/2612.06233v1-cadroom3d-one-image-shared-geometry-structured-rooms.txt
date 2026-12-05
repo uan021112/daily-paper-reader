@@ -1,0 +1,1732 @@
+CADRoom3D: One Image, Shared Geometry, Structured Rooms
+Can G¨umeli1
+Weihang Li1,2
+Luca Collorone1
+Benjamin Busam1,2
+1Technical University of Munich
+2Munich Center for Machine Learning (MCML)
+https://www.cangumeli.com/CADRoom3D/
+Input
+Joint Top-Down CAD and Structure Estimation
+Output
+RGB Image
+CAD Database
+Feed-Forward Geometry
+Off-the-Shelf Segmentation
+Plane Features
+Object Features
+CAD Retrieval
+CADs and Structures
+Geometry (Another View)
+Figure 1. CADRoom3D at a Glance. Given an RGB image and its estimated instance masks, CADRoom3D encodes the image once
+with a feed-forward geometry transformer to get shared geometry and features. For each object, CADRoom3D retrieves a CAD model
+from the scene database and regresses its 9-DoF pose. In the same pass, it predicts bounded planes for the visible walls and floors.
+Abstract
+CADRoom3D recovers CAD objects and room structure from
+a single image in a feed-forward manner. The result is a
+compact 3D representation of the scene in the image. Using
+shared scene-wide geometric features, CADRoom3D per-
+forms object-normalized pose regression and produces CAD
+retrieval embeddings and plane sets. Lightweight heads sit
+on top of a feed-forward geometry transformer that serves
+as the image-level backbone. To exploit retrieved shape in-
+formation while accommodating imperfect matches, we com-
+bine CAD-free and CAD-conditioned pose hypotheses at lit-
+tle additional cost. On ScanNet, CADRoom3D improves the
+state of the art from 21.0% to 35.4% in retrieval-aware align-
+ment accuracy and from 50.5% to 69.6% in camera-frustum
+plane AP. Our CAD alignment generalizes zero-shot, and
+our pose regression heads outperform state-of-the-art CAD-
+free and CAD-conditioned pose estimators. CADRoom3D
+is fast, running in 63 ms (excluding segmentation) for an
+image containing 8 objects.
+1. Introduction
+Reconstructing an indoor scene from a single RGB image
+as a compact set of reusable 3D assets is a long-standing
+goal of 3D scene understanding [26, 30].
+CAD model
+alignment [15, 16, 19, 21, 36, 38] addresses the objects in
+such a scene: for each object in the image, it retrieves a
+semantically similar CAD model from a library [9] and
+places it at the object’s metric 9-DoF pose, given by a 3D
+translation, a 3D rotation, and an anisotropic 3D scale. Un-
+like single-image reconstruction methods, which predict new
+object geometry and scene layout [13, 20, 52], possibly with
+generative models [10, 25, 27], CAD alignment returns com-
+plete shapes that keep the identity and compact geometry of
+expert-created asset libraries. Any information attached to
+the asset, such as articulation parameters for simulation [69]
+or grasp annotations [17], therefore carries over to the recon-
+structed scene, making the result suitable for downstream
+tasks. A complete room model usable for these purposes
+also requires the walls and floors that frame the objects. Our
+central insight is that shared scene geometry enables direct
+1
+arXiv:2612.06233v1  [cs.CV]  3 Dec 2026
+
+
+regression of both object poses and room structure.
+Single-image CAD alignment is challenging: absolute
+scale is ambiguous, and objects appear under diverse view-
+points, occlusion, clutter, and lighting conditions. Existing
+methods compensate for the limited 3D information of
+a single image with dedicated learned 2D-3D correspon-
+dences followed by geometric registration [15, 21], iterative
+render-and-compare refinement [38], or diffusion-based
+pose hypotheses [19]. In recent methods [15, 19], each
+object is processed in isolation. CAD alignment and room
+layout estimation have been studied jointly for RGB-D
+scans [5, 28], RGB videos [58], and in early analysis-by-
+synthesis approaches [26, 30], but recent single-image CAD
+alignment methods [15, 19, 21, 38] predict objects only.
+Feed-forward geometry transformers change this picture.
+Models such as VGGT [64] and MapAnything [33] encode
+a whole image in a single pass into dense features and a
+point map, and thereby provide scene-wide geometric priors,
+whereas existing CAD alignment methods handle each ob-
+ject separately. Recent object pose estimators already benefit
+from such geometric context, but still reason about one object
+at a time [42, 43]. We argue that, on top of such a backbone,
+direct regression of object poses from scene features is a
+simpler and sufficient alternative to per-object optimization.
+Pose estimators either incorporate shape information via
+CAD references [15, 67, 68] or not [42, 43, 63]. A retrieved
+CAD model provides additional shape information, but
+can be an imperfect match to the observed object, which
+motivates retaining a CAD-free estimate alongside a CAD-
+conditioned hypothesis and selecting between them using
+a learned confidence.
+Motivated by these observations, we introduce CAD-
+Room3D, illustrated at a high level in Fig. 1. CADRoom3D
+encodes the image once with a feed-forward metric geometry
+transformer [33]. Lightweight top-down heads then read
+from the shared features, so that object alignment and room
+structure prediction share one representation. For both object
+poses and bounded planes, we use a robust depth-normalized
+space for regression.
+For each object, complementary
+CAD-free and CAD-conditioned heads predict poses, with
+learned confidence selecting the final estimate. Additional
+CAD conditioning yields multiple candidates, evaluated
+separately using best-of-eight accuracy. In parallel, a set
+prediction head decodes bounded planes for visible walls
+and floors. As CADRoom3D consists only of regression
+and classification heads, without test-time optimization or
+generative modeling, it is fast to train and run.
+On ScanNet [14], CADRoom3D improves alignment
+accuracy from 29.0% to 44.8%, retrieval-aware alignment
+accuracy from 21.0% to 35.4%, and camera-frustum plane
+AP from 50.5% to 69.6%. It also generalizes zero-shot
+to Pix3D [61] and SCRREAM [32] and processes an
+eight-object image in 86 ms including segmentation.
+In summary, our contributions are:
+• Shared Scene Geometry. A single-image feed-forward
+model for CAD retrieval, object alignment, and bounded
+room structure estimation.
+• Normalized Multi-Hypothesis Pose Prediction.
+An
+object-normalized regression with complementary CAD-
+free and CAD-conditioned heads for confidence-based
+pose selection and inexpensive hypothesis generation.
+• Accuracy and Efficiency. State-of-the-art ScanNet [14]
+alignment and room structure results, zero-shot CAD
+alignment on Pix3D [61] and SCRREAM [32], and fast
+inference.
+2. Related Work
+CAD Model Retrieval and Alignment. CAD retrieval
+and alignment have been studied extensively for RGB-D
+scans [3–5, 28, 39], RGB videos [49, 50, 58], and through
+single-image analysis-by-synthesis optimization [26, 30].
+For single images, Mask2CAD [36] and Engelmann et
+al. [16] regress CAD poses on top of 2D semantic back-
+bones, with Mask2CAD popularizing rendering-view-based
+CAD retrieval. Like Mask2CAD, we use pose regression
+and rendering-view-based retrieval, but with a feed-forward
+3D geometry backbone and a depth-normalized regression
+space. ROCA [21] instead predicts dense 2D-3D corre-
+spondences from a single-image dense geometry encoder
+and solves a per-object Procrustes alignment. SPARC [38]
+extends ROCA with iterative sparse-correspondence render-
+and-compare refinement. Similar to these methods, we rely
+on dense geometry prediction, but for regression instead
+of test-time optimization. DiffCAD [19] recasts ROCA’s
+optimization-based alignment as a generative problem,
+training diffusion models on synthetic data for zero-shot
+use and multiple alignment hypotheses. ZeroCAD [2] and
+SUFLECA [15] target zero-shot alignment with test-time
+optimization, while SUFLECA substantially scales up
+pre-training.
+Our method shows zero-shot capabilities
+without being pre-trained on large-scale or synthetic CAD
+alignment data and can produce multiple hypotheses without
+a probabilistic approach.
+Joint CAD and Room Structure Estimation. SceneCAD [5]
+jointly estimates CAD objects and room layout in RGB-D
+scans, modeling their relations with a graph neural network.
+Rozumnyi et al. [58] use a transformer to estimate generic
+3D room structures from videos while learning only from
+2D annotations. Analysis-by-synthesis approaches jointly
+optimize CADs and layout from a single image [26, 30].
+Like these works, we address CADs and layout structures
+together, but with a direct, feed-forward approach from a sin-
+gle RGB image. Piecewise-planar methods [45, 46, 59, 60]
+predict sets of pixel-aligned 3D planes, inspiring our planar
+layout prediction.
+2
+
+
+Feed-Forward Geometry Estimation. Recent geometry
+models predict dense 3D structure from images, from relative
+point maps [41, 64, 66] to metric reconstruction [33]. Ex-
+isting CAD alignment methods use predicted geometry for
+registration or iterative fitting [15, 19, 21, 38], whereas we
+use shared geometric features and object-normalized point
+maps for direct pose regression and bounded room-plane
+prediction.
+Single-Image Object Pose Estimation. CAD alignment
+links object pose estimation and CAD retrieval.
+We
+therefore draw on two complementary lines of work: CAD-
+free estimation, which relies on category and geometric
+priors, and CAD-referenced estimation, which exploits
+explicit shape references.
+Among CAD-free methods,
+classical top-down works use camera-normalized pose
+regression [6] or category-level-correspondence-based
+optimization [34, 63]. Modern methods leverage object-
+crop-level architectures based on semantic, keypoint, and
+geometry features [11, 42, 44] or on geometry transform-
+ers [43]. Our method combines a classical top-down design
+with a modern geometry-transformer-based design. CAD-
+referenced methods constrain pose with an explicit object
+model, using render-and-compare optimization [37, 67],
+neural object representations [68], or generative models [23].
+Several methods condition on matching reference object
+views instead of full object models [12, 22, 40, 47]. Our
+method incorporates a shape-referenced head that can handle
+potentially mismatched retrievals.
+Single-Image 3D Scene Reconstruction. Single-image
+reconstruction methods predict object meshes [20], jointly
+recover objects and room layout orientation [52], or recon-
+struct volumetric semantic scenes [13]. Recent approaches
+generate scenes from a single image object by object [10]
+or jointly for multiple objects [27]. These methods predict
+new geometry; CADRoom3D instead retrieves and aligns
+existing CAD assets alongside room structure, preserving
+asset identity and associated annotations.
+3. Method
+3.1. Overview
+Given an RGB image I, optional intrinsics K, and a CAD
+database S, CADRoom3D predicts a CAD model Si ∈S
+and a metric 9-DoF pose Pi = (ti, qi, si) for each object. A
+canonical CAD point x is mapped to camera coordinates as
+xcam = R(qi) diag(si)x + ti,
+where ti ∈R3 is translation, qi is a unit quaternion, and
+si ∈R3
+>0 contains anisotropic scale factors. The model also
+predicts visible room structure as a set of bounded 3D planes.
+As shown in Fig. 2, MapAnything [33] encodes the image
+once into scene features and a metric point map (Sec. 3.2).
+Each object reads a token sequence from these maps, to-
+gether with its points in a normalized frame (Sec. 3.3). Two
+transformer heads map this sequence to poses, the first also
+outputting a retrieval embedding and the second additionally
+conditioned on the retrieved CAD model (Sec. 3.4). In
+parallel, a set prediction head decodes bounded planes
+from the same features (Sec. 3.5).
+All components are
+feed-forward and trained in two stages, first for the objects
+and then for the planes.
+3.2. Image Encoding
+Segmentation. At inference, a YOLOE [62] model fine-
+tuned on our CAD categories provides object masks mi and
+boxes bi. YOLOE is used only at inference time; we train
+with ground-truth masks and randomly jittered boxes, so our
+model does not depend on a particular segmenter.
+Scene Encoding. MapAnything combines a DINOv2 en-
+coder [53], a transformer that shares information across
+tokens, and a DPT head [56]. We take its encoder features
+Fdino, the features Fgeo after the information-sharing trans-
+former, its global scale token fglob, and its metric point map
+D in camera coordinates. The token map F = [Fdino; Fgeo]
+is the shared scene representation read by both the objects
+and the planes.
+Intrinsics. We withhold K for half of the training images,
+so that CADRoom3D works with and without calibra-
+tion.
+When K is given, we rescale the point map as
+D ←(fK/ ˆf) D, where fK is the given and ˆf the predicted
+focal length.
+Fine-Tuning the Backbone. We fine-tune MapAnything,
+except its DINOv2 encoder, with its own depth loss LMA.
+The object losses also reach Fgeo and fglob, while D enters
+the object heads under a stop-gradient.
+3.3. Object Encoding
+For object i, we read an 8 × 8 feature grid F roi
+i
+=
+RoIAlign(F, bi) [24]. We normalize the points Pi ⊂D
+inside mi as ˆp = (p −ci)/γi, with centroid ci and ro-
+bust radius γi = Qn
+ {∥p −ci∥}p∈Pi
+
+, where Qn is the
+n-quantile. Normalization centers the predicted points and
+sets their n-quantile radius to one. Each grid cell k becomes
+a token xi,k = Embed(F roi
+i,k, ˆpi,k, ai,k, γi) + ek, where ˆpi,k
+is the pooled normalized geometry, ai,k the mask coverage,
+Embed a sum of per-input MLPs and ek a learned position
+embedding. The object sequence appends embeddings of
+fglob and of the normalized intrinsics κ (which include a flag
+for whether K was given), followed by four learned readout
+tokens,
+Ti =
+
+xi,1:64, ϕg(fglob), ϕK(κ), rt, rq, rs, rz
+
+.
+(1)
+3.4. Retrieval and Pose with Complementary Heads
+CAD-Free Head. A 6-layer transformer encoder processes
+Ti, and its outputs at the readout positions give ht
+i, hq
+i , hs
+i
+3
+
+
+Input
+Backbone
+Objects
+Structures
+Output
+Image
+CAD Database
+YOLOE
+Segmentation
+DINOv2 + MapAnything
+Features
+Depth
+RoI-Align
+Head 1
+Pose 1
+Retrieval
+Features
+Top-1
+MV CAD Feat.
+Head 2
+Pose 2
+Planes
+Plane Set
+Prediction
+Reconstruction
+Figure 2. Method Overview. CADRoom3D encodes the image once with DINOv2 and MapAnything [33, 53], which gives metric depth and
+scene features. For each segmented object, it reads out region features with RoIAlign [24]. Head 1 maps them to a 9-DoF pose ⟨t, q, s⟩and a
+retrieval embedding, which selects a CAD model from the scene database. Head 2 takes the features of the retrieved CAD model and predicts
+an additional, retrieval-augmented pose. In parallel, a plane set transformer decodes the walls and floors from the same scene features.
+and hz
+i . Since this head never sees a CAD model, we call it
+the CAD-free head. It regresses the pose in the normalized
+frame, ˆti = MLPt(ht
+i) and ˆsi = exp(MLPs(hs
+i)), and
+maps it back to metric space as ti = γiˆti + ci and si = γiˆsi.
+The rotation qi is the output of MLPq(hq
+i ) normalized to
+unit length. We supervise the pose with
+Lpose = ∥ˆti −ˆt∗
+i ∥1 + ∥qi −q∗
+i ∥1 + ∥log ˆsi −log ˆs∗
+i ∥1, (2)
+where, for a symmetric object, q∗
+i is the equivalent ground-
+truth rotation closest to the prediction. We explicitly enforce
+consistent quaternion signs, q∗
+i ←sign
+ q⊤
+i q∗
+i
+
+q∗
+i . Unlike
+correspondence-based CAD alignment [21, 38], we directly
+regress pose without geometric registration. Unlike previous
+regression approaches [16, 36, 49], we express translation
+and extent targets in an object-normalized frame.
+Retrieval. The CAD-free head also predicts a unit embed-
+ding zi ∝MLPz(hz
+i ). Each CAD model S is described
+by gS ∝P
+v E(Rv(S)), the normalized sum of frozen
+DINOv2 features E of V = 4 rendered views Rv(S). We
+train with Lret = 1 −⟨zi, gS∗
+i ⟩for the ground-truth CAD
+S∗
+i , and retrieve Si = arg maxS∈Ci⟨zi, gS⟩among the
+candidates Ci. Here, Ci denotes the candidate CAD pool
+supplied for object i; in our ScanNet evaluation, candidates
+come from the scene-specific CAD pool.
+Correctness Score. Each pose head also predicts the prob-
+ability ρi that its pose meets the thresholds 20◦, 20 cm, and
+20% [3], trained with a binary cross-entropy Lcorr.
+CAD-Conditioned Head. To exploit the shape of a re-
+trieved CAD, a second head with the same architecture and
+separate weights reads T aug
+i
+(S) = [Ti, c1(S), . . . , cV (S)],
+with view tokens cv(S) = Wc E(Rv(S)) + uv from a
+linear projection Wc and view embeddings uv. To accom-
+modate imperfect retrieval, we train this head with either
+the annotated CAD or a randomly sampled CAD, while
+retaining the annotated object’s pose as the target. The
+head predicts a second pose and correctness score with
+the same losses, and a probability smatch
+i
+(S) that S is the
+correct CAD and not a random CAD, trained with Lmatch.
+At inference, learned correctness scores select between the
+CAD-free and CAD-conditioned predictions.
+Formally,
+we keep the pose of the more confident head, Pi = P h∗
+i
+with h∗= arg maxh∈{free,aug} ρh
+i . Conditioning on multiple
+candidate CADs provides additional pose hypotheses.
+Additional Retrieval Hypothesis. The augmented head
+also enables a geometric retrieval. We place each candidate
+S ∈Ci with the pose predicted for it and measure the
+one-sided Chamfer distance from the back-projected depth
+points Di of the segment to its surface Yi(S),
+Scd
+i = arg min
+S∈Ci
+1
+|Di|
+X
+x∈Di
+min
+y∈Yi(S)∥x −y∥2.
+(3)
+The match probability then picks ˆSi = arg maxS smatch
+i
+(S)
+over S ∈{Si, Scd
+i }, with no threshold and no extra training.
+Object Loss. Summing over both heads h, Lobj
+=
+P
+h(Lh
+pose + λcorr Lh
+corr) + Lret + Laux, where Laux com-
+bines Lmatch, a CAD category classification, and a regression
+of the depth scale error from fglob.
+3.5. Room Structure Prediction
+Plane Representation. Each structural element is a
+bounded plane Π = (n, d, o, a, w) with unit normal n,
+offset d > 0, rectangle center o on the plane (n⊤o = d),
+first in-plane axis a ⊥n that encodes the orientation of the
+bounded plane, and rectangle extents w ∈R2 that encode
+the plane bounds. Hence, a and w turn an otherwise infinite
+plane into an oriented rectangle. Each plane also has a class,
+wall or floor, and a visibility mask in the image.
+Plane Decoder. Following DETR [7], a 4-layer transformer
+decoder refines Q = 7 learned queries against a memory
+M = Linear(F) + PE + ϕn(N) with one token per cell
+of the shared token map F. Here PE is a 2D sine position
+embedding and N is a per-pixel normal map computed
+from finite differences of the predicted depth map D under
+a stop-gradient. After every layer, shared heads map each
+query j to class logits (including a no-plane class), mask
+logits on the token grid, and the plane geometry.
+4
+
+
+Like the object geometry, the plane geometry is
+scale-free:
+with the median predicted depth dref, we
+set dj = eβjdref and wj = eηjdref, and place the cen-
+ter oj = dj ω(uj)/(n⊤
+j ω(uj)) on the camera ray ω(uj)
+through a predicted pixel uj, so it lies on the plane by
+construction. We clamp near-zero ray-normal dot products
+and flip the normals of ones with negative dot products.
+Plane Objective. We match predictions to ground-truth
+planes with the Hungarian algorithm [35], using a cost that
+combines class probability, plane parameters, rectangle
+corners, and masks. The plane loss Lplane applies a classifica-
+tion loss to all queries as well as geometric and mask losses
+to the matched pairs, after every decoder layer. We obtain
+per-image ground truth from the SceneCAD layouts [5] by
+clipping each layout polygon to the camera frustum and
+keeping the polygons visible in the image according to the
+ground-truth sensor depths.
+Training Stages. Since objects and planes converge at
+different speeds, we train in two stages. The first stage
+fine-tunes MapAnything and trains the object heads with
+L1 = Lobj + λMA LMA. The second stage freezes both
+and trains only the plane decoder with L2 = Lplane on the
+images with a layout annotation. The plane decoder thus
+reuses the features learned for the objects and leaves the
+object predictions unchanged.
+4. Experiments
+4.1. Implementation Details
+We implement CADRoom3D in PyTorch [54], starting from
+the released MapAnything-Apache weights with randomly
+initialized heads. The first stage runs for 100k iterations on
+ScanNet [14] and ScanNet++ [70] with SCANnotate anno-
+tations [1, 57], drawing 60% of the batches from ScanNet
+and 40% from ScanNet++. Each batch has 16 images with
+up to 8 objects per image, subsampled if there are more.
+We use AdamW [48] with cosine decay and learning rates
+of 2 × 10−4 for the heads and 2 × 10−5 for MapAnything;
+training takes about 75 hours on a single NVIDIA RTX
+3090 Ti. The plane stage then runs for 20k iterations on the
+ScanNet images with a SceneCAD layout, with 16 images
+per batch and a learning rate of 2 × 10−4. We use n = 0.98
+for the depth quantile normalization, and λcorr = 0.2. In
+plane prediction geometry normalization, we clamp log
+extents to [−6, 6] and ray-normal cosine minimum to 0.05.
+4.2. Data and Evaluation
+Data. We evaluate on the ScanNet25k [14] validation
+images, with the per-image CAD annotations of SCAN-
+notate [1], and report results on ROCA’s [21] nine object
+classes. Following DiffCAD [19], we keep objects whose
+box center lies in the image and whose visible footprint is
+at least 10%. For room structure, we use the SceneCAD
+layouts [5] of the same images. None of the validation
+scenes is used for training, either by our model or by
+MapAnything [33]. We use the same objects for the com-
+parison with object pose estimators.
+In room structure
+estimation, we evaluate on the ScanNet validation subset
+from PlaneRecTR++ [60].
+To evaluate zero-shot CAD
+alignment, we build a 9-DoF version of the Pix3D S1
+split [20, 61] using a depth estimator that neither of the
+zero-shot methods uses [65]. We also evaluate zero-shot
+on SCRREAM data [32] by registering canonical spaces
+and poses for scanned objects to images. SCRREAM has
+a textured shape database, so we use zero-shot OSCAR [55]
+retrievals for all evaluated methods.
+CAD Alignment Metrics. We use a per-image variant of
+the Scan2CAD protocol [3]. Each method retrieves CAD
+models from the scene’s CAD pool, using each CAD at most
+as often as it occurs in the scene. A prediction matches a
+ground-truth object when its CAD belongs to the object’s
+category and its rotation, translation, and scale errors are
+below 20◦, 20 cm, and 20%. In the zero-shot Pix3D [61] and
+SCRREAM [32] cases, due to the camera’s metric ambiguity
+and the relative simplicity of the viewpoints, we use 10◦
+thresholds for translation direction, rotation, and scale
+aspect ratio. Alignment accuracy is the fraction of matched
+objects, and retrieval-aware alignment accuracy additionally
+requires the retrieved CAD to be the annotated one.
+Pose Estimation Metrics. To compare with object pose es-
+timators, we evaluate each object’s pose on its ground-truth
+segment, without detection or retrieval. Pose accuracy is
+the fraction of objects whose pose passes the thresholds of
+our alignment metric. In the 9-DoF setting, every method
+predicts the full pose. In the 6-DoF setting, methods addi-
+tionally receive the ground-truth depth and scale, matching
+the input of CAD-aware pose estimators such as WAPR [67].
+Room Structure Metrics. A predicted plane matches a
+ground-truth plane of the same class when its normal error
+is at most 20◦, its offset error is at most 20 cm, and the two
+bounded rectangles have IoU ≥0.25. We report the average
+precision (AP) over walls and floors under two versions of
+the extent test. APfull compares against the full SceneCAD
+planes, which extend behind the objects of the room.
+APfrustum clips both planes to the camera frustum, the ground-
+truth plane to the range of the sensor depth, and the predicted
+plane to the range of its own predicted depth. APloc drops
+the extent test and checks only the normal and the offset.
+4.3. CAD Alignment
+Baselines. We compare against ROCA [21], SPARC [38],
+DiffCAD [19], and SUFLECA [15]. All except SUFLECA
+are trained on SCANnotate [1, 57], and SUFLECA is
+evaluated in its released zero-shot setup. DiffCAD is a prob-
+abilistic diffusion model, so we report its single-prediction
+5
+
+
+Table 1. CAD Alignment on ScanNet. Alignment and retrieval-aware alignment accuracy (%) on the ScanNet validation images with
+SCANnotate annotations, for the nine object classes of ROCA [21]. All methods retrieve from the same scene CAD pools and use the
+ground-truth intrinsics. DiffCAD is a probabilistic method, so we compare it to CADRoom3D at the same number of pose hypotheses
+(#Hyp.), where an object counts as correct if any hypothesis passes. The best result of each block is in bold, and the second best of each
+single-hypothesis block is underlined.
+Method
+#Hyp. bathtub
+bed
+bin
+bookshelf cabinet chair display sofa table class avg. inst. avg.
+Alignment
+Accuracy
+ROCA [21]
+1
+27.1
+12.7 16.9
+11.3
+21.3
+49.6
+14.3
+22.2
+18.7
+21.6
+27.0
+SPARC [38]
+1
+49.0
+24.4 16.9
+17.9
+19.8
+65.4
+16.5
+29.7
+21.1
+29.0
+34.4
+SUFLECA [15]
+1
+40.6
+22.5 21.5
+9.3
+19.6
+49.8
+14.3
+28.9
+15.6
+24.7
+27.4
+CADRoom3D (Ours)
+1
+69.8
+32.4 35.4
+31.0
+45.7
+71.2
+29.7
+50.2
+37.7
+44.8
+48.9
+DiffCAD [19]
+8
+39.6
+17.4 21.5
+15.8
+19.4
+62.2
+18.7
+48.5
+16.0
+28.8
+32.7
+CADRoom3D (Ours)
+8
+69.8
+36.6 35.4
+33.4
+48.1
+73.4
+31.9
+51.9
+41.0
+46.8
+51.4
+Retrieval-Aware
+Accuracy
+ROCA [21]
+1
+11.5
+8.5
+6.2
+6.3
+12.5
+29.3
+6.6
+19.2
+9.6
+12.2
+15.7
+SPARC [38]
+1
+37.5
+16.9 15.4
+14.0
+13.6
+43.7
+6.6
+27.2
+14.3
+21.0
+24.0
+SUFLECA [15]
+1
+39.6
+16.9 15.4
+8.4
+16.2
+39.6
+8.8
+22.6
+12.1
+20.0
+21.9
+CADRoom3D (Ours)
+1
+67.7
+23.5 27.7
+20.6
+34.9
+54.6
+17.6
+44.8
+27.4
+35.4
+37.4
+DiffCAD [19]
+8
+37.5
+10.8 12.3
+9.3
+10.8
+40.7
+13.2
+42.7
+10.3
+20.8
+22.0
+CADRoom3D (Ours)
+8
+69.8
+34.7 30.8
+26.6
+40.3
+64.6
+25.3
+49.0
+36.5
+42.0
+45.3
+Input
+ROCA
+SPARC
+SUFLECA
+DiffCAD
+Ours
+Ground Truth
+Figure 3. Qualitative Comparison on ScanNet. Each row shows one input image, the CAD models placed by ROCA, SPARC, SUFLECA,
+DiffCAD, and CADRoom3D, and the ground truth. Colors encode the object category.
+and best-of-eight accuracy separately, and compare the
+latter against CADRoom3D with eight hypotheses from its
+CAD-conditioned head.
+Results. As shown in Tab. 1, CADRoom3D substantially
+improves over all single-hypothesis alignment baselines.
+Over the strongest one, SPARC, it raises the category-
+average alignment accuracy from 29.0% to 44.8% and the
+retrieval-aware alignment accuracy from 21.0% to 35.4%.
+With eight hypotheses, it also improves over DiffCAD,
+from 28.8% to 46.8% in alignment and from 20.8% to
+42.0% in retrieval-aware alignment accuracy. Our additional
+pose and geometric retrieval hypotheses (Sec. 3.4) increase
+best-of-eight retrieval-aware accuracy from 35.4% to 42.0%.
+Fig. 3 shows that CADRoom3D is more robust than the
+baselines on difficult images. It aligns partially occluded
+objects and objects in cluttered scenes, where the baselines
+6
+
+
+Table 2. Zero-Shot CAD Alignment on Pix3D and SCRREAM.
+Category-average alignment (Align.) and retrieval-aware alignment
+(Retr.) accuracy (%), computed with the dataset-specific metrics
+in Sec. 4.2. SUFLECA includes Pix3D in its training mixture, so
+it is not evaluated on Pix3D (–). The best result is bold, the second
+best is underlined.
+Pix3D
+SCRREAM
+Method
+Align.
+Retr.
+Align.
+Retr.
+SPARC [38]
+13.2
+2.4
+32.0
+26.9
+DiffCAD [19]
+28.1
+11.6
+20.7
+18.6
+SUFLECA [15]
+–
+–
+41.2
+35.8
+CADRoom3D (Ours)
+54.3
+25.0
+68.0
+59.6
+Input
+SUFLECA
+Ours
+Ground Truth
+Figure 4. Zero-Shot CAD Alignment on SCRREAM. Qualitative
+comparison of CADRoom3D with the second-best method
+SUFLECA. Images are histogram-equalized for better visibility.
+often place the CAD model with a wrong orientation or
+extent. It also stays accurate under poor lighting and motion
+blur, as in the first row, where all baselines misalign the
+table or chairs.
+Zero-Shot CAD Alignment. Tab. 2 shows our method’s
+zero-shot generalization to the 9-DoF Pix3D [61] and SCR-
+REAM [32]. Fig. 4 shows our method’s rotational robustness
+in challenging SCRREAM scenes involving unusual lighting,
+occlusion, and human mannequin placements. Despite being
+trained only on the ScanNet series [14, 70] for CAD align-
+ment, our method still outperforms DiffCAD and SUFLECA,
+which leverage additional alignment pre-training.
+Comparison with Object Pose Estimation. We compare
+CADRoom3D with object pose estimators using the pose
+accuracy of Sec. 4.2. For 9-DoF pose estimation, we retrain
+the heads of OPT-Pose [43] on our top-down architecture
+and compare OPT-Pose with our CAD-free head.
+For
+CAD-conditioned pose estimation, we compare our retrieval-
+Table 3. Comparison with Object Pose Estimation on ScanNet.
+Pose accuracy (%) with ground-truth segments. (a) CAD-free
+9-DoF: the heads of OPT-Pose are retrained on our top-down
+architecture.
+(b) CAD-based 6-DoF: both methods use the
+ground-truth depth and scale, and WAPR runs zero-shot.
+(a) CAD-Free 9-DoF.
+Method
+Pose acc.
+OPT-Pose [43]
+35.7
+Head 1 (Ours)
+44.4
+(b) CAD-Based 6-DoF.
+Method
+Pose acc.
+WAPR [67]
+45.6
+Head 2 (Ours)
+60.4
+Input
+Overlay
+Geometry
+Figure 5. Results on ScanNet. Input, overlay of the predicted
+CAD models and room structure, and the geometry from a
+zoomed-out view. Our method shows promising CAD alignment
+and structure estimation in diverse, occluded, and crowded scenes
+with varying room semantics and lighting.
+augmented head with WAPR [67]. WAPR runs zero-shot
+and refines the pose of a known object against renders of
+its mesh. As shown in Tab. 3, our simple and robust design
+outperforms state-of-the-art object pose estimators in the
+furniture domain.
+Inference Time. On an RTX 3090 Ti, an image with 8 ob-
+jects takes 63 ms excluding segmentation and preprocessing:
+45 ms for the backbone, 8 ms for the plane head, and 10 ms
+for the object heads. YOLOE segmentation adds 23 ms, for
+7
+
+
+Table 4. Timing Comparison on an RTX 3090 Ti.
+Method
+Hyp.
+1-Obj.
+8-Obj.
+16-Obj.
+SPARC [38]
+1
+53 ms
+267 ms
+508 ms
+SUFLECA [15]
+1
+195 ms
+2,500 ms
+4,800 ms
+CADRoom3D (Ours) 1
+59 ms
+63 ms
+69 ms
+DiffCAD [19]
+8
+43,000 ms 285,000 ms 443,000 ms
+CADRoom3D (Ours) 8
+60 ms
+75 ms
+91 ms
+Table 5. Room Structure Estimation on ScanNet. Wall and floor
+AP on PlaneRecTR++ [60] validation scenes. APfull: full planes;
+APfrustum: frustum-clipped planes; APloc: normal and offset only.
+Method
+APfull
+APfrustum
+APloc
+PlaneRCNN [46]
+40.1
+46.6
+53.2
+PlaneRecTR++ [60]
+37.4
+44.9
+52.7
+Plane fitting
+42.5
+50.5
+57.2
+CADRoom3D (Ours)
+68.5
+69.6
+70.8
+Input
+Overlay
+Geometry
+Figure 6. Results on Images in the Wild. Input, overlay of
+predicted CAD models and structure, and the same geometry from
+a second view. The images were taken with smartphones (ours or
+from [21]), and their intrinsics are unknown.
+a total of 86 ms. Tab. 4 shows that our method is faster than
+the baselines except in the single-object case, scales better
+with more objects, and produces multiple hypotheses 3,800
+times faster than DiffCAD in an 8-object scene.
+4.4. Room Structure Estimation
+Baselines. In Tab. 5, we compare against the state-of-the-art
+single-image plane reconstruction methods PlaneRCNN [46]
+and PlaneRecTR++ [60], and a simple RANSAC [18] plane
+fitting baseline on our predicted depth. For each baseline,
+Table 6. Ablation Studies. Category-average alignment (Align.)
+and retrieval-aware (Retr.) accuracy for (a) retrieval strategy and
+(b) backbone fine-tuning; (c) CAD alignment and plane APfull with
+1 vs. 2 views.
+(a) Retrieval.
+Retr. St. Retr.
+Embed.
+34.0
+Chmf.
+33.1
+Both
+35.4
+(b) Backbone FT.
+Bkb.
+Align. Retr.
+[38]
+29.0
+21.0
+Froz.
+41.6
+32.0
+FT
+44.8
+35.4
+(c) 2-View Inference.
+CAD
+Plane
+Views Align. APfull
+1
+44.8
+68.5
+2
+45.9
+71.0
+we select wall and floor planes using OneFormer [31] and
+bound each plane by the range of its predicted depth. We
+test both our predicted depth and the original depths used
+by the baselines, and report the better results.
+Results. As shown in Tab. 5, CADRoom3D reaches an
+APfull of 68.5, against 42.5 for the best baseline, plane fitting.
+Under APfrustum, which scores only the visible part of each
+plane, the gap remains large, from 50.5 to 69.6. For plane po-
+sitioning, CADRoom3D improves APloc from 57.2 to 70.8.
+4.5. Further Results
+Additional Qualitative Results. Fig. 5 shows further re-
+sults on ScanNet, and Fig. 6 applies CADRoom3D to in-the-
+wild images taken outside the evaluation datasets. Although
+these images differ from ScanNet in camera and lighting, our
+method recovers plausible CAD models and room structure.
+Ablation Studies. Tabs. 6a to 6c show the effect of the
+retrieval strategy, of backbone fine-tuning, and of using
+an additional input view, respectively. A frozen backbone
+already achieves 41.6% alignment and 32.0% retrieval-aware
+accuracy; fine-tuning raises these to 44.8% and 35.4%. The
+fine-tuned MapAnything backbone retains its 2-view ability,
+which improves performance with an additional input view.
+Limitations. As with existing CAD alignment methods,
+shape fidelity depends on the asset library; we do not deform
+retrieved models [29]. Single-view ambiguity and errors in
+predicted geometry or segmentation can affect alignment.
+Evaluation uses scene-specific CAD pools, and object-layout
+consistency is not explicitly enforced.
+5. Conclusion
+We introduce CADRoom3D, a feed-forward method that
+retrieves and aligns furniture CAD models and estimates
+room structure from a single RGB image. Shared geometric
+features support object-normalized regression, while com-
+plementary CAD-free and CAD-conditioned heads provide
+inexpensive alignment hypotheses. CADRoom3D improves
+CAD alignment and room structure estimation on ScanNet,
+generalizes zero-shot to Pix3D and SCRREAM for CAD
+alignment, and runs at interactive speed. These results pave
+the way toward asset-based scene understanding: turning
+images into structured environments that machines can
+reason about, interact with, and reuse.
+8
+
+
+References
+[1] Stefan Ainetter, Sinisa Stekovic, Friedrich Fraundorfer, and
+Vincent Lepetit. Automatically annotating indoor images
+with CAD models via RGB-D scans. In Proceedings of the
+IEEE/CVF Winter Conference on Applications of Computer
+Vision (WACV), 2023. 5
+[2] Pattaramanee Arsomngern, Sasikarn Khwanmuang, Matthias
+Nießner, and Supasorn Suwajanakorn. Zero-shot inexact
+CAD model alignment from a single image. In Proceedings
+of the IEEE/CVF International Conference on Computer
+Vision (ICCV), 2025. 2
+[3] Armen Avetisyan, Manuel Dahnert, Angela Dai, Manolis
+Savva, Angel X. Chang, and Matthias Nießner. Scan2CAD:
+Learning CAD model alignment in RGB-D scans.
+In
+Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), 2019. 2, 4, 5
+[4] Armen Avetisyan, Angela Dai, and Matthias Nießner.
+End-to-end CAD model retrieval and 9-DoF alignment in
+3D scans. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision (ICCV), 2019.
+[5] Armen Avetisyan, Tatiana Khanova, Christopher Choy, Den-
+ver Dash, Angela Dai, and Matthias Nießner. SceneCAD:
+Predicting object alignments and layouts in RGB-D scans. In
+European Conference on Computer Vision (ECCV), 2020. 2, 5
+[6] Garrick Brazil, Abhinav Kumar, Julian Straub, Nikhila Ravi,
+Justin Johnson, and Georgia Gkioxari. Omni3D: A large
+benchmark and model for 3D object detection in the wild.
+In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), 2023. 3
+[7] Nicolas Carion,
+Francisco Massa,
+Gabriel Synnaeve,
+Nicolas Usunier, Alexander Kirillov, and Sergey Zagoruyko.
+End-to-end object detection with transformers. In European
+Conference on Computer Vision (ECCV), 2020. 4
+[8] Nicolas Carion, Laura Gustafson, Yuan-Ting Hu, Shoubhik
+Debnath, Ronghang Hu, Didac Suris, Chaitanya Ryali,
+Kalyan Vasudev Alwala, Haitham Khedr, Andrew Huang, Jie
+Lei, Tengyu Ma, Baishan Guo, Arpit Kalla, Markus Marks,
+Joseph Greer, et al. SAM 3: Segment anything with concepts.
+In International Conference on Learning Representations
+(ICLR), 2026. 12
+[9] Angel X. Chang, Thomas Funkhouser, Leonidas Guibas,
+Pat Hanrahan, Qixing Huang, Zimo Li, Silvio Savarese,
+Manolis Savva, Shuran Song, Hao Su, Jianxiong Xiao, Li
+Yi, and Fisher Yu. ShapeNet: An information-rich 3D model
+repository. arXiv preprint arXiv:1512.03012, 2015. 1
+[10] Xingyu Chen, Fu-Jen Chu, Pierre Gleize, Kevin J. Liang,
+Alexander Sax, Hao Tang, Weiyao Wang, Michelle Guo,
+Thibaut Hardin, Xiang Li, Aohan Lin, Jia-Wei Liu, Ziqi Ma,
+Anushka Sagar, Bowen Song, Xiaodong Wang, Jianing Yang,
+Bowen Zhang, Piotr Doll´ar, Georgia Gkioxari, Matt Feiszli,
+and Jitendra Malik.
+SAM 3D: 3Dfy anything in images.
+In Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), pages 7220–7232,
+2026. 1, 3
+[11] Yamei Chen, Yan Di, Guangyao Zhai, Fabian Manhardt,
+Chenyangguang Zhang, Ruida Zhang, Federico Tombari,
+Nassir Navab, and Benjamin Busam. SecondPose: SE(3)-
+consistent dual-stream feature fusion for category-level pose
+estimation. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages
+9959–9969, 2024. 3
+[12] Jaime Corsetti, Davide Boscaini, Changjae Oh, Andrea
+Cavallaro, and Fabio Poiesi. Open-vocabulary object 6D pose
+estimation. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages
+18071–18080, 2024. 3
+[13] Manuel Dahnert, Ji Hou, Matthias Nießner, and Angela Dai.
+Panoptic 3D scene reconstruction from a single RGB image.
+In Advances in Neural Information Processing Systems
+(NeurIPS), 2021. 1, 3
+[14] Angela Dai, Angel X. Chang, Manolis Savva, Maciej Halber,
+Thomas Funkhouser, and Matthias Nießner.
+ScanNet:
+Richly-annotated 3D reconstructions of indoor scenes. In
+Proceedings of the IEEE/CVF Conference on Computer
+Vision and Pattern Recognition (CVPR), 2017. 2, 5, 7
+[15] Saad Ejaz, Miguel Fernandez-Cortizas, Javier Civera, Holger
+Voos, and Jose Luis Sanchez-Lopez. SUFLECA: Scaling up
+feature learning for CAD-to-image alignment. arXiv preprint
+arXiv:2607.15058, 2026. 1, 2, 3, 5, 6, 7, 8
+[16] Francis Engelmann, Konstantinos Rematas, Bastian Leibe,
+and Vittorio Ferrari.
+From points to multi-object 3D
+reconstruction. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), 2021.
+1, 2, 4
+[17] Clemens Eppner, Arsalan Mousavian, and Dieter Fox.
+ACRONYM: A large-scale grasp dataset based on simula-
+tion. In IEEE International Conference on Robotics and
+Automation (ICRA), 2021. 1
+[18] Martin A. Fischler and Robert C. Bolles. Random sample
+consensus: A paradigm for model fitting with applications to
+image analysis and automated cartography. Communications
+of the ACM, 24(6):381–395, 1981. 8
+[19] Daoyi Gao, D´avid Rozenberszki, Stefan Leutenegger, and
+Angela Dai. DiffCAD: Weakly-supervised probabilistic CAD
+model retrieval and alignment from an RGB image. ACM
+Transactions on Graphics (TOG), 43(4):1–15, 2024. 1, 2, 3,
+5, 6, 7, 8, 12
+[20] Georgia Gkioxari, Jitendra Malik, and Justin Johnson. Mesh
+R-CNN.
+In Proceedings of the IEEE/CVF International
+Conference on Computer Vision (ICCV), 2019. 1, 3, 5
+[21] Can G¨umeli, Angela Dai, and Matthias Nießner. ROCA: Ro-
+bust CAD model retrieval and alignment from a single image.
+In Proceedings of the IEEE/CVF Conference on Computer Vi-
+sion and Pattern Recognition (CVPR), 2022. 1, 2, 3, 4, 5, 6, 8
+[22] Can G¨umeli, Angela Dai, and Matthias Nießner.
+Ob-
+jectMatch:
+Robust registration using canonical object
+correspondences. In Proceedings of the IEEE/CVF Confer-
+ence on Computer Vision and Pattern Recognition (CVPR),
+pages 13082–13091, 2023. 3
+[23] Amir Hamza, Davide Boscaini, Weihang Li, Benjamin
+Busam, and Fabio Poiesi. Generative 6D pose estimation via
+conditional flow matching. In IEEE International Conference
+on Image Processing (ICIP), 2026. 3
+9
+
+
+[24] Kaiming He, Georgia Gkioxari, Piotr Doll´ar, and Ross Gir-
+shick. Mask R-CNN. In Proceedings of the IEEE Interna-
+tional Conference on Computer Vision (ICCV), 2017. 3, 4
+[25] Yicong Hong, Kai Zhang, Jiuxiang Gu, Sai Bi, Yang Zhou,
+Difan Liu, Feng Liu, Kalyan Sunkavalli, Trung Bui, and
+Hao Tan.
+LRM: Large reconstruction model for single
+image to 3D.
+In International Conference on Learning
+Representations (ICLR), 2024. 1
+[26] Siyuan Huang, Siyuan Qi, Yixin Zhu, Yinxue Xiao, Yuanlu
+Xu, and Song-Chun Zhu. Holistic 3D scene parsing and recon-
+struction from a single RGB image. In European Conference
+on Computer Vision (ECCV), pages 194–211, 2018. 1, 2
+[27] Zehuan Huang, Yuan-Chen Guo, Xingqiao An, Yunhan
+Yang, Yangguang Li, Zi-Xin Zou, Ding Liang, Xihui Liu,
+Yan-Pei Cao, and Lu Sheng. MIDI: Multi-instance diffusion
+for single image to 3D scene generation. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 23646–23657, 2025. 1, 3
+[28] Zhening Huang, Xiaoyang Wu, Fangcheng Zhong, Heng-
+shuang Zhao,
+Matthias Nießner,
+and Joan Lasenby.
+LiteReality: Graphics-ready 3D scene reconstruction from
+RGB-D scans. In Advances in Neural Information Processing
+Systems (NeurIPS), 2025. 2
+[29] Vladislav Ishimtsev, Alexey Bokhovkin, Alexey Artemov,
+Savva Ignatyev, Matthias Nießner, Denis Zorin, and Evgeny
+Burnaev. CAD-Deform: Deformable fitting of CAD models
+to 3D scans. In European Conference on Computer Vision
+(ECCV), pages 599–628. Springer, 2020. 8
+[30] Hamid Izadinia, Qi Shan, and Steven M. Seitz. Im2CAD. In
+Proceedings of the IEEE Conference on Computer Vision and
+Pattern Recognition (CVPR), pages 2422–2431, 2017. 1, 2
+[31] Jitesh Jain, Jiachen Li, Mang Tik Chiu, Ali Hassani, Nikita
+Orlov, and Humphrey Shi. OneFormer: One transformer
+to rule universal image segmentation.
+In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 2989–2998, 2023. 8
+[32] HyunJun Jung, Weihang Li, Shun-Cheng Wu, William
+Bittner, Nikolas Brasch, Jifei Song, Eduardo P´erez-Pellitero,
+Zhensong Zhang, Arthur Moreau, Nassir Navab, and
+Benjamin Busam. SCRREAM: SCan, Register, REnder And
+Map: A framework for annotating accurate and dense 3D
+indoor scenes with a benchmark. In Advances in Neural
+Information Processing Systems (NeurIPS), 2024. 2, 5, 7
+[33] Nikhil Keetha, Norman M¨uller, Johannes Sch¨onberger,
+Lorenzo Porzi, Yuchen Zhang, Tobias Fischer, Arno
+Knapitsch, Duncan Zauss, Ethan Weber, Nelson Antunes,
+Jonathon
+Luiten,
+Manuel
+Lopez-Antequera,
+Samuel
+Rota Bul`o, Christian Richardt, Deva Ramanan, Sebastian
+Scherer, and Peter Kontschieder. MapAnything: Universal
+feed-forward metric 3D reconstruction.
+In International
+Conference on 3D Vision (3DV), 2026. 2, 3, 4, 5, 12
+[34] Akshay Krishnan, Abhijit Kundu, Kevis-Kokitsi Maninis,
+James Hays, and Matthew Brown. OmniNOCS: A unified
+NOCS dataset and model for 3D lifting of 2D objects. In
+European Conference on Computer Vision (ECCV), 2024. 3
+[35] Harold W. Kuhn. The Hungarian method for the assignment
+problem. Naval Research Logistics Quarterly, 2(1–2):83–97,
+1955. 5
+[36] Weicheng Kuo, Anelia Angelova, Tsung-Yi Lin, and Angela
+Dai. Mask2CAD: 3D shape prediction by learning to segment
+and retrieve. In European Conference on Computer Vision
+(ECCV), 2020. 1, 2, 4
+[37] Yann Labb´e, Lucas Manuelli, Arsalan Mousavian, Stephen
+Tyree, Stan Birchfield, Jonathan Tremblay, Justin Carpentier,
+Mathieu Aubry, Dieter Fox, and Josef Sivic. MegaPose: 6D
+pose estimation of novel objects via render & compare. In
+Conference on Robot Learning (CoRL), pages 715–725, 2023.
+3
+[38] Florian Langer, Gwangbin Bae, Ignas Budvytis, and Roberto
+Cipolla. SPARC: Sparse render-and-compare for CAD model
+alignment in a single RGB image. In British Machine Vision
+Conference (BMVC), 2022. 1, 2, 3, 4, 5, 6, 7, 8, 12
+[39] Florian Langer, Jihong Ju, Georgi Dikov, Gerhard Reitmayr,
+and Mohsen Ghafoorian.
+FastCAD: Real-time CAD
+retrieval and alignment from scans and videos. In European
+Conference on Computer Vision (ECCV), 2024. 2
+[40] Taeyeop Lee, Bowen Wen, Minjun Kang, Gyuree Kang,
+In So Kweon, and Kuk-Jin Yoon. Any6d: Model-free 6d pose
+estimation of novel objects. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 11633–11643, 2025. 3
+[41] Vincent Leroy, Yohann Cabon, and Jerome Revaud. Ground-
+ing image matching in 3D with MASt3R.
+In European
+Conference on Computer Vision (ECCV), 2024. 3
+[42] Weihang Li, Hongli Xu, Junwen Huang, Hyunjun Jung,
+Peter KT Yu, Nassir Navab, and Benjamin Busam. GCE-Pose:
+Global context enhancement for category-level object pose
+estimation. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages
+27154–27165, 2025. 2, 3
+[43] Weihang Li, Lorenzo Garattoni, Fabien Despinoy, Nassir
+Navab, and Benjamin Busam.
+Object pose transformer:
+Unifying unseen object pose estimation.
+In Findings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 436–446, 2026. 2, 3, 7
+[44] Xiao Lin, Wenfei Yang, Yuan Gao, and Tianzhu Zhang.
+Instance-adaptive and geometric-aware keypoint learning for
+category-level 6D object pose estimation. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 21040–21049, 2024. 3
+[45] Chen Liu, Jimei Yang, Duygu Ceylan, Ersin Yumer, and Ya-
+sutaka Furukawa. PlaneNet: Piece-wise planar reconstruction
+from a single RGB image. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), 2018. 2
+[46] Chen Liu, Kihwan Kim, Jinwei Gu, Yasutaka Furukawa,
+and Jan Kautz.
+PlaneRCNN: 3D plane detection and
+reconstruction from a single image. In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2019. 2, 8, 12
+[47] Mengya Liu, Siyuan Li, Ajad Chhatkuli, Prune Truong, Luc
+Van Gool, and Federico Tombari. One2any: One-reference
+6D pose estimation for any object. In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 6457–6467, 2025. 3
+10
+
+
+[48] Ilya Loshchilov and Frank Hutter. Decoupled weight decay
+regularization.
+In International Conference on Learning
+Representations (ICLR), 2019. 5
+[49] Kevis-Kokitsi Maninis, Stefan Popov, Matthias Nießner, and
+Vittorio Ferrari. Vid2CAD: CAD model alignment using
+multi-view constraints from videos. IEEE Transactions on
+Pattern Analysis and Machine Intelligence (TPAMI), 45(1):
+1320–1327, 2023. 2, 4
+[50] Kevis-Kokitsi Maninis, Stefan Popov, Matthias Nießner, and
+Vittorio Ferrari. CAD-Estate: Large-scale CAD model anno-
+tation in RGB videos. In Proceedings of the IEEE/CVF In-
+ternational Conference on Computer Vision (ICCV), 2023. 2
+[51] Fausto Milletari, Nassir Navab, and Seyed-Ahmad Ahmadi.
+V-Net: Fully convolutional neural networks for volumetric
+medical image segmentation. In International Conference
+on 3D Vision (3DV), 2016. 15
+[52] Yinyu Nie, Xiaoguang Han, Shihui Guo, Yujian Zheng,
+Jian Chang, and Jian Jun Zhang. Total3DUnderstanding:
+Joint layout, object pose and mesh reconstruction for indoor
+scenes from a single image. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), 2020. 1, 3
+[53] Maxime Oquab, Timoth´ee Darcet, Th´eo Moutakanni, Huy
+Vo, Marc Szafraniec, Vasil Khalidov, Pierre Fernandez,
+Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby,
+Mahmoud Assran, Nicolas Ballas, Wojciech Galuba, Russell
+Howes, Po-Yao Huang, Shang-Wen Li, Ishan Misra, Michael
+Rabbat, Vasu Sharma, Gabriel Synnaeve, Hu Xu, Herv´e
+Jegou, Julien Mairal, Patrick Labatut, Armand Joulin, and
+Piotr Bojanowski. DINOv2: Learning robust visual features
+without supervision.
+Transactions on Machine Learning
+Research (TMLR), 2024. 3, 4, 14
+[54] Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer,
+James Bradbury, Gregory Chanan, Trevor Killeen, Zeming
+Lin, Natalia Gimelshein, Luca Antiga, et al. Pytorch: An
+imperative style, high-performance deep learning library. Ad-
+vances in neural information processing systems, 32, 2019. 5
+[55] Tessa Pulli, Jean-Baptiste Weibel, Peter H¨onig, Matthias
+Hirschmanner, Markus Vincze, and Andreas Holzinger.
+Oscar: Open-set cad retrieval from a language prompt and
+a single image. arXiv preprint arXiv:2601.07333, 2026. 5
+[56] Ren´e Ranftl, Alexey Bochkovskiy, and Vladlen Koltun.
+Vision transformers for dense prediction. In Proceedings of
+the IEEE/CVF International Conference on Computer Vision
+(ICCV), pages 12179–12188, 2021. 3
+[57] Yuchen Rao, Stefan Ainetter, Sinisa Stekovic, Vincent
+Lepetit, and Friedrich Fraundorfer. Leveraging automatic
+CAD annotations for supervised learning in 3D scene
+understanding. In CVPR Workshop on Synthetic Data for
+Computer Vision (SynData4CV), 2025. 5
+[58] Denys Rozumnyi, Stefan Popov, Kevis-Kokitsi Maninis,
+Matthias Nießner, and Vittorio Ferrari. Estimating generic
+3D room structures from 2D annotations. In Advances in
+Neural Information Processing Systems (NeurIPS), 2023. 2
+[59] Jingjia Shi, Shuaifeng Zhi, and Kai Xu. PlaneRecTR: Unified
+query learning for 3D plane recovery from a single view. In
+Proceedings of the IEEE/CVF International Conference on
+Computer Vision (ICCV), 2023. 2
+[60] Jingjia Shi, Shuaifeng Zhi, and Kai Xu. PlaneRecTR++: Uni-
+fied query learning for joint 3D planar reconstruction and pose
+estimation. IEEE Transactions on Pattern Analysis and Ma-
+chine Intelligence (TPAMI), 48(1):962–981, 2025. 2, 5, 8, 12
+[61] Xingyuan Sun, Jiajun Wu, Xiuming Zhang, Zhoutong Zhang,
+Chengkai Zhang, Tianfan Xue, Joshua B. Tenenbaum, and
+William T. Freeman.
+Pix3D: Dataset and methods for
+single-image 3D shape modeling.
+In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 2974–2983, 2018. 2, 5, 7
+[62] Ao Wang, Lihao Liu, Hui Chen, Zijia Lin, Jungong Han, and
+Guiguang Ding. YOLOE: Real-time seeing anything. In
+Proceedings of the IEEE/CVF International Conference on
+Computer Vision (ICCV), 2025. 3
+[63] He Wang, Srinath Sridhar, Jingwei Huang, Julien Valentin,
+Shuran Song, and Leonidas J. Guibas. Normalized object
+coordinate space for category-level 6D object pose and size
+estimation. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), pages
+2642–2651, 2019. 2, 3
+[64] Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea
+Vedaldi, Christian Rupprecht, and David Novotny. VGGT:
+Visual geometry grounded transformer. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), 2025. 2, 3
+[65] Ruicheng Wang, Sicheng Xu, Cassie Dai, Jianfeng Xiang,
+Yu Deng, Xin Tong, and Jiaolong Yang. MoGe: Unlocking
+accurate monocular geometry estimation for open-domain
+images with optimal training supervision. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 5261–5271, 2025. 5
+[66] Shuzhe Wang, Vincent Leroy, Yohann Cabon, Boris
+Chidlovskii, and Jerome Revaud. DUSt3R: Geometric 3D vi-
+sion made easy. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition (CVPR), 2024. 3
+[67] Yulin Wang, Mengting Hu, Hongli Li, Jianghao Zhou, and
+Chen Luo.
+WAPR: A foundation model for wide-angle
+refinement in unseen object pose estimation. In European
+Conference on Computer Vision (ECCV), 2026. 2, 3, 5, 7
+[68] Bowen Wen, Wei Yang, Jan Kautz, and Stan Birchfield. Foun-
+dationPose: Unified 6D pose estimation and tracking of novel
+objects. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), 2024. 2, 3
+[69] Fanbo Xiang, Yuzhe Qin, Kaichun Mo, Yikuan Xia, Hao
+Zhu, Fangchen Liu, Minghua Liu, Hanxiao Jiang, Yifu Yuan,
+He Wang, Li Yi, Angel X. Chang, Leonidas J. Guibas, and
+Hao Su. SAPIEN: A SimulAted part-based interactive EN-
+vironment. In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), 2020. 1
+[70] Chandan Yeshwanth, Yueh-Cheng Liu, Matthias Nießner,
+and Angela Dai. ScanNet++: A high-fidelity dataset of 3D
+indoor scenes. In Proceedings of the IEEE/CVF International
+Conference on Computer Vision (ICCV), 2023. 5, 7
+11
+
+
+Appendix
+This appendix is organized in two sections. Sec. A presents
+additional results. Sec. B gives the architecture and training
+details that Sec. 3 leaves out.
+A. Additional Results
+Qualitative Comparisons on Pix3D. Fig. 7 compares
+the CAD models placed by CADRoom3D with those of
+the SPARC [38] and DiffCAD [19] baselines on Pix3D.
+Our method is robust to outdoor scenes (image 1), bright
+daylight (image 3), unusual aspect ratios (images 2 and 5),
+and occlusion (image 3).
+Zero-Shot Scene Predictions on SCRREAM. Fig. 8
+shows scene predictions on SCRREAM, a dataset that CAD-
+Room3D was not trained on. Our method handles complex
+multi-object layouts even without training on SCRREAM.
+Qualitative Comparison of Planes. Fig. 9 compares the
+room-structure planes predicted by CADRoom3D with
+those of the baselines [46, 60]. Plane fitting is performed
+on the depth predicted by our MapAnything estimator [33].
+In challenging viewpoints where most of the planes are
+occluded or only partially visible in the image, our method
+produces accurate results, while the baselines fail.
+Multi-Hypothesis Alignments. Fig. 10 shows the multiple
+CAD hypotheses that CADRoom3D predicts for each object.
+Our additional pose predictions and the resulting geometry-
+Input
+SPARC
+DiffCAD
+Ours
+Ground Truth
+Figure 7. Qualitative Comparison on Pix3D. Each row shows
+one input image and the CAD models placed by the compared
+methods and by CADRoom3D. We compare against SPARC and
+DiffCAD baselines.
+Input
+Overlay
+Geometry
+Figure 8. Zero-Shot Scene Predictions on SCRREAM. Each row
+shows one input image and the CAD models and room structure
+predicted by CADRoom3D without any training on SCRREAM.
+Images are histogram-equilized for better visibility.
+based retrieval provide further CAD alignment hypotheses.
+Two-View Predictions. Fig. 11 shows predictions of CAD-
+Room3D from two views of the same room. Having an
+additional view helps resolve CAD retrieval and alignment
+ambiguities by de-occluding objects.
+Effect of Segmentation. Tab. 7 shows how the quality
+of the input instance segments and the category filter in
+retrieval affect CADRoom3D. The category filter determines
+whether the retrieval pool excludes all categories other
+than the one given by the segmenter.
+We compare the
+ground-truth segments with the predictions of YOLOE, the
+segmenter used in our pipeline, and of SAM 3 [8] prompted
+with 13 category prompts1, and keep everything else fixed.
+Moving from ground-truth to fine-tuned YOLOE segments
+lowers the category-average alignment accuracy from 49.9%
+to 44.8% and the retrieval-aware accuracy from 39.5% to
+35.4%. SAM 3 is a further 6.5 points lower in alignment
+and 5.1 points lower in retrieval. These observations show
+that the quality of the segments directly limits the final
+accuracy, although our method retains a notable portion
+of its performance even with zero-shot SAM 3 segments.
+The same ordering holds for the instance average and with
+the category filter off. Zero-shot YOLOE is the weakest
+segmenter, with 29.4% alignment and 22.5% retrieval-aware
+1The 13 prompts are: chair, toilet, table, sofa, bed, trash can, cabinets,
+bathroom vanity, sink, bathtub, bookshelf, monitor, and tv.
+12
+
+
+Input
+Plane fitting
+PlaneRCNN
+PlaneRecTR++
+Ours
+Ground Truth
+Figure 9. Qualitative Comparison of Planes. Each row shows one input image and the room-structure planes (walls, floor, ceiling)
+predicted by plane fitting, PlaneRCNN, PlaneRecTR++, and by CADRoom3D, next to the ground truth. Since baselines do not do object
+predictions, we visualize all methods with the ground-truth CAD alignments.
+Input Image
+Hypothesis 1
+Hypothesis 2
+Ground Truth
+Figure 10. Multi-Hypothesis Alignments. For each object, 2 CAD
+retrieval and alignment hypotheses predicted by CADRoom3D
+are overlaid on the input image.
+accuracy when the category filter is on.
+Turning the category filter off costs 4.0 alignment and
+3.1 retrieval points with ground-truth segments and 1.4 and
+0.9 points with the fine-tuned YOLOE. With the zero-shot
+segmenters, however, category filtering hurts: turning it off
+improves alignment by 0.9 points for zero-shot YOLOE and
+0.2 points for SAM 3, and retrieval by 0.2 and 0.1 points,
+respectively. This is due to misclassified segments, where
+a wrongly predicted segment category removes the correct
+CAD model from the retrieval pool.
+Input
+1 View
+2 Views
+Ground Truth
+View 1
+View 2
+View 1
+View 2
+Figure 11. Two-View Predictions. CADRoom3D predicts CAD
+models of the same room, although fine-tuned only for single
+image. The alignments of chair in the top image and table in the
+bottom image are corrected by an additional view.
+B. Architecture and Training Details
+This section gives the details that Sec. 3 leaves out, using
+the same notation.
+13
+
+
+Table 7. Effect of Segmentation. Alignment and retrieval-aware
+alignment accuracy (%) on ScanNet with ground-truth (GT),
+YOLOE, and SAM 3 segments, with the retrieval category filter
+on or off, as category (cat.) and instance (inst.) averages. Retrieval
+uses the same-decides rule in all rows. The best result of each
+column is in bold, and the best result among the predicted segments
+is underlined. The best result within each segmenter is in italics.
+Alignment
+Retrieval-Aware
+Segments
+cat. flt. cat. avg. inst. avg. cat. avg. inst. avg.
+GT
+on
+49.9
+55.6
+39.5
+42.1
+off
+45.9
+51.6
+36.4
+39.0
+YOLOE fine-tuned
+on
+44.8
+48.9
+35.4
+37.4
+off
+43.4
+47.5
+34.5
+36.3
+YOLOE zero-shot
+on
+29.4
+33.8
+22.5
+24.5
+off
+30.3
+35.5
+22.7
+25.3
+SAM 3 zero-shot
+on
+38.3
+41.4
+30.3
+31.1
+off
+38.5
+41.8
+30.4
+31.4
+B.1. Image Encoding
+MapAnything uses a DINOv2 ViT-G encoder [53] with
+patch size 14. At an input width of 392 pixels, the token map
+F = [Fdino; Fgeo] is a 21 × 28 grid with 2 × 1536 channels.
+During training, we randomly jitter each ground-truth box
+such that the jittered box keeps an IoU between 0.5 and 1
+with the original box.
+B.2. Object Tokens
+One token of F covers 14×14 pixels, so the 8×8 RoIAlign
+grid is coarse for small objects. We therefore sample the
+geometry more densely: Pi holds the points of X on a
+24×24 grid inside bi that fall inside mi, and their centroid is
+ci =
+1
+|Pi|
+X
+p∈Pi
+p.
+(4)
+Pooling the normalized points ˆp and their validity to the
+8 × 8 grid gives ˆpi,k and the mask coverage ai,k. The
+embedding of cell k = 1, . . . , 64 is
+xi,k = MLProi(F roi
+i,k) + MLPgeo(ˆpi,k) + MLPmask(ai,k)
++ Eγ(γi) + ek,
+(5)
+where Eγ embeds the radius by soft binning. The normal-
+ized intrinsics are κ = (fx/W, fy/H, cx/W, cy/H, δK),
+where the flag δK tells whether K was given. Every MLP of
+the object path has the form MLP(x) = W2 GELU(W1x +
+b1)+b2 with 768 hidden units, except the feed-forward MLP
+of the transformer layers. The sequence Ti has 70 tokens,
+and only the 64 cell tokens carry a position embedding.
+B.3. Transformer Layers
+Encoder Layer. The object heads use pre-normalized
+encoder layers of width 768. Denoting by MHSA multi-
+head self-attention with 12 heads and by LN a LayerNorm,
+Hl = TransformerLayer(Hl−1) computes
+˜Hl = Hl−1 + MHSA
+ LN(Hl−1)
+
+,
+Hl = ˜Hl + MLPffn
+ LN( ˜Hl)
+
+,
+(6)
+where MLPffn has 3072 hidden units. We use no dropout.
+The readout tokens are the last four positions of Ti, and the
+head reads them as
+
+ht
+i, hq
+i , hs
+i, hz
+i
+
+= LN(HL)67:70.
+(7)
+Decoder Layer. The plane decoder uses pre-normalized
+decoder layers of width 256 with 8 attention heads. With
+learned query contents Q0 ∈RQ×256 and learned query
+positions P, Ql = DecoderLayer(Ql−1, M) computes
+¯Q = Ql−1 + P,
+Q′ = ¯Q + MHSA
+ LN( ¯Q)
+
+,
+Q′′ = Q′ + MHCA
+ LN(Q′), M
+
+,
+Ql = Q′′ + MLPffn
+ LN(Q′′)
+
+,
+(8)
+where MHCA is multi-head cross-attention with M as keys
+and values, and MLPffn has 1024 hidden units.
+B.4. Pose and Retrieval Heads
+Pose. We initialize the pose outputs to zero translation,
+the identity rotation and unit extents. For an object with a
+rotational symmetry about the up axis, Gi is the set of its
+equivalent ground-truth rotations with both quaternion signs,
+and the rotation target is
+q∗
+i = arg min
+q∈Gi∥qi −q∥1.
+(9)
+The extent target ˆs∗
+i is permuted to match q∗
+i .
+Correctness Score. Each head computes its score from the
+sum of its pose readouts and trains it with
+ρi = σ
+ MLPρ(ht
+i + hq
+i + hs
+i)
+
+,
+Lcorr = BCE(ρi, yi),
+yi = 1
+
+eR
+i < 20◦∧et
+i < 20 cm ∧es
+i < 20%
+
+,
+(10)
+where eR
+i , et
+i and es
+i are the errors of the current prediction
+and yi receives no gradient.
+Retrieval. The embedding zi has 1024 dimensions, and
+E(·) is the global feature of a render. An auxiliary cross-
+entropy Lcls over the CAD categories acts on the retrieval
+readout hz
+i .
+Retrieval-Augmented Head. The CAD tokens follow the
+readout tokens, so this head attends over 74 tokens, and its
+readout tokens sit at the same positions as in Ti. It predicts
+the match probability µi that the offered CAD S is the
+object’s own, trained with Lmatch = BCE(µi, 1[S = S∗
+i ]).
+During training, the offered CAD is the object’s own CAD
+with probability 0.6, another CAD from the same scene with
+0.2, a random CAD of the same category with 0.15, and a
+random CAD from the whole database with 0.05.
+14
+
+
+Object Objective. The full object loss is
+Lobj =
+X
+h
+ Lh
+pose + λcorr Lh
+corr
+
++ Lret + Laux,
+Laux = λmatch Lmatch + λcls Lcls + λfix Lfix,
+(11)
+where Lfix is a per-image regression from fglob to the log
+ratio between the ground-truth and the predicted depth of
+the object centers.
+B.5. Plane Decoder
+Memory. The memory is M = Linear(LN(F)) + PE +
+ϕn(N). To compute N, our method estimates per-pixel
+normals from X under a stop-gradient and pools them per
+cell, together with the cell’s depth and viewing ray.
+Readout. After every layer, shared heads read out each
+query ˜qj = LN(Ql)j,
+(nj, βj, uj, aj, ηj) = Wgeo GELU
+ MLPgeo(˜qj)
+
+,
+ℓj = Wcls ˜qj,
+mj = MLPϵ(˜qj)⊤ψ(M)/
+√
+256,
+(12)
+with class logits ℓj over wall, floor, ceiling and no plane,
+mask logits mj on the token grid and a linear projection ψ.
+The normal nj is normalized to unit length, the axis aj is
+made orthogonal to it, and dref is the median predicted depth
+of the image.
+Matching and Loss. For a prediction j and a ground-truth
+plane k, the matching cost is
+Cjk = −pj(ck) + (1 −n⊤
+j nk) + |log dj −log dk|
++ CD(Vj, Vk)/dk +
+ 1 −Dice(mj, mk)
+
+,
+(13)
+where pj(ck) is the predicted probability of the ground-truth
+class, CD is the Chamfer distance between the rectangle
+corners V, which is invariant to their order, and m are the
+masks. On the matching σ, the plane loss is
+Lplane = LCE +
+X
+(j,k)∈σ
+ Ljk
+geo + LBCE(mj, mk)
++ Ldice(mj, mk)
+
+,
+(14)
+where LCE is a cross-entropy over all queries with weight
+0.1 for the no-plane class, Ljk
+geo applies the geometric terms
+of Cjk, and the dice loss follows [51].
+B.6. Training
+We use a weight decay of 0.05 and 1000 warmup iterations
+(500 in the plane stage), and we clip the gradient norm of
+each parameter group to 1.0. We set the loss weights to
+λcorr = λmatch = λcls = 0.2, λfix = 0.1 and λMA = 1. The
+object heads have about 103M trainable parameters, and the
+fine-tuned part of MapAnything has 512M.
+15

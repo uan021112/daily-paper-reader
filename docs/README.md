@@ -48,17 +48,17 @@
 <section class="dpr-home-dashboard-card dpr-home-report-card">
   <div class="dpr-home-dashboard-header">
     <div>
-      <span class="dpr-home-dashboard-kicker">2026-12-03</span>
+      <span class="dpr-home-dashboard-kicker">2026-12-05</span>
       <h3 class="dpr-home-dashboard-title">今日汇总</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">共 37 篇</strong>
+    <strong class="dpr-home-dashboard-count">共 31 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
     <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
-    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>22</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>16</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>15</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-12-03 20:17:30 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-12-05 01:49:20 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,9 +69,9 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>今日共生成 37 篇推荐（精读 22 篇，速读 15 篇）</p>
-<p>精读：《Physical AI through Touch: From Embodied Perception and Learning to Foundation and World Models for Robotic Manipulation》（10.0/10）, 《AdaVGGT: Self-Supervised Test-Time Adaptation of VGGT》（10.0/10）</p>
-<p>速读：《Beyond Text Coordinates: A Dorsal Pathway for Vision-Language-Action Models》（8.7/10）, 《Object-Centric Learning for Part-Whole Hierarchies: Promises, Limitations, and Open Challenges》（8.5/10）, 《EgoDepth-Bench: Benchmarking Metric Depth for Egocentric Manipulation》（8.0/10）</p>
+<p>今日共生成 31 篇推荐（精读 16 篇，速读 15 篇）</p>
+<p>精读：《GroundedDream: Aligning Physical Dynamics in World Models for Policy Optimization》（9.0/10）, 《SafeCasa: A Benchmark Dataset for Physical Safety in Household Robotic Manipulation》（9.0/10）</p>
+<p>速读：《Edit2MeshGS: Bridging 3D Scene Editing and Mesh Reconstruction with 2D Gaussian Splatting》（8.5/10）, 《Trac3R: Pose-Grounded 3D Object Generative Reconstruction via Point Tracing》（8.5/10）, 《4K4World: Photorealistic Feed-Forward 3D Gaussian Splatting at 4K Resolution》（8.5/10）</p>
 <p>这些结果覆盖了当下较热的方向，建议先看精读区论文的关键问题与方法。</p>
   </div>
 </section>
@@ -81,12 +81,12 @@
       <span class="dpr-home-dashboard-kicker">今日累计</span>
       <h3 class="dpr-home-dashboard-title">精读推荐</h3>
     </div>
-    <strong class="dpr-home-dashboard-count">22 篇</strong>
+    <strong class="dpr-home-dashboard-count">16 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Physical AI through Touch: From Embodied Perception and Learning to Foundation and World Models for Robotic Manipulation">Physical AI through Touch: From Embodied Perception and Learning to Foundation and World Models for Robotic Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="AdaVGGT: Self-Supervised Test-Time Adaptation of VGGT">AdaVGGT: Self-Supervised Test-Time Adaptation of VGGT</span></li><li><span class="dpr-home-dashboard-paper-title" title="PVGT: Pixel-Aware Visual Geometry Transformer for Feed-Forward 3D Reconstruction">PVGT: Pixel-Aware Visual Geometry Transformer for Feed-Forward 3D Reconstruction</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="GroundedDream: Aligning Physical Dynamics in World Models for Policy Optimization">GroundedDream: Aligning Physical Dynamics in World Models for Policy Optimization</span></li><li><span class="dpr-home-dashboard-paper-title" title="SafeCasa: A Benchmark Dataset for Physical Safety in Household Robotic Manipulation">SafeCasa: A Benchmark Dataset for Physical Safety in Household Robotic Manipulation</span></li><li><span class="dpr-home-dashboard-paper-title" title="Keystone: Proper Refinement Matters More Than Accurate SfM Initialization">Keystone: Proper Refinement Matters More Than Accurate SfM Initialization</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">feed-forward <strong>10</strong></span><span class="dpr-home-dashboard-tag">embodied-ai <strong>7</strong></span><span class="dpr-home-dashboard-tag">geometry <strong>2</strong></span><span class="dpr-home-dashboard-tag">surf-recon <strong>2</strong></span><span class="dpr-home-dashboard-tag">part-seg <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">embodied-ai <strong>9</strong></span><span class="dpr-home-dashboard-tag">feed-forward <strong>6</strong></span><span class="dpr-home-dashboard-tag">geometry <strong>1</strong></span></div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-skim-card">
   <div class="dpr-home-dashboard-header">
@@ -97,9 +97,9 @@
     <strong class="dpr-home-dashboard-count">15 篇</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Beyond Text Coordinates: A Dorsal Pathway for Vision-Language-Action Models">Beyond Text Coordinates: A Dorsal Pathway for Vision-Language-Action Models</span></li><li><span class="dpr-home-dashboard-paper-title" title="Object-Centric Learning for Part-Whole Hierarchies: Promises, Limitations, and Open Challenges">Object-Centric Learning for Part-Whole Hierarchies: Promises, Limitations, and Open Challenges</span></li><li><span class="dpr-home-dashboard-paper-title" title="EgoDepth-Bench: Benchmarking Metric Depth for Egocentric Manipulation">EgoDepth-Bench: Benchmarking Metric Depth for Egocentric Manipulation</span></li></ul>
+<ul class="dpr-home-dashboard-paper-list"><li><span class="dpr-home-dashboard-paper-title" title="Edit2MeshGS: Bridging 3D Scene Editing and Mesh Reconstruction with 2D Gaussian Splatting">Edit2MeshGS: Bridging 3D Scene Editing and Mesh Reconstruction with 2D Gaussian Splatting</span></li><li><span class="dpr-home-dashboard-paper-title" title="Trac3R: Pose-Grounded 3D Object Generative Reconstruction via Point Tracing">Trac3R: Pose-Grounded 3D Object Generative Reconstruction via Point Tracing</span></li><li><span class="dpr-home-dashboard-paper-title" title="4K4World: Photorealistic Feed-Forward 3D Gaussian Splatting at 4K Resolution">4K4World: Photorealistic Feed-Forward 3D Gaussian Splatting at 4K Resolution</span></li></ul>
   </div>
-  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">embodied-ai <strong>6</strong></span><span class="dpr-home-dashboard-tag">feed-forward <strong>4</strong></span><span class="dpr-home-dashboard-tag">geometry <strong>2</strong></span><span class="dpr-home-dashboard-tag">part-seg <strong>2</strong></span><span class="dpr-home-dashboard-tag">surf-recon <strong>1</strong></span></div>
+  <div class="dpr-home-dashboard-tags"><span class="dpr-home-dashboard-tag">feed-forward <strong>7</strong></span><span class="dpr-home-dashboard-tag">part-seg <strong>4</strong></span><span class="dpr-home-dashboard-tag">embodied-ai <strong>2</strong></span><span class="dpr-home-dashboard-tag">geometry <strong>1</strong></span><span class="dpr-home-dashboard-tag">surf-recon <strong>1</strong></span></div>
 </section>
 </div>
 

@@ -1,0 +1,2469 @@
+Trac3R: Pose-Grounded 3D Object Generative Reconstruction via Point Tracing
+Minghan Zhu1,2
+Michael Posa1
+1University of Pennsylvania
+2University of Michigan
+minghanz@umich.edu, posa@engineering.upenn.edu
+Abstract
+Estimating the complete geometry and pose of objects from
+an image is a fundamental capability for 3D scene under-
+standing. Despite significant progress in generative shape
+reconstruction, the problem of grounding generation in
+observation for accurate poses remains challenging. We
+solve this joint shape-and-pose estimation problem by aug-
+menting an image-to-3D object shape generation model to
+find correspondences between the complete shape and a
+partial observation, represented as a point cloud from a
+depth sensor or a depth-prediction neural network, so that
+the generated shape can be grounded in the observation
+frame. We amortize the correspondence-finding task into
+the shape generation process itself, by injecting the condi-
+tional point cloud as tracers to the shape latents, and ob-
+serve where they end up in the fully generated shape. This
+leads to a simple architecture that is trained with a sin-
+gle shape generation objective, achieving state-of-the-art
+accuracy and efficiency. We demonstrate the wide appli-
+cability of our method on synthetic and real-world object-
+level and scene-level reconstruction tasks. Project page:
+https://trac3r-project.github.io.
+1. Introduction
+Most scenes can be approximated as a set of objects. Each
+object has a complete shape, and a camera sees one side of it
+placed at a certain pose in the scene. The complete shapes
+and poses of the objects together form a basic geometric
+state of the scene, and estimating them from a single image
+is a core problem in 3D vision. This state lets a physics
+simulator replicate a real scene, a robot reason about grasps
+and contacts on surfaces it cannot see, and an augmented-
+reality system place virtual content among real objects.
+Shape and pose have mostly been studied separately.
+Image-to-3D generative models [17, 57], trained on large
+collections of 3D assets, now produce high-quality com-
+plete shapes from one image of an unseen object. How-
+ever, they generate each shape in its own canonical frame,
+with no pose relative to the observation. Object pose esti-
+2
+5
+10
+20
+50
+Runtime per object (s, log scale)
+3
+4
+5
+6
+7
+8
+9
+Mean CD (% of object size)
+Trac3R
+ShapeR
+Hunyuan3D-Omni
+Pixal3D
+Mira-Scene
+CUPID
+SAM 3D
+Hunyuan3D-2.1 + Reg.
+lower left is better
+Figure 1. Accuracy against runtime. Vertical axis: Chamfer dis-
+tance (CD) between the predicted shape at the predicted pose and
+the ground truth, in % of the longest side of the ground-truth
+object, averaged over the Toys4K [41], GSO [5] and OmniOb-
+ject3D [55] datasets with ground-truth and MoGe-2 [52] depth
+(Tab. 1). Horizontal axis: seconds per object at batch size 1 on
+one RTX PRO 6000 GPU, for shape and pose (appearance stages
+excluded if applicable); each method uses its released default set-
+tings. Trac3R is the only method that achieves both high accuracy
+and low runtime. See Sec. 4.1 for more details.
+mators [54] do the opposite: they align a shape to the ob-
+servation, typically by correspondence matching, but they
+need the shape as an input, in the form of a CAD model,
+reference views, or a category-level prior. This assumption
+limits them in open-world settings, where the objects are
+not known in advance. A straightforward fix is to pass the
+generated shape to a pose estimator, but the two problems
+are then solved by separate models, and the pose stage does
+not benefit from the knowledge about the object that the
+generator has learned.
+Recent work therefore estimates pose inside the shape
+generator, by regressing it [4], or by putting the shape in
+correspondence with the image pixels [14, 22, 44] or with
+an input point cloud [18, 40] (Sec. 2). Regression needs re-
+alistic scenes with annotated object poses, which are hard
+1
+arXiv:2611.39800v1  [cs.CV]  29 Nov 2026
+
+
+to obtain at scale. In comparison, correspondence-based
+methods train on object-centric data that is already available
+at scale. However, two gaps remain. First, pixel-grounded
+methods use the depth only after generation, if at all. Sec-
+ond, point-grounded methods generate in the frame of the
+conditioning points, where the shape appears at an arbitrary
+orientation and offset and can extend beyond the bounded
+volume of the generator, which hurts the shape quality.
+We follow the correspondence route and close both gaps:
+we establish the correspondences in 3D, between the com-
+plete shape in its canonical frame and a partial point cloud
+of the object that comes from a depth sensor or a monocular
+point-map predictor [52]. Our key observation is that a con-
+ditional shape generator must already relate its condition to
+its output for the condition to be effective. We therefore do
+not add a module that searches for correspondences beside
+or after the generation. We make this relation explicit inside
+the generation process itself, by point tracing.
+Our method, Trac3R, builds on a VecSet [61]-type gen-
+erator [17], which represents a shape as a set of latent to-
+kens, each originating from a point on its surface. We bring
+the observed points into the same latent space as tokens,
+which we call tracers, inject them into the shape latents,
+and let the generation carry them along. As the complete
+shape forms in the canonical object frame, each tracer set-
+tles where its observed point belongs on that shape, and we
+read out this position (Fig. 2). Every tracer thus links a point
+of the observation to a point of the generated shape, and a
+closed-form fit to these links yields the pose. Because the
+correspondences arise from generating the shape itself, we
+obtain Trac3R by fine-tuning a pretrained generator on its
+original shape generation objective, with no matching mod-
+ule and no correspondence loss.
+In our experiments, a single Trac3R model ranks among
+the top across synthetic and real-world benchmarks cover-
+ing object and scene reconstruction tasks, with depth com-
+ing from ground truth, depth sensors, or a point map pre-
+diction model [52], while being the fastest of all compared
+methods, highlighting the generalization and efficiency of
+our approach.
+In summary, our contributions are as follows:
+• We propose point tracing, a simple mechanism that em-
+beds point correspondence into a shape generation model:
+observed points are injected as tracers into the shape la-
+tents and read out on the generated shape.
+• We build Trac3R, a joint object shape and pose estima-
+tion model with state-of-the-art accuracy and efficiency
+(Fig. 1).
+• We demonstrate wide applicability with a single model,
+from object reconstruction in real-world tabletop captures
+to indoor and outdoor scene reconstruction, which spans
+the perception domains of robot manipulation, augmented
+reality and real-to-sim transfer.
+2. Related Work
+3D generation from a single image.
+Early methods dis-
+till 2D diffusion priors into a 3D representation [36], gen-
+erate consistent novel views that are then fused [28, 29], or
+regress a 3D representation in one forward pass [11, 46, 59].
+Current methods train a diffusion model directly on a la-
+tent of 3D shapes, either an unordered set of tokens [17, 23,
+61, 66, 67] or a structured grid [57], and produce detailed
+shapes of unseen objects. Two properties of these models
+matter here. The shape is generated in the canonical frame
+of the training assets, so it has no pose in the observation.
+And the condition enters through cross-attention, so the re-
+lation between the input and the generated shape stays im-
+plicit [22]. Trac3R makes this relation explicit for observed
+points, so that it gives the pose.
+Object pose estimation.
+Pose estimators align an object
+model to the observation, either by direct regression [49, 58]
+or through dense correspondences, such as predicted ob-
+ject coordinates [35, 50, 51]. The model is a known in-
+stance, a category prior [63–65], a CAD model or reference
+views given at test time [20, 24, 32, 42, 54], or a reconstruc-
+tion from an RGB-D video [25, 53]. For an unseen object,
+the shape can come from a generator [1, 21], but a second
+model, a pose estimator or a point-set registration [37, 38],
+must then match a generated shape to a partial and noisy
+observation without knowing how the shape was generated.
+In Trac3R, the model that produces the shape also produces
+the correspondences.
+Scene reconstruction from a single image.
+Scenes are
+reconstructed object by object, from early layout and CAD-
+retrieval methods [6, 19, 33] to pipelines that generate each
+object and place it with depth or a pose model [2, 39, 60,
+68]. Scene generators produce all objects together, so that
+their arrangement is part of the output [15, 26, 31], but they
+learn the arrangement from scene datasets, which are much
+smaller than object collections [44]. Trac3R places each ob-
+ject from its own correspondences and is trained on objects
+only, so the same model applies to scenes without scene-
+level training.
+Pose-grounded shape generation.
+Closest to our work is
+a recent line of generators that also place the shape in the
+observation. SAM 3D [4] regresses the pose, a global quan-
+tity that depends on the camera and the scene layout rather
+than on the object alone. Pixel-relating methods ground the
+pose in correspondences instead: CUPID [14] and Mira-
+Scene [44] generate a 3D–2D correspondence map beside
+the canonical shape, and Pixal3D [22] generates the shape
+aligned to the pixels. However, they use the point map only
+2
+
+
+after the generation, so the observed geometry guides nei-
+ther the shape nor the correspondences. Point-conditioned
+methods [12, 18, 40, 56] do use the points during genera-
+tion, but generate the shape in the frame of the points. The
+shape then leaves the canonical frame and can extend be-
+yond the bounded volume of the generator, which hurts its
+quality. Trac3R closes both gaps: the points condition the
+generation, and the shape stays in the canonical frame. It
+also needs no correspondence map beside the shape.
+Correspondence from generative models.
+Generative
+models hold correspondences that they are not trained
+for.
+The features of image diffusion models match se-
+mantic parts between images [45, 62], and Rectified Point
+Flow [43] recovers part poses by generating the assembled
+positions of the given points. In these works, the correspon-
+dences are either matched from features after generation, or
+are between parts that are given. Trac3R relates a partial ob-
+servation to a complete shape that is generated at the same
+time, and the correspondence is part of the generated latent.
+3. Method
+The input is an RGB image I of an object with its mask, and
+a partial point cloud O of the visible surface, back-projected
+from the masked depth. We call the frame of O the obser-
+vation frame. The output is the complete shape of the object
+in the canonical object frame of the generator, and a similar-
+ity transform T ∈Sim(3) that maps the object frame to the
+observation frame. Throughout, s is a point on the complete
+shape in the object frame, o is a point of the observation in
+the observation frame, z is a latent token, and a hat marks a
+prediction.
+Figure 2 shows the two stages of Trac3R. Stage 1
+(Sec. 3.2) makes each shape token preserve the position on
+the shape that it comes from. Stage 2 (Sec. 3.3) injects ob-
+served points into the generation as tracers. The positions
+that the traced tokens report after denoising give the pose in
+closed form (Sec. 3.4).
+3.1. Preliminaries: VecSet shape generation
+We build on Hunyuan3D-2.1 [17], which follows the VecSet
+design [61]: a shape VAE and a flow-matching [27] diffu-
+sion transformer (DiT) on its latent tokens.
+Shape VAE.
+Let S be a dense point cloud with normals,
+sampled from the surface of a shape. The encoder selects
+N points s1, . . . , sN ∈S by farthest point sampling (FPS).
+We call them anchors. Each anchor attends to S by cross-
+attention, and self-attention layers follow. The result is one
+latent token per anchor,
+zi = Enc(si | S),
+i = 1, . . . , N,
+(1)
+and the token set Z = {zi}N
+i=1 is the latent of the shape.
+The decoder processes Z with self-attention layers to get a
+decoded token per anchor hi = Dec(zi | Z). A 3D location
+then attends to the decoded tokens H = {hi}N
+i=1 to give its
+signed distance, and marching cubes [30] extracts the mesh.
+Generator.
+The DiT vθ generates Z from noise, condi-
+tioned on DINOv2 [34] tokens of the image I through cross-
+attention. With Zt = tZ + (1 −t)ϵ, ϵ ∼N(0, I) and
+t ∈[0, 1], the training objective is
+LFM = EZ,ϵ,t
+ vθ(Zt, t | I) −(Z −ϵ)
+2.
+(2)
+Three properties that we use.
+Our method follows from
+three properties of this design.
+P1 A token originates from an anchor. Each token zi is
+created from one surface point, its anchor si.
+P2 The latent of a shape is not unique. It depends on the
+choice of the anchors. Each FPS draw gives a different
+token set, and all of them decode to the same shape. The
+target of the generator is therefore a choice, not a given.
+P3 The tokens have no order. The DiT has no positional
+embedding and is permutation-equivariant, so the index
+i of a token has no meaning.
+P1 lets a token stand for a point of the shape (Sec. 3.2). P2
+and P3 let us design which points the generated tokens stand
+for, and which token stands for which point (Sec. 3.3).
+3.2. Stage 1: VAE fine-tuning with a position head
+By P1, each token has an anchor, but the pretrained VAE
+gives no way to read the anchor back from the token. We
+add a position head: a three-layer MLP on each decoded
+token hi, which is trained with an L2 loss to predict the
+anchor coordinate si in the object frame.
+Lpos = 1
+N
+N
+X
+i=1
+ Pos(hi) −si
+2.
+(3)
+We fine-tune the encoder with LoRA [13] together with
+the head, so that the position information is preserved in the
+latent tokens. The complete Stage 1 objective is
+L1 = Lpos + λsdf Lsdf + λKL LKL,
+(4)
+where Lsdf and LKL are the reconstruction and KL terms
+of the original VAE. They preserve the shape compression
+capabilities and keep the latent distribution close to the pre-
+trained DiT. After Stage 1, the VAE and the position head
+are frozen.
+The head reads the position from a single token. It is
+therefore valid for any token in the shape latent space, in-
+cluding a token that the DiT generates.
+3
+
+
+Cross Attention
+Shape 
+VAE 
+Encoder
+Shape 
+VAE 
+Decoder
+SDF and MC
+Position 
+Head
+Latent shape  
+tokens
+ℒpos
+Point cloud
+Anchors
+Shape
+Shape 
+VAE 
+Encoder
+DINOv2
+SDF and MC
+Umeyama
+Flow-Matching DiT
+Position Head
+Shape VAE Decoder
+Image tokens
+Tracer tokens
+Denoised 
+shape 
+latent
+Noisy 
+shape 
+latent
+Depth point cloud 
+and anchors
+Image
+Counterpart anchors in 
+object frame
+Shape
+Shape in 
+observation frame
+Stage 1: VAE fine-tuning
+Stage 2: DiT fine-tuning
+Fine-tuned
+Trained from scratch
+Frozen
+Traced 
+tokens
+Anchor coordinates
+Figure 2. Method overview. Orange arrows highlight the paths that Trac3R adds to the pretrained model to realize pose-grounded genera-
+tion. Stage 1: a position head learns to predict the anchor (colored points) of each shape token. MC stands for marching cubes. Stage 2:
+tracers (orange) encoded from the observed anchors are added to the traced tokens and condition the DiT. The position head reads the
+counterparts of the observed anchors from the traced tokens, and an Umeyama fit to these pairs gives the pose. The numbers of tokens and
+anchors are for illustration only; the model uses 512 shape tokens, of which 128 are traced.
+3.3. Stage 2: DiT fine-tuning for point tracing
+We select K anchors on the observation, o1, . . . , oK ∈O,
+by FPS. We call them the observed anchors, and we want
+to know where they are on the generated shape. We make it
+part of what the generator produces: for each ok, the gener-
+ated latent must contain an associated token zk standing for
+the same point on the complete shape. The non-uniqueness
+of the shape latents for a given shape (P2) and the permu-
+tation equivariance of the latents (P3) allow us to build this
+correspondence into the DiT’s training data, so that corre-
+spondence is learned via shape generation.
+Tracers:
+the observed anchors as tokens.
+First, we
+bring the observed anchors into the shape latent space. We
+normalize O to the bounding-box size that the VAE expects,
+and encode the K observed anchors with the frozen encoder
+of Stage 1:
+ztr
+k = Enc(ok | O),
+k = 1, . . . , K.
+(5)
+The normals that the encoder expects are estimated from the
+depth map: the normal at a pixel is the normalized cross
+product of the central differences of the back-projected
+points along the two image axes, oriented toward the cam-
+era. We call ztr
+k a tracer. It describes the surface around ok
+as it is observed, in the observation frame.
+Choosing the target latent (P2).
+Now, we design the tar-
+get latent to train the DiT to represent the complete shape
+with correspondences to the observed anchors. Given an
+observed anchor ok and the ground-truth pose T ∗, we find
+its counterpart sk on the complete shape S, which is the
+nearest neighbor to T ∗−1(ok). We use the K counterparts
+as the first K anchors of the shape, and let FPS continue
+from them to select the other N −K. Such a set of an-
+chors still encodes to a regular latent of the shape, but K of
+the latent tokens zk each correspond to a tracer ztr
+k in the
+observation.
+Binding each tracer to a token (P3).
+The target latent
+now contains one counterpart token for each tracer, but the
+DiT cannot yet tell which token that is. By P3, the DiT
+treats all N tokens alike: sampling starts from i.i.d. noise,
+and nothing distinguishes token k from any other token. We
+therefore tag the tokens, by adding tracer k to the noisy to-
+ken k at the input of the DiT, at every denoising step,
+zt,k ←zt,k + Proj
+ ztr
+k
+
+,
+k = 1, . . . , K,
+(6)
+where zt,k is token k of the noisy latents Zt after the input
+embedding, and Proj is a linear layer. We call the first K
+tokens the traced tokens.
+The tag breaks the permutation symmetry among the to-
+kens: it makes the shape latent token k identifiable with
+4
+
+
+tracer k. In every training sample, the token that receives
+tracer ztr
+k at the input has the counterpart token zk as its tar-
+get at the output. The other N −K tokens carry no tag.
+They stay interchangeable, as in the pretrained generator.
+Since the N tokens together are still a valid latent of the
+shape, the DiT can still generate the complete shape, but
+now it also doubles as a correspondence solver: the traced
+tokens are denoised to the tracers’ counterparts in the com-
+plete shape.
+The tag contains two auxiliary inputs. Each traced token
+receives the DINOv2 feature at the pixel of ok, and each
+token receives a learned embedding of its role, traced or
+not. In addition, the tracers join the image tokens as the
+context of the cross-attention, so that all N tokens see the
+observation. All new layers are zero-initialized, so the fine-
+tuning starts at the pretrained generator.
+Training.
+We fine-tune the DiT with the flow-matching
+loss of Eq. (2), with no pose loss or correspondence loss.
+We drop the image and the tracers at random during training
+for classifier-free guidance [8].
+3.4. Pose from the traced tokens
+At test time, we generate a latent ˆZ from the image and the
+tracers, and decode it, ˆhi = Dec(ˆzi | ˆZ). The decoded
+tokens give the complete mesh in the object frame. On the
+traced tokens, the position head gives the predicted coun-
+terpart of each observed anchor, ˆsk = Pos(ˆhk) for k ≤K.
+The pose is the least-squares fit to the K pairs,
+ˆT = arg min
+T ∈Sim(3)
+K
+X
+k=1
+ T(ˆsk) −ok
+2,
+(7)
+which has the closed-form solution of Umeyama [48]. Be-
+yond the generation of the shape, the pose costs one MLP
+evaluation on K tokens and one 3×3 singular value decom-
+position. The shape itself is generated in the object frame,
+as in the pretrained generator, so its quality does not depend
+on the pose of the object in the image.
+4. Experiments
+4.1. Experimental setup
+Task and benchmarks.
+A test case is one object in one
+image. The input is the RGB image, the mask of the visible
+part of the object, the camera intrinsics, and a depth map.
+The output is a complete mesh of the object, placed in the
+camera frame. The depth is one of three kinds: the rendered
+ground-truth depth (GT); the depth of a sensor; or the point
+map that MoGe-2 [52] predicts from the RGB image. The
+global scale of a predicted point map is uncertain, so we fit
+it to a reference depth by scaling and shifting. Sensor and
+predicted depth are screened for outliers.
+We train a single model and evaluate it on four bench-
+marks. On synthetic objects (Sec. 4.2), rendered alone with
+no occlusion, we compare GT depth with predicted depth.
+The HANDAL dataset [7] (Sec. 4.3) has real household ob-
+jects with little or no occlusion, and we use predicted depth.
+The BOP benchmark [9, 10] (Sec. 4.4) has sensor depth and
+objects in clutter and piles, with substantial mutual occlu-
+sion. The BlendSwap dataset [3] (Sec. 4.5) has synthetic
+indoor and outdoor scenes with GT depth, where occlusion
+arises naturally from the layout of each scene. Together,
+these benchmarks cover the settings of several downstream
+applications: object perception on devices without a depth
+sensor for augmented reality; robot manipulation and bin
+picking with a depth sensor; and scene reconstruction for
+real-to-sim transfer. Within a benchmark, all methods re-
+ceive the same image, mask, intrinsics and depth.
+Baselines.
+We compare with the three groups of meth-
+ods of Sec. 1:
+(i) direct regression, SAM 3D [4];
+(ii) pixel correspondence, CUPID [14], Pixal3D [22] and
+Mira-Scene [44]; and (iii) point-conditioned generation,
+ShapeR [40] and Hunyuan3D-Omni [18]. SAM 3D takes
+the full-frame image and point map, together with the ob-
+ject mask. The methods of groups (ii) and (iii), like ours,
+take an object-centric crop.
+We add a two-stage baseline, (iv) generate, then register
+(Hunyuan3D-2.1 + Reg.): Hunyuan3D-2.1 [17], the gen-
+erator family that Trac3R is fine-tuned from, generates the
+shape in its canonical frame, and we register it to the ob-
+served point cloud by FPFH [38] matching with RANSAC,
+followed by multi-start Sim(3) ICP.
+All baselines run with their released checkpoints and de-
+fault settings. On the real benchmarks we add two refer-
+ences that are given the ground-truth shape, and are there-
+fore not ranked: GT mesh + Reg. registers the ground-truth
+mesh to the depth with the same registration as Hunyuan3D-
+2.1 + Reg., and FoundationPose [54] estimates the pose of
+the ground-truth mesh. They show how much of the error
+comes from placing a perfect shape.
+Metric.
+The main metric on all four benchmarks is the
+Chamfer distance (CD) between the predicted mesh at the
+predicted pose and the ground-truth mesh at the ground-
+truth pose, CD(A, B) = 1
+2
+  1
+|A|
+P
+a∈A minb∈B ∥a −b∥+
+1
+|B|
+P
+b∈B mina∈A ∥a −b∥
+
+, with A and B sampled from
+the two surfaces. It is low only if the shape is right and it is
+in the right place. We prefer it to rotation and translation er-
+rors, which are not well defined for symmetric objects and
+ignore the shape. On synthetic data we report the CD in %
+of the longest side of the ground-truth object; on real data,
+we report CD in millimeters. We report the median and the
+mean over cases; lower is better. Metrics that are specific to
+one benchmark are defined in its section.
+5
+
+
+0
+≥5
+Input
+Observed depth
+SAM 3D
+Mira-Scene
+ShapeR
+Trac3R (ours)
+GT
+Distance to the GT surface (percent of the GT longest side)
+Figure 3. Rows 1–3: synthetic objects with GT depth (from GSO, OmniObject3D and Toys4K). Row 4: a real object with MoGe-2 depth
+(from HANDAL). Left: the input image; for HANDAL we keep the real background for visualization, but our method reads the masked
+input. Second column: the observed point cloud. Other columns: every mesh placed with its predicted pose, with the observed point cloud
+in blue. Each mesh is colored by the distance of its vertices to the GT surface, in percent of the longest side of the GT object (gray: 0, red:
+5 or more). Each column shows the camera view and a view turned by 70◦around the object.
+Method
+Toys4K [41]
+GSO [5]
+OmniObject3D [55]
+GT depth
+SAM 3D [4]
+7.16/7.75
+7.51/8.13
+7.15/7.56
+CUPID [14]
+3.66/5.49
+4.33/5.97
+4.38/5.95
+Pixal3D [22]
+2.41/2.85
+3.21/4.34
+3.16/3.97
+Mira-Scene [44]
+2.81/3.49
+3.41/4.24
+3.65/4.46
+ShapeR [40]
+2.42/2.86
+2.70/3.00
+3.12/3.76
+HY3D-Omni [18]
+3.83/4.48
+3.87/4.56
+4.91/5.44
+HY3D-2.1 [17] + Reg.
+3.04/6.24
+4.61/8.47
+4.44/8.04
+Trac3R (ours)
+2.26/2.79
+2.77/3.44
+3.02/3.68
+MoGe-2 depth
+SAM 3D [4]
+7.16/7.83
+7.69/8.19
+7.16/7.58
+CUPID [14]
+4.05/5.72
+4.70/6.23
+4.94/6.26
+Pixal3D [22]
+2.44/2.89
+3.21/4.32
+3.16/3.95
+Mira-Scene [44]
+2.97/3.68
+3.56/4.32
+3.82/4.53
+ShapeR [40]
+3.53/4.38
+3.71/4.60
+4.58/5.89
+HY3D-Omni [18]
+5.61/6.46
+5.64/6.90
+7.01/8.19
+HY3D-2.1 [17] + Reg.
+5.06/8.58
+6.75/10.29
+6.01/9.76
+Trac3R (ours)
+2.62/3.28
+3.17/3.79
+3.16/3.83
+Table 1. Synthetic objects with GT and MoGe-2 depth, one block
+of rows per depth input. CD in % of object size, median / mean.
+Bold: best; underline: second best, per column within each depth
+block. HY3D: Hunyuan3D.
+Implementation details.
+Both training stages use HY3D-
+Bench [16] objects that do not overlap with any test set.
+In Stage 1, we fine-tune the VAE on 10k objects, with
+LoRA [13] on the encoder; this takes less than 12 hours on
+one B200 GPU. In Stage 2, we fine-tune the DiT on renders
+of 40k objects. The depth of each render is the MoGe-2
+point map, fitted to the ground-truth shape. The observed
+Box AUC ↑
+Method
+CD (mm) ↓
+@25 @50 @75
+F2G-Pose [65]
+11.23 / 13.87 17.4
+2.8
+0.0
+SAM 3D [4]
+13.72 / 19.45 16.2
+3.3
+0.0
+CUPID [14]
+16.19 / 20.35 15.7
+4.4
+0.2
+Pixal3D [22]
+8.66 / 12.85
+25.6
+9.0
+0.7
+Mira-Scene [44]
+9.93 / 16.06
+22.6
+6.8
+0.3
+ShapeR [40]
+7.57 / 10.42
+30.5 12.3
+0.8
+HY3D-2.1 [17] + Reg.
+12.51 / 22.31 16.9
+4.2
+0.0
+HY3D-2.1 [17] + FP [54] 14.27 / 34.38 18.6
+6.4
+0.4
+Trac3R (ours)
+7.10 / 9.70
+31.9 11.5
+0.7
+GT mesh + Reg.
+10.20 / 15.48 22.4
+7.5
+0.8
+GT mesh + FP [54]
+3.67 / 6.46
+56.5 41.1 17.2
+Table 2. Real objects with MoGe-2 depth on HANDAL. CD in
+mm, median / mean. Box AUC@25/50/75 is normalized to 0–100.
+↓: lower is better; ↑: higher is better. FP: FoundationPose.
+point cloud has 4,096 points, of which 128 are sampled to
+be tracers. This stage takes less than 24 hours on two B200
+GPUs. At test time we crop the image around the object
+mask and sample with 50 steps in denoising.
+4.2. Synthetic objects with ground-truth and pre-
+dicted depth
+We start with isolated, unoccluded objects. From each of
+Toys4K [41], GSO [5] and OmniObject3D [55], we sample
+about 500 objects and render one view of each. We run ev-
+6
+
+
+Input
+Observed depth
+SAM 3D
+Mira-Scene
+ShapeR
+Trac3R (ours)
+GT
+0
+≥5
+Distance to the nearest GT object surface (percent of that object’s longest side)
+Figure 4. Rows 1–2: real object piles with sensor depth (from HOPE and YCB-V). Rows 3–4: scenes with GT depth (from BlendSwap).
+Left: the input image. Second column: the observed point cloud of each object. Other columns: every placed mesh, colored by the distance
+of its vertices to the nearest GT object surface, in percent of the longest side of that GT object (gray: 0, red: 5 or more). BOP rows are seen
+from the camera; BlendSwap rows are seen from straight above to better visualize the scene layout.
+Dataset
+YCB-V
+LM-O
+T-LESS
+HB
+HOPE
+TUD-L
+IC-BIN
+ITODD
+objects / cases
+21 / 496
+8 / 498
+30 / 497
+33 / 497
+28 / 500
+3 / 500
+2 / 499
+28 / 121
+SAM 3D [4]
+7.59 / 11.36
+13.03 / 21.43 5.55 / 12.56 13.19 / 23.74
+6.53 / 9.10
+19.76 / 21.76 14.03 / 15.34
+4.06 / 4.76
+CUPID [14]
+15.27 / 18.27 22.53 / 28.09 9.67 / 18.10 17.40 / 21.90 10.73 / 12.60 25.14 / 38.09 28.26 / 33.72 7.03 / 11.72
+Pixal3D [22]
+5.45 / 7.40
+11.36 / 12.82
+4.53 / 9.33
+7.93 / 10.37
+5.77 / 7.49
+14.88 / 17.33 13.02 / 15.09
+3.43 / 6.30
+Mira-Scene [44]
+5.38 / 6.44
+9.41 / 11.66
+4.36 / 8.81
+7.43 / 9.58
+5.41 / 6.71
+15.05 / 16.93 12.28 / 15.53
+3.61 / 4.91
+ShapeR [40]
+6.82 / 7.83
+7.90 / 9.81
+4.64 / 6.28
+7.55 / 9.41
+5.50 / 6.07
+10.71 / 11.61 11.35 / 14.35
+3.08 / 3.98
+Trac3R (ours)
+4.68 / 5.85
+7.36 / 9.00
+3.84 / 7.08
+6.69 / 8.34
+4.62 / 5.97
+10.78 / 11.76 10.76 / 13.01
+3.78 / 4.92
+GT mesh + Reg.
+6.21 / 9.76
+10.70 / 14.21 6.31 / 11.42
+9.05 / 14.16
+5.46 / 10.22
+9.48 / 15.59
+7.45 / 14.02
+3.01 / 4.93
+GT mesh + FP [54]
+2.40 / 2.48
+3.83 / 4.96
+1.80 / 5.57
+2.63 / 3.01
+1.70 / 1.96
+3.70 / 3.79
+3.66 / 4.67
+1.12 / 1.43
+Table 3. Real objects with sensor depth on BOP. Second header row: number of objects and cases. CD in mm, median / mean.
+ery method twice: with the GT depth, and with the MoGe-2
+point map fitted to the GT depth.
+Table 1 shows the results.
+Trac3R is first in most
+columns and second in the rest. Compared with the other
+point-conditioned methods, Trac3R is more accurate and
+more robust to depth errors, with smaller error increase
+between ground truth depth and MoGe-2 depth.
+Pixel-
+matching methods are also robust to depth noise, but
+their overall accuracy is lower.
+The two-stage pipeline
+Hunyuan3D-2.1 + Reg. is less accurate than Trac3R, specif-
+ically with a larger median-mean gap, showing that the sep-
+arate shape and pose estimation pipeline is more prone to
+catastrophic failures. Figure 3 shows qualitative compari-
+son among the methods. Trac3R produces both high-quality
+shapes and accurate placements.
+Trac3R is also the fastest method (Fig. 1): 2.8 s per ob-
+ject on one RTX PRO 6000 GPU, against 3.1 s (CUPID)
+to 49.4 s (Hunyuan3D-Omni) for the baselines. The pose
+adds 1 ms to the generation, because the correspondences
+are read from the generated tokens and the fit is closed-
+form.
+7
+
+
+Method
+CD ↓
+IoU-B ↑
+CD-S ↓
+F-Score-S ↑
+MIDI [15]
+28.57 / 102.31 0.111 / 0.200 0.1144 / 0.1227 0.545 / 0.592
+SAM 3D [4]
+4.22 / 5.02
+0.636 / 0.614 0.0021 / 0.0047 0.990 / 0.967
+Pixal3D [22]
+4.39 / 6.59
+0.630 / 0.594 0.0050 / 0.0083 0.949 / 0.952
+Mira-Scene [44]
+3.27 / 3.74
+0.771 / 0.741 0.0014 / 0.0018 0.987 / 0.982
+ShapeR [40]
+5.16 / 10.27
+0.604 / 0.531 0.0071 / 0.0109 0.926 / 0.904
+Trac3R (ours)
+3.18 / 3.91
+0.729 / 0.709 0.0013 / 0.0034 0.989 / 0.965
+Table 4. Scenes with GT depth on BlendSwap (15 scenes, 88 ob-
+jects), scored as placed, with no alignment. CD (% of the object’s
+longest side) and IoU-B per object; CD-S and F-Score-S per scene.
+Median / mean.
+4.3. Real objects with predicted depth
+HANDAL [7] is a dataset of real captures of manipulable
+household objects. We use 914 cases: 92 objects of 7 cate-
+gories, 10 frames each. HANDAL has no sensor depth; its
+ground-truth geometry comes from a NeRF reconstruction
+of each scene. Every method receives the MoGe-2 point
+map of the RGB image, fitted by scaling and shifting to
+the depth rendered from that reconstruction. We add F2G-
+Pose [65], a state-of-the-art category-level method that pre-
+dicts pose, size and shape from RGB-D and evaluates on
+HANDAL, and a second two-stage pipeline, in which Foun-
+dationPose places the shape generated by Hunyuan3D-2.1
+(Hunyuan3D-2.1 + FoundationPose). Besides the CD, we
+report the metric of the category-level pose literature, the
+box AUC of Omni6DPose [64]. For an IoU threshold τ, the
+success rate is the fraction of cases whose oriented 3D box
+has an IoU above τ with the ground-truth box. AUC@t is
+the area under the success rate as a function of τ from t to
+1, averaged over the categories; we report t = 0.25, 0.50
+and 0.75.
+Table 2 shows the results. Trac3R has the lowest CD.
+On the box AUC, Trac3R and ShapeR are close. The other
+methods are clearly behind. Both two-stage pipelines have
+a heavy tail. Of the two references, GT mesh + Reg. is less
+accurate than Trac3R despite perfect shapes, showing the
+limitation of traditional feature matching. FoundationPose
+with the ground-truth mesh shows the gain that a known
+object model still gives.
+4.4. Real objects with sensor depth
+In real-world applications, the sensor depth is metric but
+can be noisy and incomplete, and cluttered scenes add oc-
+clusion. We test this setting on eight datasets of the BOP
+benchmark [9, 10]: YCB-V, LM-O, T-LESS, HB, HOPE,
+TUD-L, IC-BIN and ITODD, which cover household and
+industrial objects on tabletops and in bins.
+From each
+dataset we draw 500 cases (ITODD only has 121, so we
+use all), stratified over objects. The datasets are not equally
+diverse, as TUD-L and IC-BIN only have 3 and 2 objects,
+respectively (Tab. 3, second header row).
+As shown in Tab. 3, Trac3R has the lowest median CD
+on six of the eight datasets and the lowest mean on five.
+achieving the best performance overall. It shows the ro-
+bustness of Trac3R in realistic challenging scenarios with
+imperfect sensor depth and substantial occlusion. Figure 4
+(rows 1–2) shows two object piles from HOPE and YCB-V
+wit the reconstruction from several methods, where Trac3R
+produces the most accurate shapes and placements.
+4.5. Indoor and outdoor scenes
+The last experiment addresses the task of reconstructing in-
+door and outdoor scenes. We use BlendSwap [3] in the
+version released with Mira-Scene [44]: 15 synthetic scenes
+with 88 objects, with GT depth. We add the scene generator
+MIDI [15] as another baseline, which reads the full-scene
+image as input. Besides the per-object CD, we report three
+metrics of MIDI: IoU-B, the volume IoU of the axis-aligned
+boxes of each predicted and ground-truth object (higher is
+better); and, on the merged scene scaled to a longest side of
+1.9, CD-S, a squared Chamfer distance, and F-Score-S, the
+F-score at a distance threshold of 0.1.
+Table 4 shows the results, where Trac3R performs com-
+parably with Mira-Scene and both leads ahead of the other
+methods.
+Mira-Scene is designed for scenes, whereas
+Trac3R is the same single-object model as in the other three
+experiments. It shows the generalization of Trac3R across
+different scenarios. Rows 3–4 of Fig. 4 show the reconstruc-
+tion of one indoor and one outdoor scene in top-down view,
+demonstrating the accurate layout recovery of Trac3R.
+We provide an ablation study and a more detailed analy-
+sis of the results in the appendix.
+5. Conclusion
+We presented Trac3R, which grounds a generated shape
+in its observation by point tracing. The method rests on
+one observation: a conditional shape generator already re-
+lates its condition to its output, so correspondences need not
+be searched for by a separate module. Injecting observed
+points as tracers and reading them out on the generated
+shape makes this relation explicit, at the cost of a light fine-
+tuning and a negligible runtime overhead. A single Trac3R
+model is accurate across object and scene benchmarks with
+ground-truth, sensor and predicted depth, and it is the fastest
+of the compared methods. This makes pose-grounded gen-
+eration a practical perception front end for robot manipu-
+lation, augmented reality and real-to-sim transfer. Trac3R
+also has limitations. It relies on the given mask and depth
+and does not correct their errors. It generates each object in-
+dependently, without reasoning about the relations between
+objects in a scene. Extending point tracing to multiple views
+and to joint generation of several objects is a promising di-
+rection.
+8
+
+
+Acknowledgements
+This work was supported by an NSF CAREER Award under
+Grant No. FRR-2238480, and the RAI Institute.
+References
+[1] Aditya Agarwal,
+Gaurav Singh,
+Bipasha Sen,
+Tom´as
+Lozano-P´erez, and Leslie Pack Kaelbling. Scenecomplete:
+Open-world 3d scene completion in cluttered real world en-
+vironments for robot manipulation. IEEE Robotics and Au-
+tomation Letters, 11(1):482–489, 2025. 2
+[2] Andreea Ardelean,
+Mert
+¨Ozer,
+and Bernhard Egger.
+Gen3dsr: Generalizable 3d scene reconstruction via divide
+and conquer from a single view. In 2025 International Con-
+ference on 3D Vision (3DV), pages 616–626. IEEE, 2025. 2
+[3] Blend Swap. Blend Swap. https://www.blendswap.
+com/, 2026. Online Blender asset repository. 5, 8
+[4] Xingyu Chen, Fu-Jen Chu, Pierre Gleize, Kevin J Liang,
+Alexander Sax, Hao Tang, Weiyao Wang, Michelle Guo,
+Thibaut Hardin, Xiang Li, et al. SAM 3D: 3Dfy anything
+in images.
+In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 7220–
+7232, 2026. 1, 2, 5, 6, 7, 8, 13, 15, 16
+[5] Laura Downs, Anthony Francis, Nate Koenig, Brandon Kin-
+man, Ryan Hickman, Krista Reymann, Thomas B McHugh,
+and Vincent Vanhoucke. Google Scanned Objects: A high-
+quality dataset of 3D scanned household items. In 2022 In-
+ternational Conference on Robotics and Automation (ICRA),
+pages 2553–2560. IEEE, 2022. 1, 6, 12
+[6] Can G¨umeli, Angela Dai, and Matthias Nießner. Roca: Ro-
+bust cad model retrieval and alignment from a single image.
+In 2022 IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 4012–4021. IEEE, 2022. 2
+[7] Andrew Guo, Bowen Wen, Jianhe Yuan, Jonathan Tremblay,
+Stephen Tyree, Jeffrey Smith, and Stan Birchfield. Handal:
+A dataset of real-world manipulable object categories with
+pose annotations, affordances, and reconstructions. In 2023
+IEEE/RSJ International Conference on Intelligent Robots
+and Systems (IROS), pages 11428–11435. IEEE, 2023. 5,
+8, 13
+[8] Jonathan Ho and Tim Salimans.
+Classifier-free diffusion
+guidance. arXiv preprint arXiv:2207.12598, 2022. 5
+[9] Tomas Hodan, Frank Michel, Eric Brachmann, Wadim Kehl,
+Anders GlentBuch, Dirk Kraft, Bertram Drost, Joel Vidal,
+Stephan Ihrke, Xenophon Zabulis, et al. Bop: Benchmark for
+6d object pose estimation. In Proceedings of the European
+conference on computer vision (ECCV), pages 19–34, 2018.
+5, 8, 14
+[10] Tomas
+Hodan,
+Martin
+Sundermeyer,
+Yann
+Labbe,
+Van Nguyen Nguyen, Gu Wang, Eric Brachmann, Bertram
+Drost, Vincent Lepetit, Carsten Rother, and Jiri Matas. Bop
+challenge 2023 on detection, segmentation and pose estima-
+tion of seen and unseen rigid objects. In 2024 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+Workshops (CVPRW), pages 5610–5619. IEEE, 2024. 5, 8,
+14
+[11] Yicong Hong, Kai Zhang, Jiuxiang Gu, Sai Bi, Yang Zhou,
+Difan Liu, Feng Liu, Kalyan Sunkavalli, Trung Bui, and Hao
+Tan. Lrm: Large reconstruction model for single image to
+3d. In International Conference on Learning Representa-
+tions, pages 50678–50702, 2024. 2
+[12] Anita Hu and Maria Shugrina. Axolotl3d: a unified frame-
+work for faithful 3d shape completion. In European Confer-
+ence on Computer Vision, pages 1–20. Springer, 2026. 3
+[13] Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-
+Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+Lora: Low-rank adaptation of large language models. arXiv
+preprint arXiv:2106.09685, 2021. 3, 6
+[14] Binbin Huang, Haobin Duan, Yiqun Zhao, Zibo Zhao, Yi
+Ma, and Shenghua Gao. CUPID: Generative 3D reconstruc-
+tion via joint object and pose modeling. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 12741–12752, 2026. 1, 2, 5, 6, 7, 13, 14,
+15, 16
+[15] Zehuan Huang, Yuan-Chen Guo, Xingqiao An, Yunhan
+Yang, Yangguang Li, Zi-Xin Zou, Ding Liang, Xihui Liu,
+Yan-Pei Cao, and Lu Sheng. Midi: Multi-instance diffusion
+for single image to 3d scene generation. In 2025 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 23646–23657. IEEE, 2025. 2, 8
+[16] Team
+Hunyuan3D,
+Bowen
+Zhang,
+Chunchao
+Guo,
+Dongyuan Guo, Haolin Liu, Hongyu Yan, Huiwen Shi,
+Jiaao Yu, Jiachen Xu, Jingwei Huang, et al. Hy3d-bench:
+Generation of 3d assets. arXiv preprint arXiv:2602.03907,
+2026. 6, 18
+[17] Hunyuan3D Team, Shuhui Yang, Mingxin Yang, Yifei Feng,
+Xin Huang, Sheng Zhang, Zebin He, Di Luo, Haolin Liu,
+Yunfei Zhao, et al. Hunyuan3D 2.1: From images to high-
+fidelity 3D assets with production-ready PBR material. arXiv
+preprint arXiv:2506.15442, 2025. 1, 2, 3, 5, 6, 13, 14, 15,
+16, 18
+[18] Hunyuan3D Team, Bowen Zhang, Chunchao Guo, Haolin
+Liu, Hongyu Yan, Huiwen Shi, Jingwei Huang, Junlin Yu,
+Kunhong Li, Penghao Wang, et al. Hunyuan3D-Omni: A
+unified framework for controllable generation of 3D assets.
+arXiv preprint arXiv:2509.21245, 2025. 1, 3, 5, 6, 13, 14,
+15, 16
+[19] Weicheng Kuo, Anelia Angelova, Tsung-Yi Lin, and Angela
+Dai. Mask2cad: 3d shape prediction by learning to segment
+and retrieve. In European Conference on Computer Vision,
+pages 260–277. Springer, 2020. 2
+[20] Yann Labb´e, Lucas Manuelli, Arsalan Mousavian, Stephen
+Tyree, Stan Birchfield, Jonathan Tremblay, Justin Carpentier,
+Mathieu Aubry, Dieter Fox, and Josef Sivic. Megapose: 6d
+pose estimation of novel objects via render & compare. arXiv
+preprint arXiv:2212.06870, 2022. 2
+[21] Taeyeop Lee, Bowen Wen, Minjun Kang, Gyuree Kang,
+In So Kweon, and Kuk-Jin Yoon. Any6d: Model-free 6d
+pose estimation of novel objects. In 2025 IEEE/CVF Confer-
+ence on Computer Vision and Pattern Recognition (CVPR),
+pages 11633–11643. IEEE, 2025. 2
+[22] Dong-Yang Li, Wang Zhao, Yuxin Chen, Wenbo Hu, Meng-
+Hao Guo, Fang-Lue Zhang, Ying Shan, and Shi-Min Hu.
+9
+
+
+Pixal3D: Pixel-aligned 3D generation from images. In Pro-
+ceedings of the Special Interest Group on Computer Graph-
+ics and Interactive Techniques Conference Conference Pa-
+pers, pages 1–12, 2026. 1, 2, 5, 6, 7, 8, 13, 14, 15, 16
+[23] Yangguang Li, Zi-Xin Zou, Zexiang Liu, Dehu Wang, Yuan
+Liang, Zhipeng Yu, Xingchao Liu, Yuan-Chen Guo, Ding
+Liang, Wanli Ouyang, et al. Triposg: High-fidelity 3d shape
+synthesis using large-scale rectified flow models.
+IEEE
+Transactions on Pattern Analysis and Machine Intelligence,
+2025. 2
+[24] Jiehong Lin, Lihua Liu, Dekun Lu, and Kui Jia. Sam-6d:
+Segment anything model meets zero-shot 6d object pose es-
+timation. In 2024 IEEE/CVF Conference on Computer Vi-
+sion and Pattern Recognition (CVPR), pages 27906–27916.
+IEEE, 2024. 2
+[25] Tzu-Yuan Lin, Ho Jae Lee, Kevin Doherty, Yonghyeon Lee,
+and Sangbae Kim.
+Point2Pose: Occlusion-recovering 6D
+pose tracking and 3D reconstruction for multiple unknown
+objects via 2D point trackers. In European Conference on
+Computer Vision, pages 442–459. Springer, 2026. 2
+[26] Lu Ling, Yunhao Ge, Yichen Sheng, and Aniket Bera. I-
+scene: 3d instance models are implicit generalizable spa-
+tial learners. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 26974–
+26983, 2026. 2
+[27] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maxi-
+milian Nickel, and Matt Le. Flow matching for generative
+modeling. In ICLR, 2023. 3
+[28] Ruoshi Liu, Rundi Wu, Basile Van Hoorick, Pavel Tok-
+makov, Sergey Zakharov, and Carl Vondrick. Zero-1-to-3:
+Zero-shot one image to 3d object. In 2023 IEEE/CVF In-
+ternational Conference on Computer Vision (ICCV), pages
+9264–9275. IEEE, 2023. 2
+[29] Xiaoxiao Long, Yuan-Chen Guo, Cheng Lin, Yuan Liu,
+Zhiyang Dou, Lingjie Liu, Yuexin Ma, Song-Hai Zhang,
+Marc Habermann, Christian Theobalt, et al.
+Wonder3d:
+Single image to 3d using cross-domain diffusion. In 2024
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 9970–9980. IEEE, 2024. 2
+[30] William E. Lorensen and Harvey E. Cline. Marching cubes:
+A high resolution 3D surface construction algorithm. In SIG-
+GRAPH, pages 163–169, 1987. 3, 16
+[31] Yanxu Meng, Haoning Wu, Ya Zhang, and Weidi Xie. Sce-
+negen: Single-image 3d scene generation in one feedforward
+pass. In 2026 International Conference on 3D Vision (3DV),
+pages 543–553. IEEE, 2026. 2
+[32] Van Nguyen Nguyen, Thibault Groueix, Mathieu Salzmann,
+and Vincent Lepetit. Gigapose: Fast and robust novel object
+pose estimation via one correspondence. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 9903–9913, 2024. 2
+[33] Yinyu Nie, Xiaoguang Han, Shihui Guo, Yujian Zheng, Jian
+Chang, and Jian Jun Zhang. Total3dunderstanding: Joint lay-
+out, object pose and mesh reconstruction for indoor scenes
+from a single image.
+In 2020 IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR), pages
+52–61. IEEE, 2020. 2
+[34] Maxime Oquab, Timoth´ee Darcet, Th´eo Moutakanni, Huy
+Vo, Marc Szafraniec, Vasil Khalidov, Pierre Fernandez,
+Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, et al.
+DINOv2: Learning robust visual features without supervi-
+sion. Transactions on Machine Learning Research, 2024. 3,
+17
+[35] Kiru Park, Timothy Patten, and Markus Vincze. Pix2pose:
+Pixel-wise coordinate regression of objects for 6d pose es-
+timation. In 2019 IEEE/CVF International Conference on
+Computer Vision (ICCV), pages 7667–7676. IEEE, 2019. 2
+[36] Ben Poole, Ajay Jain, Jonathan T Barron, and Ben Milden-
+hall.
+Dreamfusion: Text-to-3d using 2d diffusion.
+arXiv
+preprint arXiv:2209.14988, 2022. 2
+[37] Zheng Qin, Hao Yu, Changjian Wang, Yulan Guo, Yuxing
+Peng, Slobodan Ilic, Dewen Hu, and Kai Xu.
+Geotrans-
+former: Fast and robust point cloud registration with geo-
+metric transformer. IEEE Transactions on Pattern Analysis
+and Machine Intelligence, 45(8):9806–9821, 2023. 2
+[38] Radu Bogdan Rusu, Nico Blodow, and Michael Beetz. Fast
+point feature histograms (fpfh) for 3d registration. In 2009
+IEEE international conference on robotics and automation,
+pages 3212–3217. IEEE, 2009. 2, 5, 16
+[39] Yukai Shi, Weiyu Li, Zihao Wang, Hongyang Li, Xingyu
+Chen, Ping Tan, and Lei Zhang. Scenemaker: Open-set 3d
+scene generation with decoupled de-occlusion and pose esti-
+mation model. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 27146–
+27156, 2026. 2
+[40] Yawar Siddiqui, Duncan Frost, Samir Aroudj, Armen
+Avetisyan, Henry Howard-Jenkins, Daniel DeTone, Pierre
+Moulon, Qirui Wu, Zhengqin Li, Julian Straub, et al.
+ShapeR: Robust conditional 3D shape generation from ca-
+sual captures. arXiv preprint arXiv:2601.11514, 2026. 1, 3,
+5, 6, 7, 8, 13, 14, 15, 16
+[41] Stefan Stojanov, Anh Thai, and James M Rehg. Using shape
+to categorize: Low-shot learning with an explicit shape bias.
+In 2021 IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 1798–1808. IEEE, 2021. 1,
+6, 12
+[42] Jiaming Sun,
+Zihao Wang,
+Siyu Zhang,
+Xingyi He,
+Hongcheng Zhao, Guofeng Zhang, and Xiaowei Zhou.
+Onepose: One-shot object pose estimation without cad mod-
+els. In 2022 IEEE/CVF Conference on Computer Vision and
+Pattern Recognition (CVPR), pages 6815–6824. IEEE, 2022.
+2
+[43] Tao Sun, Liyuan Zhu, Shengyu Huang, Shuran Song, and
+Iro Armeni. Rectified point flow: Generic point cloud pose
+estimation. Advances in Neural Information Processing Sys-
+tems, 38:168960–168989, 2026. 3
+[44] Yang-Tian Sun, Tianjia Liu, Zehuan Huang, Yi-Hua Huang,
+Xiaoyang Lyu, Ziyi Yang, Zi-Xin Zou, Yuan-Chen Guo,
+Yan-Pei Cao, and Xiaojuan Qi. Mira-Scene: Pixel-aligned
+layouts for generative 3D scene reconstruction.
+arXiv
+preprint arXiv:2609.23796, 2026. 1, 2, 5, 6, 7, 8, 13, 14,
+15, 16
+[45] Luming Tang, Menglin Jia, Qianqian Wang, Cheng Perng
+Phoo, and Bharath Hariharan.
+Emergent correspondence
+10
+
+
+from image diffusion. Advances in neural information pro-
+cessing systems, 36:1363–1389, 2023. 3
+[46] Dmitry Tochilkin, David Pankratz, Zexiang Liu, Zixuan
+Huang, Adam Letts, Yangguang Li, Ding Liang, Christian
+Laforte, Varun Jampani, and Yan-Pei Cao. Triposr: Fast 3d
+object reconstruction from a single image. arXiv preprint
+arXiv:2403.02151, 2024. 2
+[47] Stephen Tyree, Jonathan Tremblay, Thang To, Jia Cheng,
+Terry Mosier, Jeffrey Smith, and Stan Birchfield. 6-dof pose
+estimation of household objects for robotic manipulation:
+An accessible dataset and benchmark. In International Con-
+ference on Intelligent Robots and Systems (IROS), 2022. 17
+[48] Shinji Umeyama. Least-squares estimation of transformation
+parameters between two point patterns. IEEE TPAMI, 13(4):
+376–380, 1991. 5, 16
+[49] Chen Wang, Danfei Xu, Yuke Zhu, Roberto Mart´ın-Mart´ın,
+Cewu Lu, Li Fei-Fei, and Silvio Savarese.
+Densefusion:
+6d object pose estimation by iterative dense fusion.
+In
+2019 IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 3338–3347. IEEE, 2019. 2
+[50] Gu Wang, Fabian Manhardt, Federico Tombari, and Xi-
+angyang Ji.
+Gdr-net: Geometry-guided direct regression
+network for monocular 6d object pose estimation. In 2021
+IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR), pages 16606–16616. IEEE, 2021. 2
+[51] He Wang, Srinath Sridhar, Jingwei Huang, Julien Valentin,
+Shuran Song, and Leonidas J Guibas. Normalized object co-
+ordinate space for category-level 6d object pose and size esti-
+mation. In 2019 IEEE/CVF Conference on Computer Vision
+and Pattern Recognition (CVPR), pages 2637–2646. IEEE,
+2019. 2
+[52] Ruicheng Wang, Sicheng Xu, Yue Dong, Yu Deng, Jianfeng
+Xiang, Zelong Lv, Guangzhong Sun, Xin Tong, and Jiaolong
+Yang. MoGe-2: Accurate monocular geometry with metric
+scale and sharp details. Advances in Neural Information Pro-
+cessing Systems, 38:35928–35959, 2026. 1, 2, 5, 12
+[53] Bowen Wen, Jonathan Tremblay, Valts Blukis, Stephen
+Tyree, Thomas M¨uller, Alex Evans, Dieter Fox, Jan Kautz,
+and Stan Birchfield. BundleSDF: Neural 6-DoF tracking and
+3D reconstruction of unknown objects. In 2023 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 606–617. IEEE, 2023. 2
+[54] Bowen Wen, Wei Yang, Jan Kautz, and Stan Birchfield.
+FoundationPose: Unified 6D pose estimation and tracking of
+novel objects. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 17868–
+17879, 2024. 1, 2, 5, 6, 7
+[55] Tong Wu, Jiarui Zhang, Xiao Fu, Yuxin Wang, Jiawei Ren,
+Liang Pan, Wayne Wu, Lei Yang, Jiaqi Wang, Chen Qian,
+et al.
+Omniobject3d: Large-vocabulary 3d object dataset
+for realistic perception, reconstruction and generation.
+In
+2023 IEEE/CVF Conference on Computer Vision and Pat-
+tern Recognition (CVPR), pages 803–814. IEEE, 2023. 1, 6,
+12, 17
+[56] Jiatong Xia, Zicheng Duan, Anton van den Hengel, and
+Lingqiao Liu. Points-to-3d: Structure-aware 3d generation
+with point cloud priors. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition,
+pages 19928–19939, 2026. 3
+[57] Jianfeng Xiang, Zelong Lv, Sicheng Xu, Yu Deng, Ruicheng
+Wang, Bowen Zhang, Dong Chen, Xin Tong, and Jiaolong
+Yang. Structured 3D latents for scalable and versatile 3D
+generation. In Proceedings of the Computer Vision and Pat-
+tern Recognition Conference, pages 21469–21480, 2025. 1,
+2, 15
+[58] Yu Xiang, Tanner Schmidt, Venkatraman Narayanan, and
+Dieter Fox. Posecnn: A convolutional neural network for
+6d object pose estimation in cluttered scenes. arXiv preprint
+arXiv:1711.00199, 2017. 2, 17
+[59] Jiale Xu, Weihao Cheng, Yiming Gao, Xintao Wang,
+Shenghua Gao, and Ying Shan. Instantmesh: Efficient 3d
+mesh generation from a single image with sparse-view large
+reconstruction models.
+arXiv preprint arXiv:2404.07191,
+2024. 2
+[60] Kaixin Yao, Longwen Zhang, Xinhao Yan, Yan Zeng, Qix-
+uan Zhang, Lan Xu, Wei Yang, Jiayuan Gu, and Jingyi Yu.
+Cast: Component-aligned 3d scene reconstruction from an
+rgb image. ACM Transactions on Graphics (TOG), 44(4):
+1–19, 2025. 2
+[61] Biao Zhang, Jiapeng Tang, Matthias Niessner, and Peter
+Wonka. 3DShape2VecSet: A 3D shape representation for
+neural fields and generative diffusion models. ACM Trans-
+actions On Graphics (TOG), 42(4):1–16, 2023. 2, 3, 15
+[62] Junyi Zhang, Charles Herrmann, Junhwa Hur, Luisa Pola-
+nia Cabrera, Varun Jampani, Deqing Sun, and Ming-Hsuan
+Yang. A tale of two features: Stable diffusion complements
+dino for zero-shot semantic correspondence.
+Advances in
+Neural Information Processing Systems, 36:45533–45547,
+2023. 3
+[63] Jiyao Zhang, Mingdong Wu, and Hao Dong. Genpose: Gen-
+erative category-level object pose estimation via diffusion
+models. arXiv preprint arXiv:2306.10531, 2023. 2
+[64] Jiyao Zhang, Weiyao Huang, Bo Peng, Mingdong Wu, Fei
+Hu, Zijian Chen, Bo Zhao, and Hao Dong. Omni6dpose:
+A benchmark and model for universal 6d object pose esti-
+mation and tracking. In European Conference on Computer
+Vision, pages 199–216. Springer, 2024. 8
+[65] Jinyu Zhang, Haitao Lin, Jiashu Hou, Xiangyang Xue, and
+Yanwei Fu. F2g-pose: Geometry-aware foundation feature
+lifting for direct rgb-d category-level object pose estimation.
+arXiv preprint arXiv:2610.31623, 2026. 2, 6, 8
+[66] Longwen Zhang, Ziyu Wang, Qixuan Zhang, Qiwei Qiu,
+Anqi Pang, Haoran Jiang, Wei Yang, Lan Xu, and Jingyi Yu.
+Clay: A controllable large-scale generative model for creat-
+ing high-quality 3d assets. ACM Transactions On Graphics
+(TOG), 43(4):1–20, 2024. 2
+[67] Zibo Zhao, Zeqiang Lai, Qingxiang Lin, Yunfei Zhao,
+Haolin Liu, Shuhui Yang, Yifei Feng, Mingxin Yang, Sheng
+Zhang, Xianghui Yang, et al. Hunyuan3d 2.0: Scaling diffu-
+sion models for high resolution textured 3d assets generation.
+arXiv preprint arXiv:2501.12202, 2025. 2
+[68] Junsheng Zhou, Yu-Shen Liu, and Zhizhong Han. Zero-shot
+scene reconstruction from single images with deep prior as-
+sembly.
+Advances in Neural Information Processing Sys-
+tems, 37:39104–39127, 2024. 2
+11
+
+
+Appendix
+0
+1
+2
+3
+4
+5
+mean pose cost (%)
+0
+1
+2
+3
+4
+5
+mean CD-oracle (%)
+below the floor
+better placement
+better shape
+Synthetic, GT depth
+SAM 3D
+CUPID
+Pixal3D
+Mira-Scene
+ShapeR
+HY3D-Omni
+HY3D-2.1 + Reg.
+Trac3R
+0
+1
+2
+3
+4
+5
+6
+mean pose cost (%)
+0
+1
+2
+3
+4
+5
+6
+mean CD-oracle (%)
+below the floor
+better placement
+better shape
+Synthetic, MoGe-2 depth
+SAM 3D
+CUPID
+Pixal3D
+Mira-Scene
+ShapeR
+HY3D-Omni
+HY3D-2.1 + Reg.
+Trac3R
+0.0
+2.5
+5.0
+7.5
+10.0
+12.5
+15.0
+mean pose cost (mm)
+0
+2
+4
+6
+8
+10
+12
+14
+16
+mean CD-oracle (mm)
+below the floor
+better placement
+better shape
+HANDAL, MoGe-2 depth
+SAM 3D
+CUPID
+Pixal3D
+Mira-Scene
+ShapeR
+HY3D-2.1 + Reg.
+Trac3R
+0.0
+2.5
+5.0
+7.5
+10.0
+12.5
+15.0
+mean pose cost (mm)
+0
+2
+4
+6
+8
+10
+12
+14
+16
+mean CD-oracle (mm)
+below the floor
+better placement
+better shape
+BOP, sensor depth
+SAM 3D
+CUPID
+Pixal3D
+Mira-Scene
+ShapeR
+Trac3R
+0
+1
+2
+3
+4
+5
+6
+mean pose cost (%)
+0
+1
+2
+3
+4
+5
+6
+mean CD-oracle (%)
+below the floor
+better placement
+better shape
+BlendSwap, GT depth
+SAM 3D
+Pixal3D
+Mira-Scene
+ShapeR
+Trac3R
+direct regression
+pixel-grounded
+point-grounded
+generate, then register
+Trac3R (ours)
+contour lines of CD
+below the CD-oracle floor
+Legend
+Figure S1. Shape error against placement error. Each point is one method on one benchmark. The CD-oracle scores the shape alone.
+The pose cost measures the error caused by suboptimal pose estimation (see Sec. A). The two add up to the CD, so the dotted lines are
+contour lines of CD. The red line passes through Trac3R. The gray band marks the CD floor of a perfect shape. Table S1 reports the
+numbers and the medians.
+This appendix is organized as follows:
+• Section A splits the error of each method into shape and
+pose, explains where the advantage of Trac3R comes
+from, and shows more qualitative results.
+• Section B breaks down the runtime into stages.
+• Section C ablates the main design choices and the number
+of tracers.
+• Section D analyzes failure cases.
+• Section E gives further implementation details.
+A. Shape and pose error analysis
+The CD (Chamfer distance) that ranks the methods in
+Tabs. 1 to 4 is low only if the shape is right and in the right
+place. To see which of the two errors each method makes,
+we split the CD of every case into two parts. CD-oracle
+is the CD after the similarity transform that best aligns the
+predicted shape to the ground truth shape, found by multi-
+start ICP, which removes the impact of pose estimation and
+only evaluates the shape quality. Pose cost is the CD minus
+the CD-oracle of the same case; it scores the error caused by
+sub-optimal placement, and it is zero for a perfectly placed
+shape. We use pose cost, instead of distance to a ground
+truth pose label, as the pose metric, because it does not
+suffer from the pose ambiguity of objects with symmetric
+shapes. Both are in the unit of the CD, and lower is bet-
+ter. For the synthetic objects, we average over Toys4K [41],
+GSO [5] and OmniObject3D [55], separately for GT and
+MoGe-2 [52] depth. Figure S1 places every method in the
+plane of the two errors, using means, which add up to the
+mean CD (the medians do not). Table S1 gives the medians
+and means; the text cites medians.
+The CD compares two finite samplings of surfaces. Two
+samplings of the same ground-truth surface therefore give a
+12
+
+
+Synthetic
+Synthetic
+HANDAL
+BOP
+BlendSwap
+Group
+Method
+GT depth, %
+MoGe-2 depth, %
+MoGe-2 depth, mm
+sensor depth, mm
+GT depth, %
+CD-oracle (shape)
+Generate, then register HY3D-2.1 [17] + Reg.
+2.39 / 3.34
+2.40 / 3.35
+4.91 / 6.20
+–
+–
+Direct regression
+SAM 3D [4]
+2.09 / 2.55
+2.11 / 2.60
+4.68 / 5.62
+3.92 / 5.25
+2.27 / 2.64
+Pixel-grounded
+CUPID [14]
+2.38 / 3.22
+2.38 / 3.22
+5.43 / 6.80
+7.91 / 9.79
+–
+Pixal3D [22]
+2.36 / 2.79
+2.36 / 2.79
+5.40 / 7.18
+6.03 / 7.41
+3.25 / 4.27
+Mira-Scene [44]
+2.35 / 2.72
+2.37 / 2.73
+5.50 / 7.17
+5.18 / 6.48
+2.18 / 2.63
+Point-grounded
+ShapeR [40]
+2.42 / 2.69
+3.17 / 3.53
+6.51 / 8.78
+5.77 / 6.59
+4.16 / 4.96
+HY3D-Omni [18]
+3.41 / 3.85
+4.15 / 4.91
+–
+–
+–
+Trac3R (ours)
+2.14 / 2.46
+2.37 / 2.68
+5.64 / 7.30
+5.05 / 6.10
+2.53 / 2.89
+Floor
+1.02
+1.02
+1.54
+1.62
+1.12
+Pose cost (placement)
+Generate, then register HY3D-2.1 [17] + Reg.
+1.05 / 4.24
+2.74 / 6.19
+7.20 / 16.11
+–
+–
+Direct regression
+SAM 3D [4]
+4.82 / 5.26
+4.86 / 5.27
+8.28 / 13.82
+5.38 / 10.83
+1.64 / 2.39
+Pixel-grounded
+CUPID [14]
+1.47 / 2.59
+1.83 / 2.85
+8.67 / 13.55
+9.07 / 14.19
+–
+Pixal3D [22]
+0.26 / 0.93
+0.29 / 0.93
+2.16 / 5.67
+1.68 / 3.83
+0.97 / 2.32
+Mira-Scene [44]
+0.69 / 1.35
+0.86 / 1.45
+3.79 / 8.88
+1.86 / 4.13
+0.59 / 1.12
+Point-grounded
+ShapeR [40]
+0.15 / 0.51
+0.48 / 1.42
+0.39 / 1.64
+1.12 / 2.57
+0.86 / 5.31
+HY3D-Omni [18]
+0.35 / 0.98
+1.30 / 2.28
+–
+–
+–
+Trac3R (ours)
+0.28 / 0.85
+0.37 / 0.95
+0.92 / 2.39
+1.04 / 2.50
+0.45 / 1.01
+Table S1. The CD split into a shape error (CD-oracle) and a placement error (pose cost), as plotted in Fig. S1. Each cell is me-
+dian / mean over the cases of the benchmark; lower is better. Floor: the CD-oracle of a perfect shape. The synthetic columns pool Toys4K,
+GSO and OmniObject3D. –: no run on that benchmark. Bold: best; underline: second best.
+CD above zero. We call it the floor of CD-oracle, which is
+the lowest CD a perfect shape can reach.
+Overview.
+Figure S1 shows the same pattern on all five
+benchmarks. Trac3R lies in the bottom-left corner: no other
+method has both a better shape and a better placement. The
+direct-regression method (green) and the pixel-grounded
+methods (blue) lie to the right of Trac3R, meaning that their
+placement is worse, despite some have better shape accu-
+racy in certain tests. The point-grounded baselines (yellow)
+lie above Trac3R: their shapes are worse, while their place-
+ment is close to that of Trac3R in most panels. Trac3R thus
+has a shape quality close to that of the direct-regression and
+pixel-grounded methods, and a placement quality close to
+that of the point-grounded methods.
+Trac3R against the other point-grounded methods: bet-
+ter shapes.
+Trac3R, ShapeR and Hunyuan3D-Omni all
+take the observed points as input, but they generate the
+shape in different frames.
+ShapeR and Hunyuan3D-
+Omni [18] scale the observed points to fill their genera-
+tion volume, so the volume covers only the visible part of
+the object. When the hidden part extends beyond it, the
+complete shape does not fit, and these methods squeeze
+it into the volume (Fig. S2). Trac3R generates the shape
+in an object-centric frame, so the visible part does not
+limit the shape. Table S2 splits the synthetic objects by
+whether the complete ground-truth object fits in the volume
+of ShapeR. When it fits, ShapeR and Trac3R have shapes
+of similar quality. When it does not, the shapes of ShapeR
+and Hunyuan3D-Omni degrade much more than the shape
+of Trac3R, which degrades as little as those of the pixel-
+grounded methods. With MoGe-2 depth, more objects do
+not fit, which is one reason why the point-grounded base-
+lines lose more shape quality than Trac3R with predicted
+depth. On the placement, Trac3R is on par with ShapeR
+(Tab. S1).
+Trac3R
+against
+the
+direct-regression
+and
+pixel-
+grounded methods: better placement.
+Trac3R reads its
+pose from the traced tokens, which are tied to the observed
+points. These methods estimate the placement in a separate
+step: SAM 3D [4] regresses it, and the pixel-grounded
+CUPID [14], Pixal3D [22] and Mira-Scene fit their output
+to the depth. On the synthetic objects with GT depth, for
+example, the median pose cost of Trac3R is 0.28, against
+4.82 for SAM 3D. Only Pixal3D places as well as Trac3R,
+on the isolated, fully visible synthetic objects, where fitting
+the scale and the distance along the ray suffices; on the real
+objects and the scenes, Trac3R places better. On the shape,
+SAM 3D is ahead of Trac3R, most clearly on real images
+(4.68 against 5.64 mm on HANDAL [7], 3.92 against
+13
+
+
+Input
+GT
+ShapeR
+HY3D-Omni
+Trac3R (ours)
+Figure S2. Why the point-grounded baselines lose shape quality. ShapeR and Hunyuan3D-Omni scale the observed points (blue) to fill
+their generation volume (wire cube), so the volume covers only the visible part of the object. For these shown objects, the hidden part of
+the ground truth shape extends beyond the volume (orange: the GT surface outside the volume of ShapeR). The two baselines squeeze the
+complete shape into the volume, while Trac3R generates in an object-centric frame and completes the hidden part. Each method is shown
+from the camera and from a view turned by 80◦.
+GT depth
+MoGe-2 depth
+Group
+Method
+fits
+does not fit
+∆
+fits
+does not fit
+∆
+cases
+838
+324
+515
+635
+Point-
+grounded
+ShapeR [40]
+2.25
+3.78
++1.53 2.61
+4.56
++1.95
+HY3D-Omni [18] 3.01
+5.84
++2.83 3.28
+6.63
++3.34
+Trac3R (ours)
+2.32
+2.75
++0.42 2.31
+3.01
++0.70
+Pixel-
+grounded
+CUPID [14]
+2.85
+4.12
++1.27 2.63
+3.74
++1.11
+Pixal3D [22]
+2.57
+3.13
++0.56 2.42
+3.15
++0.73
+Mira-Scene [44]
+2.56
+2.95
++0.40 2.29
+3.02
++0.72
+Table S2.
+Shape quality on the synthetic objects, split by
+whether the complete object fits in the generation volume of
+ShapeR, a unit cube that the visible points are normalized to (the
+situation of Fig. S2). Fits: the whole GT surface lies inside this
+cube; does not fit: more than 5% of it lies outside; ∆: the differ-
+ence between the former two columns, which is the quality that
+a method loses when the object does not fit. The point-grounded
+baselines lose the most, and Trac3R loses as little as the pixel-
+grounded methods. The split is the same for every method, and
+each method keeps its own normalization. Each cell is the mean
+CD-oracle (shape error, Sec. A), in %; lower is better. Bold: best;
+underline: second best, per column.
+5.05 mm on BOP [9, 10]). This shows the room left for
+improving the shape quality of Trac3R.
+Trac3R against its base model.
+Trac3R is fine-tuned
+from the Hunyuan3D-2.1 family [17] (Sec. E). Registering
+the shapes of Hunyuan3D-2.1 to the depth (Hunyuan3D-2.1
++ Reg.) gives a shape close to that of Trac3R, but a much
+worse placement: a mean pose cost of 4.24 against 0.85 on
+the synthetic objects with GT depth. The gain of Trac3R
+over its base model thus lies in the placement.
+Qualitative results.
+Figures S5 to S7 show more single
+objects and full frames, in the layouts of Figs. 3 and 4. The
+color of the estimated mesh indicates the error between the
+estimated shape at the estimated pose and the ground truth
+shape at the ground truth pose.
+B. Runtime breakdown
+Table S3 and Fig. S3 split the runtimes of Fig. 1 into stages.
+Trac3R takes 2.75 s per object and is faster than every base-
+line on all 20 objects, for three reasons:
+• Denoising is fast. Denoising is the stage that generates
+the latent. Trac3R runs one denoiser on 512 tokens in
+1.16 s. For every baseline, denoising alone takes longer
+than the complete Trac3R pipeline, on all 20 objects.
+• Pose and post-processing cost almost nothing. The pose
+takes 1 ms, and Trac3R has no post-processing.
+• Decoding is not a bottleneck. It takes 1.33 s at the default
+resolution. With hierarchical decoding, Trac3R reaches a
+3853 grid in 2.43 s in total.
+Setup.
+We time every method at batch size 1 on the same
+20 GSO objects, after one warm-up object, on one NVIDIA
+RTX PRO 6000 Blackwell Max-Q GPU; stages that run on
+the CPU use an AMD Threadripper PRO 9975WX. Each
+method runs the settings of its GSO results in Tab. 1, and
+the GPU is synchronized before and after each stage. Model
+loading is not counted. Stages that only produce appearance
+(the Gaussian decoder of SAM 3D and Mira-Scene, the tex-
+ture model of Pixal3D) are removed, because the evaluated
+mesh does not use them. The numbers in the text are medi-
+ans. The tables also give the means, which lead to the same
+conclusions.
+14
+
+
+0
+10
+20
+30
+40
+50
+Runtime per object (s, mean of 20 objects)
+Trac3R
+CUPID
+SAM 3D
+Mira-Scene
+Pixal3D
+ShapeR
+Hunyuan3D-2.1 + Reg.
+Hunyuan3D-Omni
+2.75 s
+3.23 s
+5.37 s
+12.57 s
+13.26 s
+14.09 s
+27.20 s
+49.20 s
+Denoising
+Decoding
+Extraction
+Post-proc.
+Pose
+Other
+Figure S3. Where the runtime goes. Each bar is the mean runtime of one method per object, split into the stages that Sec. B defines. The
+denoising segment of every baseline is longer than the complete Trac3R bar. Table S3 reports the numbers.
+Method
+Latent
+Denoisers
+Denoising
+Decoding
+Extraction
+Post-proc.
+Pose
+Other
+Total
+SAM 3D [4]
+Voxels
+2
+4.69 / 5.03
+0.13 / 0.20
+0.031 / 0.033 0.004 / 0.004 0.002 / 0.002
+0.10 / 0.10
+4.96 / 5.37
+CUPID [14]
+Voxels
+2
+2.93 / 3.10
+0.042 / 0.050 0.025 / 0.027
+–
+0.013 / 0.015 0.026 / 0.034
+3.05 / 3.23
+Pixal3D [22]
+Voxels
+3
+9.23 / 9.63
+0.19 / 0.20
+0.004 / 0.004 0.006 / 0.007
+2.51 / 2.68
+0.71 / 0.74
+12.37 / 13.26
+Mira-Scene [44]
+Voxels
+2
+7.71 / 7.88
+0.16 / 0.21
+0.034 / 0.035
+4.42 / 4.21
+0.17 / 0.13
+0.10 / 0.10
+12.58 / 12.57
+ShapeR [40]
+VecSet
+1
+8.51 / 8.53
+3.28 / 3.27
+0.36 / 0.38
+1.79 / 1.84
+0.001 / 0.001
+0.06 / 0.06
+14.07 / 14.09
+HY3D-Omni [18]
+VecSet
+1
+11.43 / 11.41 33.04 / 33.03
+2.17 / 2.15
+2.19 / 2.14
+0.003 / 0.003
+0.48 / 0.47
+49.36 / 49.20
+HY3D-2.1 [17] + Reg. VecSet
+1
+10.75 / 10.73 14.11 / 14.11
+0.51 / 0.51
+–
+1.84 / 1.71
+0.13 / 0.13
+27.35 / 27.20
+Trac3R (ours)
+VecSet
+1
+1.16 / 1.16
+1.33 / 1.32
+0.06 / 0.06
+–
+0.001 / 0.001
+0.21 / 0.21
+2.75 / 2.75
+Table S3. Runtime per object, by stage, in seconds (median / mean over the same 20 GSO objects; lower is better). Section B defines the
+six stages and the timing setup. Latent: the kind of 3D latent that the method generates. Denoisers: the number of flow or diffusion models
+that run in sequence for one object. Total: the sum of the six stages on each object. –: the method has no such stage. Bold: best; underline:
+second best (Post-proc. is not ranked).
+Stages.
+We divide every pipeline into six stages, which
+are the columns of Tab. S3 and the segments of Fig. S3.
+Denoising generates the latent: it covers the condition en-
+coders and all denoisers, each a flow or diffusion model that
+runs through all of its denoising steps. Decoding evaluates
+the latent on a grid: it covers the latent decoders and, on
+a dense grid, the queries of the geometry decoder at every
+grid point. Extraction builds the mesh: marching cubes on
+a dense grid, FlexiCubes or a dual grid on the occupied vox-
+els. Post-processing is floater removal, hole filling and dec-
+imation. Pose places the shape in the camera frame. Other
+is data loading, pre-processing and export. The total is the
+sum of the six stages on each object.
+Two kinds of latent.
+The methods generate one of two
+kinds of 3D latent, which divide the work differently
+between denoising and decoding.
+The voxel methods
+(SAM 3D, CUPID, Pixal3D and Mira-Scene) all use the
+two-stage latent of TRELLIS [57]. A first denoiser gen-
+erates a dense, coarse voxel grid that marks the occupied
+voxels, and a second denoiser generates sparse latents on
+the occupied voxels only; Pixal3D generates these latents
+twice, at a coarse and then at a fine resolution. The decoder
+then evaluates only the occupied voxels. This sparsifica-
+tion keeps the second denoiser and the decoder efficient,
+at the cost of an additional denoiser. A VecSet latent [61]
+(ShapeR, Hunyuan3D-2.1, Hunyuan3D-Omni and Trac3R)
+is a set of tokens of fixed size, so one denoiser suffices; but
+the geometry decoder is queried at every point of a dense
+grid, and the decoding takes longer. Resolutions are not di-
+rectly comparable between the two kinds, because the cost
+also depends on the size of the latent and of the decoder.
+Within each kind they are, and Tab. S4 lists the latent and
+the decoded grid of every method.
+Denoising.
+Trac3R denoises in 1.16 s. Among the Vec-
+Set methods, the denoising time follows the number of to-
+kens: Trac3R denoises 512 tokens in 50 steps, the two Hun-
+yuan3D models denoise 4,096 tokens in 50 steps (10.75 s
+and 11.43 s), and ShapeR denoises 8,192 tokens in 25 steps
+15
+
+
+Method
+Generated latent
+Decoded grid
+Denoising (s)
+Decoding (s)
+Voxels
+SAM 3D [4]
+163×8, then 643×8
+2563, occupied voxels
+4.69 / 5.03
+0.13 / 0.20
+CUPID [14]
+163×16, then 643×8
+2563, occupied voxels
+2.93 / 3.10
+0.042 / 0.050
+Pixal3D [22]
+163×8, then 323×32, then 643×32
+10243, occupied voxels
+9.23 / 9.63
+0.19 / 0.20
+Mira-Scene [44]
+163×8, then 643×8
+2563, occupied voxels
+7.71 / 7.88
+0.16 / 0.21
+VecSet
+ShapeR [40]
+8192×64
+2573 dense (17.0 M points)
+8.51 / 8.53
+3.28 / 3.27
+HY3D-Omni [18]
+4096×64
+5133 dense (135.0 M points)
+11.43 / 11.41
+33.04 / 33.03
+HY3D-2.1 [17] + Reg.
+4096×64
+3853 dense (57.1 M points)
+10.75 / 10.73
+14.11 / 14.11
+Trac3R (ours)
+512×64
+1933 dense (7.2 M points)
+1.16 / 1.16
+1.33 / 1.32
+Table S4. The latent that each method generates and the grid that it decodes, which explain the denoising and decoding times of Tab. S3
+(last two columns). Among the VecSet methods, Trac3R generates the smallest latent and decodes the coarsest grid. Generated latent: for
+the voxel methods, the dense first-stage grid (cells per side3× channels), then the sparse latent grid(s), of which only the occupied cells are
+generated; for the VecSet methods, tokens × channels. Decoded grid: the grid that the surface is extracted from. Section B describes the
+two kinds of latent. Values are read from the released configurations and the timed runs.
+Grid decoding
+Queries (M) Denoising
+Dec. + extr.
+Total
+Dense 1933
+7.19
+1.16 / 1.16
+1.39 / 1.38
+2.75 / 2.75
+Dense 3853
+57.07
+1.19 / 1.19 11.38 / 11.35 12.98 / 12.97
+Hierarchical 3853
+4.01 / 4.15
+1.15 / 1.15
+0.97 / 1.03
+2.43 / 2.50
+Table S5. A finer grid does not make a slower Trac3R. Runtime
+of Trac3R per object with three ways to decode the grid (seconds,
+median / mean, as in Tab. S3). Dense 1933 is the default. Hier-
+archical decoding (see Sec. B) reaches 3853 with fewer queries
+than the default, and its meshes have the same number of faces as
+the dense 3853 meshes on all 20 objects. Queries: grid points at
+which the geometry decoder is evaluated, in millions. Dec. + extr.:
+decoding and marching cubes. Total also includes the pose and the
+other stages, so the columns do not add up to it.
+(8.51 s). The voxel methods need 2.93 s to 9.23 s for their
+two or three denoisers. CUPID, SAM 3D and Mira-Scene
+generate latents of almost the same size (CUPID adds 8
+channels for its pixel coordinates in the first stage), so their
+differences (2.93 s, 4.69 s and 7.71 s) come from their net-
+works and denoising settings. Pixal3D generates the largest
+latents, with three denoisers, and needs 9.23 s.
+Pose and post-processing.
+Trac3R reads the correspon-
+dences from the generated tokens and solves a closed-form
+fit [48], in 1 ms. SAM 3D regresses the pose and decodes
+it in 2 ms.
+ShapeR and Hunyuan3D-Omni generate the
+shape in a normalized frame of the points, so their pose
+stage only inverts this normalization, in 1 ms and 3 ms. The
+other methods also fit the pose after generation, and the
+cost depends on what the fit uses. Like Trac3R, CUPID
+and Mira-Scene fit correspondences that the generator out-
+puts, in 13 ms and 0.17 s. Pixal3D and Hunyuan3D-2.1 +
+Reg. must first find correspondences on the generated mesh:
+Pixal3D renders the mesh to fit it to the depth (2.51 s), and
+Hunyuan3D-2.1 + Reg. matches FPFH features [38] be-
+tween the mesh and the observed points with RANSAC be-
+fore ICP (1.84 s). Trac3R exports the extracted mesh with-
+out clean-up, whereas Mira-Scene, Hunyuan3D-Omni and
+ShapeR spend 4.42 s, 2.19 s and 1.79 s on post-processing.
+Decoding.
+Trac3R decodes more slowly than the voxel
+methods: 1.33 s against at most 0.19 s. The voxel meth-
+ods sparsify their latent between the two denoisers for ef-
+ficiency, so that the second denoiser and the decoder pro-
+cess only the occupied voxels. A VecSet latent is already
+compact (512 tokens in Trac3R), so its denoising needs
+no such step, and the dense grid enters only at decoding,
+which can also be accelerated by hierarchical decoding (see
+below). Even with the dense default grid, denoising and
+decoding together take 2.49 s in Trac3R, against 2.98 s in
+CUPID, the fastest baseline, and 4.81 s to 44.47 s in the
+others. Among the voxel methods, Pixal3D decodes the
+finest grid (10243) and takes the longest (0.19 s). Among
+the VecSet methods, the decoding time follows the number
+of grid points: 1.33 s for 7.2 million points (1933, Trac3R),
+3.28 s for 17.0 million (2573, ShapeR), 14.11 s for 57.1 mil-
+lion (3853, Hunyuan3D-2.1) and 33.04 s for 135.0 million
+(5133, Hunyuan3D-Omni). This is 0.18 s to 0.25 s per mil-
+lion points in all four, so the grid resolution, and not the
+method, sets the decoding cost.
+A finer grid does not make Trac3R slow (Tab. S5). A
+dense 3853 grid takes 12.98 s in total. Hierarchical decod-
+ing instead evaluates a coarse grid and refines only the cells
+near the surface, and marching cubes [30] then runs on the
+evaluated cells. It reaches 3853 with 4.0 million queries in
+2.43 s in total, which is faster than the dense 1933 default on
+15 of the 20 objects, and its meshes have the same number
+of faces as the dense 3853 meshes. Hierarchical decoding
+thus restricts the work to the surface, as the sparsification of
+the voxel methods does, but it does so during decoding and
+needs no additional denoiser.
+16
+
+
+OmniObject3D, CD (%)
+YCB-V, CD (mm)
+HOPE, CD (mm)
+Variant
+GT depth
+MoGe-2 depth
+Sensor depth
+Sensor depth
+W/o pixel features on tracers
+3.32 / 4.05
+3.35 / 3.93
+5.10 / 6.60
+4.78 / 6.47
+Trained with ground-truth depth
+2.25 / 2.52
+3.19 / 3.97
+6.17 / 7.45
+5.54 / 6.91
+Default
+3.02 / 3.68
+3.16 / 3.83
+4.68 / 5.85
+4.62 / 5.97
+Table S6. Ablation of two design choices. Each variant changes one choice of the default setting (last row) and is trained with the same
+schedule. Without the pixel features on the tracers (Sec. 3.3), the error increases on all four test sets. Training with GT depth gives the
+lowest error when the test depth is also GT, but the highest error with real sensor depth. CD as median / mean; lower is better. Bold: best
+per column.
+16
+32
+64
+128
+(def.)
+256
+Number of tracers K
+2.5
+3.0
+3.5
+4.0
+CD (%)
+3.72
+3.41
+3.27
+3.02
+2.81
+4.22
+4.12
+3.78
+3.68
+3.63
+OmniObject3D, GT depth
+16
+32
+64
+128
+(def.)
+256
+Number of tracers K
+3.0
+3.5
+4.0
+CD (%)
+3.43
+3.37
+3.26
+3.16
+3.07
+3.95
+4.04
+4.03
+3.83
+3.78
+OmniObject3D, MoGe-2 depth
+16
+32
+64
+128
+(def.)
+256
+Number of tracers K
+5
+6
+7
+CD (mm)
+5.78
+5.07
+4.78
+4.68
+5.03
+6.70
+6.43
+5.82
+5.85
+6.32
+YCB-V, sensor depth
+16
+32
+64
+128
+(def.)
+256
+Number of tracers K
+5
+6
+CD (mm)
+5.24
+4.73
+4.78
+4.62
+4.68
+6.43
+6.16
+6.01
+5.97
+6.16
+HOPE, sensor depth
+Median
+Mean
+Figure S4. Effect of the number of tracers K (Sec. 3.3), on the test sets of Tab. S6. Each point is a model that is trained and tested with
+that K, with other configurations kept the same as the default setting (K = 128). With fewer tracers than the default, the median CD is
+higher on all four sets. With 256 tracers, the CD decreases on the synthetic OmniObject3D but increases on the real YCB-V and HOPE.
+Speed and accuracy.
+Trac3R is fast in part because its
+configuration is light: among the VecSet methods, it has
+the most compact latent and the coarsest default grid. All
+accuracy results of this paper use this configuration, with
+the dense 1933 grid. With it, Trac3R is the most accurate
+method on the object benchmarks and on par with the scene-
+specific Mira-Scene on scenes (Tabs. 1 to 4); Sec. A shows
+that no other method has both a better shape and a better
+placement. A compact latent and a coarse grid thus suffice
+for an accurate shape and an accurate placement, and hier-
+archical decoding gives a finer mesh when an application
+needs one.
+C. Ablation study
+Table S6 ablates two major design choices on OmniOb-
+ject3D [55] with GT and MoGe-2 depth input, and on the
+YCB-V [58] and HOPE [47] datasets with sensor depth in-
+put. Without the DINOv2 [34] feature feeding into each
+depth anchor (Sec. 3.3), a tracer only carries geometric in-
+formation, and the error increases on all four sets. Training
+with ground-truth depth instead of the MoGe-2 point map
+performs the best when the test depth is also ground truth,
+while the lead disappears with MoGe-2 depth input, and the
+model significantly underperforms with sensor depth input.
+The model never sees imperfect observations in training,
+and does not transfer to real sensor depth.
+Figure S4 varies the number of tracers K on the same
+data. Below 128, the median error is higher than with the
+default on all four sets, and highest with 16 tracers; on
+YCB-V and HOPE, 64 tracers are close to the default. With
+256 tracers, the error decreases on OmniObject3D, most
+with GT depth, but increases on YCB-V and HOPE. In-
+creasing the tracers above 128 thus only help on synthetic
+data when the visibility is ideal. We use 128 tracers as we
+prioritize the real-world performance.
+D. Failure case analysis
+Figures S8 and S9 show failure cases, where at least one
+baseline has a lower CD than Trac3R. The failures point
+to four limitations, each of which hints a direction for im-
+provement:
+• Uncertain hidden side.
+The observed points constrain
+only the visible surface, so the hidden side comes from
+the object prior of the generator. Where this prior is not
+strong enough, the generation does not settle on one plau-
+sible completion, and the hidden side is incomplete or has
+17
+
+
+artifacts: the boot, the sandwich and the two pots (Fig. S8,
+rows 2 and 4–6). A stronger shape prior is the direct rem-
+edy. Trac3R generates 512 latent tokens, against 4,096 in
+its base model (Sec. B), and SAM 3D reconstructs better
+shapes on real images (Sec. A), which leaves room for a
+larger latent or a stronger generator.
+• Missing scene context. Some hidden extents are ambigu-
+ous for the object alone but follow from its surroundings.
+In Fig. S9 (row 3), the front of the table does not tell
+how deep the table is, but the wall behind it bounds this
+depth. Trac3R reconstructs each object from its own crop
+and points only. Conditioning on the background around
+the object, or reconstructing the objects of a scene jointly,
+could resolve such cases.
+• Wrong placement. In some cases the shape is right but
+its placement is wrong: the train (Fig. S8, row 3) and the
+chair (Fig. S9, row 2). The pose is a closed-form fit to
+the correspondences of the tracers, so a group of tracers
+that land on the wrong part of the generated shape moves
+the whole object. A robust fit that rejects inconsistent cor-
+respondences, or a check of the placed shape against the
+observed points followed by a refit, could catch these er-
+rors.
+• Inputs outside the training distribution. Every training
+object is one connected shape under one mask. A mask
+that holds several separate parts never occurs in training,
+and Trac3R then generates unexpected pieces (Fig. S8,
+row 1).
+Appearance can also be out of distribution:
+Trac3R underperforms in ITODD, whose grayscale im-
+ages of metal parts differ from the other datasets, and
+Trac3R produces fragmented shapes there (Fig. S9, row
+1). Training on multi-part objects and on a wider range of
+image appearance could address both.
+E. Implementation details
+Initialization.
+The
+VAE
+starts
+from
+the
+released
+Hunyuan3D-2.1 VAE [17]. In Stage 1, we add LoRA of
+rank 8 and scale 16 to its encoder and keep the decoder
+frozen. The DiT starts from the 2048-token checkpoint of
+Hunyuan3D-2.1-Small, released with HY3D-Bench [16].
+This DiT generates the latent of the same VAE, and it is
+smaller than the DiT of the Hunyuan3D-2.1 release.
+Token count.
+We fine-tune this DiT with 512 shape to-
+kens instead of 2048, for three reasons. First, HY3D-Bench
+trains the DiT progressively with 512, then 2048 tokens, so
+512 tokens are part of the training history of this checkpoint.
+Second, the VAE has no fixed token count: its encoder takes
+the number of query points as an input, and our Stage 1 VAE
+reconstructs shapes from 512 tokens nearly as well as from
+2048. Third, the cost of the DiT increases with the number
+of tokens, so 512 tokens keep training and denoising fast
+(Sec. B).
+DiT training.
+We use AdamW with a batch of 80 per
+GPU on two GPUs. The learning rate is 5 × 10−5 for the
+pretrained weights and 5 × 10−4 for the new layers. At step
+40k, we decrease both learning rates by a factor of 10, and
+we use the checkpoint at step 60k. At test time, we sample
+with 50 Euler steps and a classifier-free guidance scale of 5.
+Depth screening.
+We screen sensor depth and MoGe-2
+point maps, in training and at test time; GT depth is used as
+it is. (1) To correct the scale of MoGe-2, which does not re-
+cover metric scale reliably, we fit its depth to the reference
+depth in the mask region by scaling and shifting. (2) To
+remove the isolated points that appear at depth edges, sta-
+tistical outlier removal drops a point when its mean distance
+to its 16 nearest neighbors is more than the median plus two
+robust standard deviations. (3) To remove detached groups
+of points, such as background seen through the edge of the
+mask, a cluster screen links points closer than six times the
+median point spacing and keeps every component whose
+nearest point lies within half the extent of the largest com-
+ponent. (4) To handle objects with little valid sensor depth,
+where the largest component can be the background inside
+the mask, a fallback runs, on sensor depth only, if the cluster
+screen would keep less than 70% of the points. Because the
+background is always behind the object, the fallback sorts
+the points by depth instead, splits them where the depth in-
+creases by more than 5% of the median depth, and keeps
+the nearest group. To skip stray points in front of the object,
+this group must hold at least 5% of the points. MoGe-2
+point maps are dense and do not need the fallback. A guard
+keeps all points when fewer than 64 would remain.
+18
+
+
+0
+≥5
+Input
+Observed depth
+SAM 3D
+Mira-Scene
+ShapeR
+Trac3R (ours)
+GT
+Distance to the GT surface (percent of the GT longest side)
+Figure S5. More single objects. Rows 1–2: GSO, rows 3–4: OmniObject3D, rows 5–6: Toys4K, all with GT depth. Rows 7–8: real
+objects with MoGe-2 depth (from HANDAL). Same layout and colors as Fig. 3: every mesh is placed with its predicted pose, with the
+observed point cloud in blue, and is colored by its distance to the GT surface. Each column shows the camera view and a view turned by
+70◦around the object.
+Input
+Observed depth
+SAM 3D
+Mira-Scene
+ShapeR
+Trac3R (ours)
+GT
+0
+≥5
+Distance to the nearest GT object surface (percent of that object’s longest side)
+Figure S6. More real object piles with sensor depth (from HOPE), visualized from the camera. Same layout and colors as Fig. 4.
+19
+
+
+Input
+Observed depth
+SAM 3D
+Mira-Scene
+ShapeR
+Trac3R (ours)
+GT
+0
+≥5
+Distance to the nearest GT object surface (percent of that object’s longest side)
+Figure S7. More scenes with GT depth (from BlendSwap). Each scene is visualized from the camera (upper row) and from straight above
+(lower row). Same layout and colors as Fig. S6.
+20
+
+
+0
+≥5
+Input
+Observed depth
+SAM 3D
+Mira-Scene
+ShapeR
+Trac3R (ours)
+GT
+Distance to the GT surface (percent of the GT longest side)
+Figure S8. Failure cases on single objects: on each row, at least one baseline has a lower CD than Trac3R. Section D discusses the
+limitations that they show. Rows 1–4: synthetic objects with GT depth (from GSO and Toys4K). Rows 5–6: real objects with MoGe-2
+depth (from HANDAL). Same layout and colors as Fig. S5.
+Input
+Observed depth
+SAM 3D
+Mira-Scene
+ShapeR
+Trac3R (ours)
+GT
+0
+≥5
+Distance to the nearest GT object surface (percent of that object’s longest side)
+Figure S9. Failure cases on full frames: on each row, at least one baseline has a lower mean CD over the objects of the frame than Trac3R
+(discussed in Sec. D). Row 1: industrial parts with sensor depth (from ITODD), visualized from the camera. Rows 2–3: scenes with GT
+depth (from BlendSwap), visualized from straight above. Same layout and colors as Figs. S6 and S7.
+21

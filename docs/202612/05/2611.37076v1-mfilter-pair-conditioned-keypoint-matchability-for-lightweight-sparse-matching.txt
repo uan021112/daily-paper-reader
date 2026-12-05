@@ -1,0 +1,907 @@
+MFilter: Pair-Conditioned Keypoint Matchability
+for Lightweight Sparse Matching
+Xinpeng Zhu†, Zhixiong Zhang†, and Wentao Cheng
+Beijing Normal-Hong Kong Baptist University, Zhuhai 519087, China
+{u430026305,u430026285}@mail.bnbu.edu.cn, wentaocheng@bnbu.edu.cn
+Abstract. Lightweight sparse matching produces compact correspon-
+dences for geometric estimation, but descriptor similarity and per-image
+detector confidence do not fully capture reliability for a particular image
+pair. We introduce MFilter, a pair-conditioned keypoint matchability fil-
+ter for a fixed sparse candidate set. A shared head predicts keypoint-side
+scores and symmetrically fuses them with descriptor similarity before
+ranking and selection, leaving feature extraction, MNN matching, and
+geometric estimation unchanged. Controlled XFeat experiments show a
+modest aggregate pose-AUC gain over similarity filtering at the same
+retention ratio. Additional experiments retrain the same formulation on
+SuperPoint, ALIKED, and DISK: retained-set inlier ratios improve, while
+pose gains depend on the backbone and strong handcrafted controls re-
+main competitive. Sequence-disjoint HPatches retraining improves corre-
+spondence statistics, while homography-AUC changes remain small and
+mixed. The small scoring head adds modest measured latency, while the
+full pairwise-similarity workspace remains a memory limitation. These
+results support a compact reliability module while highlighting a distinc-
+tion between correspondence quality and downstream geometric utility.
+Keywords: Local feature matching · Match reliability · Sparse match-
+ing · Relative pose estimation
+1
+Introduction
+Local feature matching underpins two-view geometry, visual localization, 3D re-
+construction, and visual measurement. In many deployed or resource-constrained
+settings, the relevant question is not only which matcher is most accurate, but
+which matcher provides stable geometric evidence at low latency and memory
+cost. Lightweight sparse pipelines remain useful for this reason: they produce
+compact correspondence sets that can be passed directly to robust pose solvers,
+and they avoid the cost of dense correlation or deep cross-image reasoning.
+The same design choices that make lightweight sparse pipelines efficient can
+weaken their reliability estimates. Many such methods rely on local CNN fea-
+tures, compact descriptors, and simple mutual-nearest-neighbor matching. Lim-
+ited receptive fields and per-image detector scores are effective for speed, but they
+† These authors contributed equally.
+arXiv:2611.37076v1  [cs.CV]  27 Nov 2026
+
+
+2
+X. Zhu, Z. Zhang, and W. Cheng
+give little direct evidence about whether a detected point is matchable for the
+current image pair. Descriptor similarity measures local appearance agreement;
+it does not fully encode ambiguity with respect to competing matches, local
+spatial support, or downstream geometric utility. Thus, single-image confidence
+and descriptor agreement are useful but incomplete proxies for pair-conditioned
+reliability.
+One route to stronger matching is richer cross-image reasoning. Learned
+sparse matchers such as SuperGlue and LightGlue model interactions among
+detected local features [8, 18], while detector-free and dense methods such as
+LoFTR and Efficient LoFTR reason over image feature maps [19,24]. These ap-
+proaches are powerful, but they either replace the lightweight matching stage
+or add nontrivial computation. We therefore study a complementary question:
+after a lightweight sparse matcher has already produced its candidate set, can a
+small pair-conditioned reliability module improve the candidate ordering without
+changing the rest of the pose pipeline?
+We address this question with MFilter, a reliability filter after matching. A
+shared head evaluates the two participating keypoints of each candidate using
+local evidence and cross-image ambiguity cues, then symmetrically modulates
+descriptor similarity before selection. Our contribution is the keypoint-side, pair-
+conditioned formulation tied to a fixed MNN candidate set and a pipeline-derived
+supervision target. The intervention is restricted to candidate ranking and se-
+lection, making its benefit and cost measurable within each sparse pipeline.
+Our contributions are:
+– We formulate pair-conditioned keypoint matchability for fixed sparse candi-
+dates, using a shared head and symmetric score fusion.
+– Matched-count controls and fusion variants characterize the ranking signal;
+stronger low-cost controls and backbone-specific retraining test its scope
+beyond XFeat.
+– Cross-dataset and in-domain training experiments, together with latency
+and memory profiles, distinguish correspondence reliability from downstream
+geometric utility and deployment cost.
+2
+Related Work
+Sparse local features and descriptors. Classical sparse pipelines combine keypoint
+detection with local description and nearest-neighbor matching. SIFT estab-
+lished the scale-invariant detect–describe paradigm [10], while ORB provided a
+faster binary alternative [17]. Learning first improved patch descriptors through
+HardNet and SOSNet [13, 21], then increasingly learned detection and descrip-
+tion jointly. Representative systems include LIFT, SuperPoint, D2-Net, R2D2,
+DISK, Key.Net, and ASLFeat [1,4,5,11,16,22,25]. ALIKE and ALIKED further
+target efficient local feature extraction [30, 31], and XFeat provides lightweight
+sparse and semi-dense operating modes [15]. These methods primarily improve
+which features are detected or described. MFilter instead asks how to rank the
+correspondences produced by a fixed lightweight feature pipeline.
+
+
+MFilter for Lightweight Sparse Matching
+3
+Learned sparse matchers. SuperGlue casts local feature matching as learned
+partial assignment over two keypoint sets [18], and LightGlue reduces the cost
+through adaptive computation [8]. GlueStick expands contextual matching to
+joint point and line structures [14], while AdaLAM enforces efficient local geo-
+metric consistency without global attention [2]. These methods enrich or replace
+the matching rule. In contrast, MFilter preserves the fixed XFeat MNN candi-
+dates and adds only a reliability-based ordering after matching.
+Detector-free, semi-dense, and dense matching. Detector-free systems LoFTR
+and Efficient LoFTR establish correspondences with cross-image feature inter-
+action [19, 24]. MatchFormer interleaves feature extraction and matching [23],
+whereas ASpanFormer adapts the spatial extent of attention to the estimated
+matching uncertainty [3]. Dense methods such as DKM and RoMa predict image-
+wide correspondence fields and confidence [6,7]. This broader literature demon-
+strates the value of cross-image context, but generally departs from the sparse
+local-feature pipeline. MFilter instead introduces a small pair-conditioned relia-
+bility signal while retaining the computational structure of sparse XFeat.
+Correspondence reliability and outlier filtering. Learned pruning methods infer
+inlier likelihood or geometric consensus from putative correspondences. PointCN
+introduced context-normalized correspondence classification [26]; OANet models
+order-aware context [27]; ACNe suppresses outliers during context normaliza-
+tion [20]; and CLNet progressively prunes candidates by local consensus [29].
+NCMNet mines consistent neighborhoods [9], ConvMatch uses convolutional
+context aggregation [28], and BCLNet learns bilateral consensus [12]. Unlike
+correspondence-level pruning methods that infer consensus over a set of puta-
+tive matches, MFilter uses pair-conditioned keypoint-side matchability to re-
+rank a fixed MNN candidate set under an otherwise unchanged sparse-XFeat
+pose pipeline. Similarity filtering at the same retention ratio controls for candi-
+date count, while Lowe-ratio, margin, and detector-confidence rankings provide
+stronger tests against inexpensive alternative orderings.
+3
+Method
+3.1
+Fixed Candidates and Pair-Conditioned Features
+We describe the method using sparse XFeat; the additional backbones use the
+same feature groups and head architecture with separately trained weights. For
+images (Ia, Ib), the frozen extractor returns Fx = {(pk
+x, ak
+x, dk
+x)}nx
+k=1, x ∈{a, b},
+comprising 2D keypoint locations, detector scores, and descriptors. MNN match-
+ing produces C = {cj = (uj, vj, qj)}N
+j=1, where uj, vj index the two participating
+keypoints and qj = ⟨duj
+a , dvj
+b ⟩is their descriptor similarity. MFilter changes only
+the ranking and retained subset of C (Fig. 1).
+For each detected keypoint, Φ(pk
+x; Fx, F¯x) ∈R31 describes confidence, posi-
+tion, spatial support, and opposite-image alternatives, where ¯x denotes the other
+
+
+4
+X. Zhu, Z. Zhang, and W. Cheng
+Fig. 1: Overview of MFilter. Frozen sparse XFeat provides keypoints, descriptors, de-
+tector scores, and MNN candidate matches. A shared matchability head evaluates
+pair-conditioned features for the two keypoints of each candidate. Their scores sym-
+metrically gate descriptor similarity, after which the highest-ranked correspondences
+are passed to the unchanged pose solver. The schematic depicts the geometric-mean
+gate (α = 0.5); the validation-selected setting uses α = 1.5 in Eq. (3).
+image. The same construction is applied after swapping the image order; candi-
+date indices then select the two keypoint-side vectors ϕj
+a and ϕj
+b. Table 1 lists
+the 20 single-image and 11 cross-image components in feature order. The cross-
+image components make the representation pair-conditioned without a learned
+global interaction network.
+Coordinates are divided by (W −1, H −1), with clipped indices assigning
+points to an 8 × 8 grid. Descending detector ranks are divided by max(n −1, 1);
+global and cell percentiles decrease from 1 to 0. Cell counts are divided by n.
+Score ratios use an additive ϵ = 10−6 denominator, and entropies are normalized
+by the logarithm of their nonempty support. A scaler fitted only on training
+keypoints standardizes all components before the head.
+3.2
+M-Label Supervision and Shared Head
+Let zj ∈{0, 1} indicate whether candidate j is accepted by the frozen pipeline’s
+RANSAC verifier. A keypoint is positive if it participates in at least one verified
+MNN correspondence:
+  
+y _ a^k= \ ma t h b f 1 [\e
+xi
+s t s j: \ u _ j = k\ l and z_j=1],\qquad y_b^\ell =\mathbf 1[\exists j:\ v_j=\ell \land z_j=1]. \label {eq:m-label} 
+(1)
+These M-labels provide pipeline-derived supervision for matchability under the
+chosen matcher and RANSAC verifier.
+A shared head predicts the two keypoint-side scores for each candidate:
+  
+m _ a^j=
+h
+_\t
+he
+t a (\o
+v
+erl
+in
+e {\
+b o lds ymbol \phi }_a^j),\qquad m_b^j=h_\theta (\overline {\boldsymbol \phi }_b^j),\qquad m_a^j,m_b^j\in [0,1]. \label {eq:matchability-head} 
+(2)
+The overbar denotes training-set standardization. The head is a 31→64→64→1
+MLP, with ReLU and dropout 0.1 in each hidden layer and a sigmoid output. For
+
+
+MFilter for Lightweight Sparse Matching
+5
+Table 1: The 31 input components. “Other” denotes the best descriptor match in the
+opposite image.
+Group
+Dim. Components
+Order
+2
+Detector rank; normalized rank
+Confidence
+3
+Raw, image-standardized, and
+image-mean-normalized score
+Location
+3
+Normalized x, y, and center distance
+Descriptor
+1
+Descriptor ℓ2 norm
+Grid support
+4
+Normalized cell count; cell-score mean, maximum,
+standard deviation
+Score context
+4
+Score/cell-mean; score/cell-maximum; global and cell
+percentiles
+Distribution
+3
+Occupied-cell fraction; normalized grid-count and
+score entropies
+Alternatives
+4
+Best and second-best similarities; their difference and
+ratio
+Mutuality
+1
+Mutual best-assignment indicator
+Other conf.
+3
+Rank, normalized rank, detector score
+Other location
+3
+Normalized x, y, center distance
+labeled training keypoints t ∈T , class-balanced binary cross-entropy minimizes
+the average of −w+yt log mt−(1−yt) log(1−mt). For the XFeat-specific MFilter
+head, the positive-class weight is w+ = 37.80.
+3.3
+Symmetric Fusion and Selection
+For candidate cj, we fuse descriptor similarity with its two keypoint-side scores:
+  s _j
+=
+q_j\le
+ft [ \max (
+m_ a^
+j,
+\epsilon )\max (m_b^j,\epsilon )\right ]^\alpha . \label {eq:mfilter-score} 
+(3)
+The shared head and symmetric product make this score invariant to swapping
+the images. The exponent α controls the influence of matchability and ϵ =
+10−6 stabilizes the product. The factorization exposes weak support at either
+participating keypoint and permits one-sided and matchability-only controls.
+Sorting the N candidates by sj, we retain the K = min(N, max(Kmin, ⌈rN⌉))
+highest-scoring candidates and pass their coordinates to the unchanged geomet-
+ric solver. For the selected r = 0.90 and Kmin = 100, small candidate sets can
+retain more than 90%; if fewer than 100 are available, all are kept. Selection
+depends on relative ranking rather than an absolute score threshold, and con-
+trols with the same retention ratio share this count rule. No additional geometric
+verification is introduced at inference.
+3.4
+Inference Complexity
+The current implementation forms an na × nb descriptor-similarity matrix to
+retrieve the best and second-best alternatives for every keypoint. For descrip-
+
+
+6
+X. Zhu, Z. Zhang, and W. Cheng
+tor dimension d, this costs O(nanbd) time and O(nanb) memory. Image-side
+statistics require global and grid-cell score sorting. With fixed hidden width,
+shared-head evaluation is linear in na + nb, fusion costs O(N), and candidate
+sorting costs O(N log N). The reported runtime includes feature construction
+and computation of the pairwise similarity matrix. We therefore report both
+latency and peak CUDA allocation in Sec. 4.4.
+4
+Experiments
+4.1
+Implementation Details
+Evaluation protocol. We evaluate relative pose on MegaDepth1500 using AUC
+at 5◦, 10◦, and 20◦, reported as percentage points together with their mean.
+All controlled variants start from the same top-4096 sparse XFeat detections,
+MNN candidates, and essential-matrix RANSAC with a 2.0-pixel threshold. The
+MegaDepth1500 test set contains 1,500 fixed image pairs. HPatches uses 116
+sequences and 580 pairs; ScanNet uses the official 1,500-pair protocol.
+Feature specification. Table 1 defines the complete 31-component input and its
+normalization. The same formulation is used for all evaluated backbones; each
+backbone has its own fitted scaler and head.
+Matchability head and optimization target. The shared head is a 31→64→64→1
+MLP. Each hidden layer uses ReLU and dropout 0.1; a sigmoid converts the final
+logit to a matchability value. Class-balanced binary cross-entropy uses positive
+weight w+ = 37.80 because positive M-labels are sparse. The training split
+contains 8.19 million keypoints from 1,000 outdoor pairs, with a positive rate
+of 2.58%. The validation split contains 1.64 million keypoints from 200 disjoint
+pairs, with a positive rate of 1.87%. Training uses Adam with learning rate
+10−3, batch size 8192, and 20 epochs. The epoch-18 checkpoint is selected by
+validation PR-AUC and reaches 0.955 ROC-AUC and 0.400 PR-AUC against the
+RANSAC-derived validation labels. The main and cross-backbone experiments
+use seed 42; validation PR-AUC selects epochs 3, 4, and 2 for the SuperPoint,
+ALIKED, and DISK heads, respectively. ScanNet training uses seed 20260830.
+HPatches uses deterministic sequence-disjoint folds, each with its own training-
+only scaler, head, and checkpoint selection.
+Data separation and model selection. Training M-labels are generated by running
+the frozen XFeat MNN matcher and RANSAC on the training pairs. The feature
+scaler, class weight, and MLP parameters are fitted only on these keypoints. The
+same label rule is applied to the disjoint validation pairs, but validation data
+is used only for checkpoint selection and the independent sweep over α and r.
+The MegaDepth1500 test pairs are held out from feature standardization, head
+training, checkpoint selection, and operating-point selection. The test pairs are
+used only for evaluation and the sensitivity analyses reported below.
+
+
+MFilter for Lightweight Sparse Matching
+7
+Table 2: Contextual comparison on MegaDepth1500 (AUC in percentage points).
+Pipeline types and descriptor dimensions differ across rows. XFeat* denotes the official
+semi-dense mode.
+Method
+Pipeline
+AUC@5 AUC@10 AUC@20 Mean Dim
+SuperPoint+LG learned sparse
+66.30
+79.01
+87.75
+77.69 256
+DISK+LG
+learned sparse
+61.34
+74.48
+83.95
+73.26 128
+ALIKED+LG
+learned sparse
+65.97
+78.69
+87.38
+77.35
+64
+SIFT+LG
+learned sparse
+64.65
+77.83
+86.87
+76.45 128
+XFeat*
+lightweight semi-dense
+50.00
+65.10
+77.00
+64.03
+64
+ALIKE
+lightweight sparse
+50.20
+61.80
+70.80
+60.93
+64
+XFeat
+lightweight sparse
+43.14
+56.43
+67.30
+55.62
+64
+XFeat+MFilter sparse + filter
+44.18
+57.55
+68.23
+56.65
+64
+Table 3: Controlled sparse-XFeat comparison on MegaDepth1500 (AUC in percentage
+points). The last two rows retain the same number of candidates; bold marks the best
+value.
+Method
+Keep Ranking score AUC@5 AUC@10 AUC@20 Mean
+XFeat
+1.00 qj
+43.14
+56.43
+67.30
+55.62
+XFeat-sim
+0.90 qj
+42.55
+56.48
+67.71
+55.58
+XFeat+MFilter 0.90 qj(mj
+amj
+b)α
+44.18
+57.55
+68.23
+56.65
+Operating point and runtime. The independent validation sweep selects α = 1.5
+and r = 0.90; the minimum retained count is Kmin = 100. All other α and r rows
+are reported as post-selection sensitivity analyses. At least 100 candidates are
+kept whenever they are available, so a pair with fewer than 112 candidates can
+retain more than 90%. Runtime is measured from image-pair matching through
+pose RANSAC over the same 1,500-pair run, using explicit CUDA synchroniza-
+tion and 20 warm-up pairs.
+4.2
+MegaDepth1500 Controlled Comparison
+Table 2 places MFilter in the broader matching landscape.
+Table 3 provides the controlled comparison by fixing the extractor, MNN
+candidates, and solver. Raw XFeat keeps all candidates; descriptor-only filtering
+and MFilter share the retained count, isolating the effect of their ordering.
+This controlled sparse-XFeat setting isolates the ranking signal: MFilter
+changes neither the detector, descriptor, MNN rule, descriptor dimensionality,
+nor pose solver. Since descriptor-only filtering applies the same retained count,
+its proximity to the raw baseline is a direct control for simple match reduction.
+The aggregate mean-AUC comparison favors MFilter over both raw XFeat and
+the control with the same retention ratio.
+
+
+8
+X. Zhu, Z. Zhang, and W. Cheng
+Table 4: MegaDepth1500 experiments with backbone-specific heads. Mean pose AUC
+and the MFilter-minus-control difference are percentages. Each row uses the strongest
+reported low-cost control for that backbone.
+Backbone
+Best low-cost control
+Control
+MFilter
+Difference (%)
+XFeat
+Margin
+56.84
+56.65
+−0.19
+SuperPoint
+Margin
+55.32
+56.02
++0.70
+ALIKED
+Lowe ratio
+69.17
+68.54
+−0.63
+DISK
+Margin
+65.12
+64.72
+−0.40
+4.3
+Cross-Backbone Evaluation and Stronger Low-Cost Controls
+We train a separate head for each of SuperPoint, ALIKED, and DISK on 1,000
+training and 200 validation pairs using the same 31-dimensional features. The
+MegaDepth test set is reserved for evaluation. All filtered variants use r = 0.90,
+Kmin = 100, and α = 1.5 for MFilter. Within each backbone, controls share
+the same candidate set, retained count, and geometric solver. They include
+descriptor similarity qj, Lowe-style ambiguity −max(ρa, ρb), similarity margin
+min(δa, δb), and detector-confidence ranking qj√aaab, where ρ is the nearest-
+to-second-nearest descriptor-distance ratio and δ is the best-minus-second-best
+descriptor similarity. Table 4 compares MFilter with the strongest reported low-
+cost control for each backbone.
+MFilter exceeds the strongest reported low-cost control on SuperPoint. Mar-
+gin ranks higher on XFeat and DISK; Lowe ratio ranks higher on ALIKED. Rel-
+ative to similarity filtering at the same retention ratio, SuperPoint mean pose
+AUC improves by 1.00%. Retained-set RANSAC inlier ratio improves by 0.40%,
+0.18%, and 1.58% on SuperPoint, ALIKED, and DISK, respectively, while their
+pose-AUC changes are +1.00%, −0.27%, and +0.47%. The mixed pose results
+also show that increased inlier ratio need not yield higher pose AUC.
+4.4
+Runtime Analysis
+Table 5 reports the canonical synchronized RTX 4090 profile. We average over
+1,500 MegaDepth test pairs after 20 warm-up pairs. Timing uses explicit CUDA
+synchronization around matcher calls and covers matching through pose estima-
+tion rather than an isolated head-only benchmark. MFilter adds pair-conditioned
+feature construction, two evaluations of the shared head, fusion, and sorting.
+The head contains 6,273 parameters (24.5 KiB in FP32) and adds 5.02 ms in
+the synchronized end-to-end profile. The current full-similarity implementation
+adds 320.1 MiB to peak CUDA allocation. The pairwise-similarity workspace
+therefore remains the main memory cost of the current implementation.
+4.5
+Reliability and Filtering Analysis
+We next analyze how the learned score changes the retained candidate set. On
+the 1.64-million-keypoint validation set, the M-label positive rate is effectively
+
+
+MFilter for Lightweight Sparse Matching
+9
+Table 5: Canonical synchronized RTX 4090 profile. Latency covers the end-to-end
+matching-through-pose pipeline; peak CUDA allocation includes the pairwise-similarity
+workspace.
+Pipeline
+Latency (ms)
+∆latency (ms)
+Peak CUDA allocation (MiB)
+XFeat
+42.94
+–
+144.3
+XFeat + MFilter
+47.96
++5.02
+464.4
+Table 6: Score-fusion sensitivity on MegaDepth1500 at r = 0.90 (AUC and inlier ratio
+in percentages). All variants use the same candidates. The validation-selected α = 1.5
+row gives the highest mean AUC among these variants.
+Ranking score
+AUC@5
+AUC@10
+AUC@20
+Mean
+Inlier ratio
+qj
+42.55
+56.48
+67.71
+55.58
+55.89
+(mj
+amj
+b)0.5
+43.93
+57.17
+67.99
+56.36
+56.45
+qj(mj
+amj
+b)0.5
+43.67
+57.38
+67.94
+56.33
+56.41
+qjmj
+a
+43.51
+56.83
+67.55
+55.97
+56.38
+qjmj
+b
+42.71
+56.48
+67.49
+55.56
+56.39
+qjmj
+amj
+b
+43.92
+57.43
+68.22
+56.53
+56.41
+qj(mj
+a + mj
+b)/2
+43.46
+57.05
+67.98
+56.17
+56.42
+qj(mj
+amj
+b)1.5
+44.18
+57.55
+68.23
+56.65
+56.48
+zero in the lowest seven equal-count score bins and rises to 0.73%, 3.07%, and
+14.87% in the top three. The score bins therefore track consistency with the
+RANSAC-derived M-labels.
+Table 6 shows that ranking by matchability alone gives higher mean AUC
+than ranking by descriptor similarity alone, indicating information beyond de-
+scriptor similarity. Combining descriptor evidence with the two keypoint-side
+scores gives the strongest mean result and exceeds either one-sided gate. The
+learned score therefore changes the composition of the retained candidate set.
+Across MegaDepth1500, MFilter yields fewer average RANSAC inliers than
+raw XFeat (830.84 vs. 852.22) while achieving higher aggregate pose AUC. To-
+gether with the non-monotonic retain-ratio sweep in Fig. 2(b) and the descriptor-
+only control, this shows that performance depends on the composition of the re-
+tained set rather than pruning strength or inlier count alone. Figure 3 illustrates
+this behavior: low-scoring local clusters are reduced while spatially distributed
+support is preserved.
+4.6
+Cross-Dataset Evaluation
+We evaluate cross-dataset transfer by applying the outdoor-trained head and
+the validation-selected operating point to HPatches and ScanNet. Additional
+exponent settings are reported as sensitivity analyses. This experiment probes
+whether the learned matchability signal transfers across different geometry and
+evaluation metrics.
+
+
+10
+X. Zhu, Z. Zhang, and W. Cheng
+(a) Keypoint matchability.
+0.86
+0.88
+0.90
+0.92
+0.94
+Retain ratio r
+55.9
+56.1
+56.3
+56.5
+56.7
+Mean AUC (%)
+r=0.90
+(b) Retain-ratio sweep.
+Fig. 2: Reliability and filtering analysis. (a) Each XFeat keypoint is colored by the
+shared matchability head; warmer colors indicate larger predicted matchability. (b)
+Ranking with qj(mj
+amj
+b)1.5 removes the lowest-scoring tail as r decreases; the high-
+lighted operating point is selected on validation data.
+Fig. 3: Selected qualitative examples on MegaDepth1500. Each panel compares the
+official sparse baseline with MFilter on the same image pair. The examples illustrate
+that pair-conditioned matchability tends to remove low-scoring correspondences while
+preserving spatially distributed support for pose estimation.
+On HPatches (Table 7), the fixed α = 1.5 variant improves MMA@3 and
+inlier ratio over descriptor-similarity filtering at the same retention ratio, but its
+H-AUC is lower at all three thresholds. The additional exponent settings reveal
+metric-dependent sensitivity around the selected operating point. On HPatches,
+runtime rises from 20.11 to 33.75 ms, indicating dataset-dependent runtime over-
+head.
+At the fixed α = 1.5 operating point, ScanNet mean AUC increases from
+28.80 to 29.64 (Table 8), with improvements at all three thresholds. Among
+filtered variants, the validation-selected α = 1.5 setting achieves the highest
+AUC at all three thresholds.
+4.7
+Dataset-Specific Training
+To examine whether domain shift accounts for limited transfer, we addition-
+ally train within HPatches while retaining the fixed filtering parameters. For
+HPatches, sequence-level five-fold out-of-fold (OOF) evaluation covers 116 se-
+
+
+MFilter for Lightweight Sparse Matching
+11
+Table 7: HPatches transfer results over 116 sequences and 580 pairs. Values are per-
+centage points except counts and runtime. All filtered variants share the same r = 0.90
+retain rule. Panel A reports geometry and precision; panel B reports correspondence
+counts and cost.
+A. Homography and matching precision
+Ranking
+H-AUC@3
+H-AUC@5
+H-AUC@10
+MMA@3
+Raw XFeat
+36.74
+51.45
+68.88
+55.10
+Similarity
+38.12
+52.49
+69.26
+58.46
+MFilter (α = 0.5)
+38.55
+52.28
+69.00
+58.80
+MFilter (α = 1.0)
+37.81
+51.57
+68.63
+58.83
+MFilter (α = 1.5)
+38.08
+52.16
+69.21
+58.83
+B. Retained correspondences and runtime
+Ranking
+Matches
+Inliers
+Inlier ratio
+Runtime (ms)
+Raw XFeat
+1990.83
+1239.38
+62.25
+20.11
+Similarity
+1792.18
+1180.98
+65.90
+21.42
+MFilter (α = 0.5)
+1792.18
+1186.48
+66.20
+33.17
+MFilter (α = 1.0)
+1792.18
+1187.65
+66.27
+33.50
+MFilter (α = 1.5)
+1792.18
+1187.56
+66.26
+33.75
+Table 8: ScanNet1500 transfer results using the official evaluator and a PoseLib thresh-
+old of 2.0 (AUC in percentage points).
+Method
+Score
+Keep AUC@5 AUC@10 AUC@20 Mean
+XFeat
+qj
+1.00
+14.01
+28.55
+43.84
+28.80
+XFeat-sim
+qj
+0.90
+14.19
+29.04
+44.30
+29.18
+XFeat+MFilter (α = 0.5) qj(mamb)0.5 0.90
+14.40
+29.10
+44.37
+29.29
+XFeat+MFilter (α = 1.0) qjmamb
+0.90
+14.23
+28.96
+44.16
+29.12
+XFeat+MFilter (α = 1.5) qj(mamb)1.5 0.90
+14.76
+29.61
+44.54
+29.64
+quences and 580 pairs. Each test sequence is excluded from training, validation,
+scaler fitting, and checkpoint selection. Table 9 compares the outdoor-trained
+head and sequence-disjoint in-domain models.
+On HPatches, in-domain training improves MMA@3 by 0.38%. Average in-
+liers increase by 7.78, and inlier ratio increases by 0.43%. The H-AUC changes
+are small and mixed.
+For ScanNet, 1,000 training and 200 selection pairs are drawn from inde-
+pendent scenes, while ScanNet1500 is reserved for evaluation. Under the official
+PoseLib 2.0 protocol and a shared evaluation environment, the MegaDepth-
+trained head obtains 14.76/29.61/44.54 (mean 29.64), while the ScanNet-trained
+head obtains 14.55/29.27/44.55 (mean 29.45). In-domain training does not im-
+prove mean AUC in this comparison.
+
+
+12
+X. Zhu, Z. Zhang, and W. Cheng
+Table 9: HPatches sequence-disjoint five-fold OOF training at α = 1.5, r = 0.90, and
+Kmin = 100. H-AUC, MMA, and inlier ratio (IR) are percentages.
+HPatches, sequence-disjoint five-fold OOF
+Training
+H-AUC@3
+@5
+@10
+MMA@3
+IR
+Inliers
+Outdoor
+38.08
+52.16
+69.21
+58.83
+66.26
+1187.56
+HPatches OOF
+38.07
+52.07
+69.33
+59.21
+66.70
+1195.34
+4.8
+Scope and Limitations
+MFilter estimates pipeline-conditioned matchability because its M-labels are
+generated by the base matcher and RANSAC verifier. Backbone-specific re-
+training extends the formulation to other sparse feature pipelines, while the
+cross-dataset experiments evaluate a fixed outdoor-trained head. Downstream
+geometric gains vary across backbones and datasets, and handcrafted rankings
+remain competitive. Inlier ratio captures correspondence purity, whereas spatial
+coverage and geometric leverage remain unmeasured. The current full pairwise-
+similarity workspace also limits memory efficiency despite the small head.
+5
+Conclusion
+MFilter models pair-conditioned keypoint matchability with a shared keypoint-
+side head and symmetrically re-ranks fixed sparse correspondences. The XFeat
+experiments support a modest aggregate benefit over the similarity control at
+the same retention ratio. Across stronger controls and backbone-specific retrain-
+ing, correspondence purity improves on the additional backbones, while pose
+gains depend on the backbone and strong handcrafted scores remain competi-
+tive. Cross-dataset evaluation and HPatches OOF training further distinguish
+correspondence quality from downstream geometric utility. The resulting contri-
+bution is a reusable reliability formulation with measured latency and workspace
+costs, whose downstream geometric benefits remain pipeline-dependent.
+6
+Acknowledgement
+This work was supported by the National Natural Science Foundation of China
+(Grant No. 62306154).
+
+
+MFilter for Lightweight Sparse Matching
+13
+References
+1. Barroso-Laguna, A., Riba, E., Ponsa, D., Mikolajczyk, K.: Key.net: Keypoint de-
+tection by handcrafted and learned cnn filters. In: Proceedings of the IEEE/CVF
+International Conference on Computer Vision (ICCV). pp. 5836–5844 (October
+2019)
+2. Cavalli, L., Larsson, V., Oswald, M.R., Sattler, T., Pollefeys, M.: Handcrafted
+outlier detection revisited. In: Computer Vision – ECCV 2020. Lecture Notes in
+Computer Science, vol. 12364, pp. 770–787. Springer (2020). https://doi.org/
+10.1007/978-3-030-58529-7_45
+3. Chen, H., Luo, Z., Zhou, L., Tian, Y., Zhen, M., Fang, T., McKinnon, D., Tsin, Y.,
+Quan, L.: Aspanformer: Detector-free image matching with adaptive span trans-
+former. In: Computer Vision – ECCV 2022. pp. 20–36 (2022)
+4. DeTone, D., Malisiewicz, T., Rabinovich, A.: Superpoint: Self-supervised interest
+point detection and description (2018)
+5. Dusmanu, M., Rocco, I., Pajdla, T., Pollefeys, M., Sivic, J., Torii, A., Sattler,
+T.: D2-net: A trainable cnn for joint detection and description of local features.
+In: Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR) (2019)
+6. Edstedt, J., Athanasiadis, I., Wadenbäck, M., Felsberg, M.: Dkm: Dense kernelized
+feature matching for geometry estimation. In: Proceedings of the IEEE/CVF Con-
+ference on Computer Vision and Pattern Recognition (CVPR). pp. 17765–17775
+(June 2023)
+7. Edstedt, J., Sun, Q., Bökman, G., Wadenbäck, M., Felsberg, M.: Roma: Robust
+dense feature matching. In: Proceedings of the IEEE/CVF Conference on Com-
+puter Vision and Pattern Recognition (CVPR). pp. 19790–19800 (June 2024)
+8. Lindenberger, P., Sarlin, P.E., Pollefeys, M.: Lightglue: Local feature matching at
+light speed (2023)
+9. Liu, X., Yang, J.: Progressive neighbor consistency mining for correspondence prun-
+ing. In: Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition (CVPR). pp. 9527–9537 (June 2023)
+10. Lowe, D.G.: Distinctive image features from scale-invariant keypoints. Interna-
+tional Journal of Computer Vision 60(2), 91–110 (2004)
+11. Luo, Z., Zhou, L., Bai, X., Chen, H., Zhang, J., Yao, Y., Li, S., Fang, T., Quan,
+L.: Aslfeat: Learning local features of accurate shape and localization. In: Proceed-
+ings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR). pp. 6589–6598 (June 2020)
+12. Miao, X., Xiao, G., Wang, S., Yu, J.: Bclnet: Bilateral consensus learning for two-
+view correspondence pruning (2024)
+13. Mishchuk, A., Mishkin, D., Radenovic, F., Matas, J.: Working hard to know your
+neighbor’s margins: Local descriptor learning loss. In: Advances in Neural Infor-
+mation Processing Systems (NeurIPS) (2017)
+14. Pautrat, R., Suárez, I., Yu, Y., Pollefeys, M., Larsson, V.: Gluestick: Robust image
+matching by sticking points and lines together. In: Proceedings of the IEEE/CVF
+International Conference on Computer Vision (ICCV). pp. 9706–9716 (October
+2023)
+15. Potje, G., Cadar, F., Araujo, A., Martins, R., Nascimento, E.R.: Xfeat: Acceler-
+ated features for lightweight image matching. In: Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition (CVPR). pp. 2682–2691
+(June 2024)
+
+
+14
+X. Zhu, Z. Zhang, and W. Cheng
+16. Revaud, J., Weinzaepfel, P., De Souza, C., Humenberger, M.: R2D2: Reliable and
+repeatable detector and descriptor. In: Advances in Neural Information Processing
+Systems. vol. 32, pp. 12405–12415 (2019)
+17. Rublee, E., Rabaud, V., Konolige, K., Bradski, G.: Orb: An efficient alternative
+to sift or surf. In: Proceedings of the IEEE International Conference on Computer
+Vision (ICCV). pp. 2564–2571 (2011)
+18. Sarlin, P.E., DeTone, D., Malisiewicz, T., Rabinovich, A.: Superglue: Learning
+feature matching with graph neural networks (2020)
+19. Sun, J., Shen, Z., Wang, Y., Bao, H., Zhou, X.: Loftr: Detector-free local feature
+matching with transformers. In: Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition (CVPR). pp. 8922–8931 (June 2021)
+20. Sun, W., Jiang, W., Trulls, E., Tagliasacchi, A., Yi, K.M.: Acne: Attentive context
+normalization for robust permutation-equivariant learning. In: Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR).
+pp. 11286–11295 (June 2020)
+21. Tian, Y., Yu, X., Fan, B., Wu, F., Heijnen, H., Balntas, V.: Sosnet: Second or-
+der similarity regularization for local descriptor learning. In: Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR).
+pp. 11016–11025 (June 2019)
+22. Tyszkiewicz, M.J., Fua, P., Trulls, E.: Disk: Learning local features with policy
+gradient (2020)
+23. Wang, Q., Zhang, J., Yang, K., Peng, K., Stiefelhagen, R.: Matchformer: Interleav-
+ing attention in transformers for feature matching. In: Proceedings of the Asian
+Conference on Computer Vision (ACCV). pp. 2746–2762 (December 2022)
+24. Wang, Y., He, X., Peng, S., Tan, D., Zhou, X.: Efficient loftr: Semi-dense local
+feature matching with sparse-like speed (2024)
+25. Yi, K.M., Trulls, E., Lepetit, V., Fua, P.: Lift: Learned invariant feature transform.
+In: Computer Vision – ECCV 2016. pp. 467–483 (2016)
+26. Yi, K.M., Trulls, E., Ono, Y., Lepetit, V., Salzmann, M., Fua, P.: Learning to
+find good correspondences. In: Proceedings of the IEEE Conference on Computer
+Vision and Pattern Recognition (CVPR) (2018)
+27. Zhang, J., Sun, D., Luo, Z., Yao, A., Zhou, L., Shen, T., Chen, Y., Quan, L., Liao,
+H.: Learning two-view correspondences and geometry using order-aware network
+(2019)
+28. Zhang, S., Ma, J.: Convmatch: Rethinking network design for two-view correspon-
+dence learning. IEEE Transactions on Pattern Analysis and Machine Intelligence
+46(5), 2920–2935 (2024)
+29. Zhao, C., Ge, Y., Zhu, F., Zhao, R., Li, H., Salzmann, M.: Progressive correspon-
+dence pruning by consensus learning (2021)
+30. Zhao, X., Wu, X., Chen, W., Chen, P.C.Y., Xu, Q., Li, Z.: Aliked: A lighter keypoint
+and descriptor extraction network via deformable transformation (2023)
+31. Zhao, X., Wu, X., Miao, J., Chen, W., Chen, P.C.Y., Li, Z.: Alike: Accurate and
+lightweight keypoint detection and descriptor extraction (2022)

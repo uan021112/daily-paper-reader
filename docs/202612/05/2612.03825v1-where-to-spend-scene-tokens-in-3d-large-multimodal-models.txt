@@ -1,0 +1,3419 @@
+Fovea3D
+: Where to spend scene tokens in 3D large multimodal models
+Guofeng Mei1
+Qinfeng Xiao2
+Wentao Qu3
+Zanxi Ruan4
+Chenhan Jiang5
+Bo Yang2
+Kit-lun Yick2
+Marco Cristani4,6
+Yiming Wang1
+Fabio Poiesi1
+1
+Fondazione Bruno Kessler
+2
+Hong Kong Polytechnic University
+3
+Nanjing University of Science and Technology
+4
+University of Verona
+5
+Hong Kong University of Science and Technology
+6
+Reykjavík University
+Email: gmei@fbk.eu
+Project page: tev-fbk.github.io/fovea3d
+Fovea3D
+Foveated scene tokens: the instruction decides where to look
+One 3D scene
+same scan for both instructions
+Instruction
+A
+What color is the base of
+the teal desk chair?
+Instruction
+B
+What is on the desk
+next to the bookshelf?
+tiny tokens 
+big tokens
+tiny tokens 
+big tokens
+K tokens
+→ LLM →
+Answer: black ✓
+K tokens
+→ LLM →
+Answer: papers ✓
+Best on six benchmarks
+Fovea3D vs. prior 3D LMMs
+ScanQA
+CIDEr
+96.5 / 99.3
+SQA3D
+EM
+54.9 / 56.7
+ScanRefer
+mIoU
+48.7 / 49.6
+Multi3DRefer
+mIoU
+52.7 / 53.4
+Scan2Cap
+CIDEr@0.5
+79.5 / 81.6
+Nr3D
+CIDEr@0.5
+74.1 / 81.2
+Fovea3D Vicuna
+Fovea3D Qwen
+3D-LLaVA CVPR'25
+NDTok3D CVPR'26
+Fewer tokens, bigger win
+ScanRefer mIoU vs. budget K
+40
+45
+50
+16
+32
+64
+128
+scene tokens K
+← fewer tokens
++4.2
++1.7
+Fovea3D
+3D-LLaVA
+both with Vicuna1.5-7B
+Figure 1. Fovea3D at a glance. Left: instruction-steered foveation on a real scan, allocating fine tokens in high-relevance regions and
+coarse tokens elsewhere. Right: performance across six benchmarks and ScanRefer mIoU under decreasing token budgets.
+Abstract
+3D large multimodal models compress dense point clouds
+into a limited number of scene tokens.
+Geometry- and
+objectness-based tokenizers allocate these tokens indepen-
+dently of the instruction, although different instructions re-
+quire detail in different regions.
+Inspired by foveal vi-
+sion, we introduce Fovea3D, an instruction-conditioned
+scene tokenizer that preserves fine detail in relevant regions
+while retaining the surrounding scene as coarse context. A
+lightweight steering stream estimates region relevance from
+the instruction and frozen multiscale 3D features. This rel-
+evance guides the merging of whole superpoints along a
+Hilbert curve, adapting the spatial extent of scene tokens
+to the instruction within a fixed budget. During training,
+object annotations supervise both relevance prediction and
+the language model’s attention to tokens containing the re-
+lated objects, with targets computed from the superpoints
+grouped into each token. Experiments on six benchmarks
+show that Fovea3D achieves superior performance in refer-
+ring segmentation, dense captioning, and question answer-
+ing. Detailed ablations validate the efficacy of our designs,
+demonstrating that under a fixed token budget, Fovea3D
+retains more instruction-relevant scene information, with
+gains widening as the budget shrinks.
+1. Introduction
+The detail needed to understand a 3D scene depends on the
+instruction. As shown in Fig. 1 (left), answering “What
+color is the base of the teal desk chair?” requires fine detail
+on one part of a chair, and some context on other candi-
+date chairs in the scene. In contrast, answering “What is
+on the desk next to the bookshelf?” requires not only detail
+on the candidate desk, but also its spatial context. Yet a 3D
+large multimodal model (LMM) must serve every instruc-
+tion from one compact scene representation [8, 14, 19]. For
+point clouds, this means downsampling dense features to a
+fixed number of scene tokens [30] or selecting a subset [14].
+This budget raises a central question: where should the rep-
+resentation preserve detail for the current instruction?
+Existing scene tokenizers fix this allocation before read-
+ing the instruction: objectness or geometry decides which
+regions keep detail, regardless of the instruction [14, 43].
+Even when Q-Former [26] queries bring in the instruction
+after the tokenizer [8], each query pools the scene by soft
+attention, without explicit spatial support. Under a tight
+budget, such allocation can drop the target together with
+its context, and regions that are not object-like, such as the
+space between furniture, rarely keep detail. Language atten-
+tion can reweight these tokens but cannot restore discarded
+1
+arXiv:2612.03825v1  [cs.CV]  2 Dec 2026
+
+
+or merged detail without additional tokens. A larger budget
+can mitigate the detail loss. For instance, our reproduced
+3D-LLaVA [14] rises from 40.4 ScanRefer mIoU with 16
+tokens to 47.0 with 128 tokens (Fig. 1, right). However, the
+extra tokens add detail everywhere, not necessarily on the
+parts the instruction needs [30].
+Prior instruction-conditioned approaches pool encoder
+features into latent queries via Q-Formers [26], prune un-
+informative tokens [57], or inject dense tokens in attended
+regions [59]. However, none partitions the scene into dis-
+joint, instruction-adaptive spatial groups under a fixed to-
+ken budget. We instead take inspiration from human foveal
+vision, which resolves a small focal region at high acuity
+while retaining a coarse representation of the surrounding
+periphery [41]. Crucially, fixation is task-driven, as the eye
+inspects the same scene differently depending on the ques-
+tion [52]. Unlike biological vision, which fixates a single
+spot at a time, a scene tokenizer can foveate multiple re-
+gions simultaneously, preserving detail across all candidate
+objects that an instruction must distinguish.
+We bring this principle to 3D LMMs and propose
+Fovea3D, which performs instruction-conditioned spatial
+budget allocation. Within a fixed token budget, the instruc-
+tion decides where the scene needs more tokens and where
+a coarser representation is sufficient as context. However,
+realizing foveation in a 3D LMM raises two challenges.
+First, the focus must be chosen from the inputs alone, be-
+fore the scene reaches the language model. It must also
+keep enough peripheral context, since the surroundings of-
+ten disambiguate the target. Second, where to focus must
+be learned. Response and mask supervision do not directly
+specify where detail is needed, nor which tokens the lan-
+guage model should use. To address the first challenge, we
+introduce a lightweight steering stream that follows the 3D
+U-Net [17] decoder from coarse to fine. It reads the frozen
+multiscale 3D features, the instruction, and an optional vi-
+sual prompt to predict superpoint relevance. In fovea token
+allocation, relevance and a reserved coverage share form
+the allocation mass, and whole-superpoint Hilbert merging
+partitions the superpoints into a fixed number of tokens. To
+address the second challenge, object annotations supervise
+two grounding objectives.
+Relevance grounding teaches
+the steering stream where detail is needed, and attention
+grounding teaches the language model to use these tokens.
+We build Fovea3D on 3D-LLaVA’s 3D modules [14],
+with
+two
+large
+language
+model
+(LLM)
+backbones,
+Vicuna1.5-7B [11] and Qwen3.5-9B [34]. With the same
+Vicuna backbone (Fig. 1), Fovea3D outperforms 3D-
+LLaVA on all six ScanNet-based benchmarks of referring
+segmentation, dense captioning, and question answering.
+With the more recent Qwen3.5-9B, Fovea3D outperforms
+all compared point-cloud 3D LMMs [14, 43] on all six
+benchmarks. Under a fixed token budget, Fovea3D pro-
+duces scene tokens that are more useful for the instructed
+task, and this advantage grows as the budget shrinks.
+To summarize, our main contributions are listed below:
+• We propose Fovea3D with instruction-conditioned spatial
+budget allocation, predicting superpoint relevance from
+the instruction and multiscale 3D features.
+• We introduce whole-superpoint Hilbert merging to map
+relevance and coverage to a fixed-budget partition.
+• We introduce relevance and attention grounding to jointly
+learn token allocation and token use.
+• We outperform point-cloud 3D LMMs on six bench-
+marks, with gains that grow as the token budget shrinks.
+2. Related work
+3D scene representations.
+3D LMMs use lifted or in-
+teractive 3D features [8, 19], object- or instance-level to-
+kens [21, 22, 53], or image/video features augmented with
+3D information [24, 32, 46, 58, 60]. Among point-cloud
+models, 3D-LLaVA [14] selects objectness-ranked super-
+points, NDTok3D [43] aggregates multiscale geometry into
+scene queries, and PerLA [30] combines high-resolution
+local features with coarse global context. Differently, we
+retain 3D-LLaVA’s pretrained 3D modules and replace its
+instruction-independent objectness selection with spatial al-
+location conditioned on the instruction.
+Adaptive tokenization and conditioning. Token reduction
+merges similar features [4], prunes or merges through at-
+tention [7, 40, 51], scores tokens by text relevance [57],
+or learns nested token budgets [5].
+For 2D segmenta-
+tion from a clicked point, foveated tokenization uses fine
+patches around that point [38]. In 3D, AdaToken-3D [54]
+prunes using attention patterns, and Fase3D [31] com-
+bines space-filling-curve serialization, Fourier contextual-
+ization, and graph-based superpoint pooling. LL3DA [8]
+and LSceneLLM [59] both bring in the instruction after
+the 3D encoder. LL3DA builds on the Q-Former [26]: 32
+learned queries interact with the instruction and any vi-
+sual prompt, then aggregate the encoded 3D features for
+the LLM. LSceneLLM adds dense tokens from the regions
+that the LLM attends to. InstructBLIP [13] similarly con-
+ditions its Q-Former on instructions, and later encoders ex-
+tend conditioning to visual features [37, 44, 49]. Building
+on instruction-aware feature extraction, Fovea3D brings in
+the instruction along the 3D U-Net decoder’s coarse-to-fine
+stages in a parallel stream, and uses the resulting relevance
+to control explicit, disjoint spatial groups through whole-
+superpoint merging, so every superpoint remains repre-
+sented within a fixed token budget.
+Grounding visual evidence. Referring segmentation mod-
+els match language to 3D instances or superpoints [23,
+33, 47].
+Among 3D LMMs, Grounded 3D-LLM [9]
+links referent tokens to 3D regions, while SegPoint [18]
+predicts point-cloud masks. KLAL [15] additionally su-
+2
+
+
+pervises answer-to-visual-token attention with annotation-
+derived targets. With adaptive tokenization, however, these
+targets must follow changing groups. Fovea3D transfers ob-
+ject support through superpoint-to-token membership to su-
+pervise LLM attention, and separately supervises the rele-
+vance that forms the groups. The two losses ground both
+allocation and subsequent evidence use.
+3. Method
+Fovea3D constructs K instruction-conditioned scene tokens
+(K = 128 by default) from an N-point cloud with 3D coor-
+dinates and RGB colors, a language instruction, and an op-
+tional point or region visual prompt on an object. Building
+on 3D-LLaVA [14], a sparse convolutional U-Net [17] ex-
+tracts multiscale voxel features, which an Omni Superpoint
+Transformer (OST) [14] aggregates over S precomputed,
+instruction-independent superpoints. Each superpoint s has
+centroid cs, point count ns, OST feature hs (passed to the
+LLM in 3D-LLaVA), and objectness score os.
+All pre-
+trained extractors, normalization statistics, and the mask
+decoder remain frozen. Whereas 3D-LLaVA passes only
+top object-like superpoints to the LLM, Fovea3D groups
+all superpoints by instruction relevance and scene coverage,
+keeping relevant superpoints in small groups, down to sin-
+gle ones, and merging others without splitting them.
+Figure 2(a) shows the three inference stages. In steer-
+ing, a steering stream predicts superpoint relevance from
+frozen features, the instruction, and any visual prompt. In
+fovea token allocation, each superpoint receives an alloca-
+tion mass from its relevance and its share of scene points
+(coverage). Whole-superpoint Hilbert merging joins adja-
+cent superpoints along a Hilbert curve into K groups of
+similar mass, keeping groups small in each relevant re-
+gion and larger elsewhere.
+Each group’s mass-weighted
+mean feature forms one scene token. In decoding, the LLM
+reads these tokens, any visual prompt, and the instruction to
+generate a response or a [SEG] token whose hidden state
+queries the mask decoder. During training, object annota-
+tions supervise relevance grounding, teaching the stream
+where detail is needed, and attention grounding, guiding
+LLM attention to the tokens covering the annotated objects.
+3.1. Instruction-conditioned steering
+We introduce a parallel steering stream that guides token
+allocation. It propagates the instruction from coarse spa-
+tial features to fine superpoint queries. A parallel stream
+leaves the pretrained features, and thus the frozen mask de-
+coder, unchanged. Coarse stages offer large receptive fields
+and cheap attention, so the instruction can first locate rele-
+vant regions and then refine them. Unlike LSceneLLM [59],
+which enhances region tokens selected from LLM attention
+maps, our stream acts inside the tokenizer before the LLM
+to preserve fine-grained scene information.
+Hierarchical queries. To locate relevant regions coarsely
+and then refine them, each stage starts from the states of the
+coarser stage. The stream follows the 3D sparse U-Net [17]
+decoder through stages l = 1, . . . , D (D = 4), from coarse
+to fine. To keep it lightweight, each stage has one atten-
+tion layer and no feed-forward block. At stages l < D,
+queries are voxels. Voxel q has frozen feature f (l)
+q
+and inher-
+its the updated state z(l)
+q
+∈Rdz of its parent voxel at stage
+l −1, where dz is the steering width and z(1) = 0. Since
+scene tokens are built from superpoints, the finest stage uses
+S superpoint queries. Each pools the features and inher-
+ited states of the finest voxels, weighted by the number of
+the superpoint’s points in each voxel. For query q at loca-
+tion cq, we form u(l)
+q
+= ϕ(l)
+f (LN(f (l)
+q )) + z(l)
+q , where LN
+is layer normalization and ϕ(l)
+f
+projects frozen features to
+width dz. At the finest stage, LN is applied after pooling.
+The sum combines current-scale features with instruction-
+conditioned states from coarser stages.
+Instruction and visual context.
+A frozen T5-small en-
+coder [35] contextualizes the instruction without running
+the LLM. Stage-specific connectors map its output to L in-
+struction tokens T(l). Each visual prompt pools encoder
+features around its point or across its region. A linear con-
+nector maps the pooled feature to one token, positioned at
+the visual-prompt centroid pj. Collecting the M visual-
+prompt tokens in V(l) gives context J(l) = [V(l); T(l)].
+The same context conditions every query of a stage.
+Spatial attention and state propagation. Relevance often
+depends on where a region lies relative to a prompted object
+or within the room, so attention encodes 3D position. Each
+query attends to the context with Ha heads. Dropping the
+stage index, head h scores query q against token j by
+eh
+qj =
+ R(cq)Wh
+Quq
+⊤RjWh
+KJj/
+p
+dh,
+where Wh
+Q and Wh
+K are the query and key projections of
+head h, dh is the head width, R(·) is a 3D rotary embed-
+ding [42], Rj = R(pj) for visual-prompt keys, and Rj = I
+for text keys. Visual compatibility thus depends on the off-
+set pj −cq, so a query can relate its region to the prompted
+object. Text compatibility also depends on the query’s po-
+sition in the scene-centered frame. Because training rotates
+scenes only about the vertical axis and keeps their height
+above the floor, this term is intended to relate the instruction
+mainly to height, as in “on the floor” or “on the shelf”. At-
+tention normalizes over context tokens (softmax over j) and
+yields ∆zq
+=
+WO Concath
+P
+j softmaxj(eh
+qj)Wh
+V Jj,
+with value projections Wh
+V and output projection WO. To
+start training from the frozen representation, a learned stage
+gate gl = tanh(γl) controls its contribution through a resid-
+ual [2, 37] as ˆzq = zq + gl∆zq, ˆuq = ϕf(LN(fq)) + ˆzq.
+With γl initialized to ln 2 (gl = 0.6) and WO to zero, the
+update is zero at initialization. A nonzero gate keeps WO
+3
+
+
+(a) Inference
+STEERING
+FOVEA TOKEN ALLOCATION
+DECODING
+“Segment the brown chair
+in front of the desk.”
+optional
+Text Encoder ❄
+Context
+Steering Stream
+Steer
+Steer
+Steer
+• • •
+Relevance   
++
+Coverage 
+fovea · where to look
+periphery · keep context
+Allocation Mass   
+fovea + periphery
+Whole-Superpoint
+Hilbert Merging
+ whole-superpoint groups
+Scene Tokens
+Large Language Model
+Response
+“It is the brown chair
+in front of the desk.”
+3D Mask
+Mask Decoder ❄
+over all superpoints
+[SEG]
+(b) Training
+❄frozen
+trained
+supervision
+fine token
+coarse token
+Relevance 
+KL
+Target 
+(i) Relevance Grounding
+every stage
+Annotation
+Partition 
+Token Targets 
+KL
+LLM Attention 
+(ii) Attention Grounding
+Fovea3D
+Frozen 3D U-Net ❄
+coarse → fine
+Figure 2. Fovea3D’s architecture. (a) Inference. Steering: a steering stream reads frozen multiscale 3D features, the instruction T, and
+an optional visual prompt V to predict superpoint relevance ψ. Fovea token allocation: relevance and coverage n/N form the allocation
+mass µ, and whole-superpoint Hilbert merging builds K scene tokens. Decoding: the LLM generates a response or a [SEG] token, whose
+hidden state queries the frozen mask decoder to predict the segmentation mask. (b) Training. (i) Relevance grounding aligns each stage’s
+relevance with the target ν, and (ii) attention grounding aligns LLM attention r with token targets τ from the current partition Γ.
+trainable, since with both at zero neither would receive a
+gradient. States then propagate to finer stages, and the final
+superpoint queries yield superpoint relevance.
+From attention to superpoint relevance. The state up-
+date distributes attention over context tokens for each spa-
+tial query.
+Token allocation requires a distribution over
+the scene: superpoints must compete for the relevance as-
+signed by each context token. Following query competi-
+tion in slot attention [28], we recompute finest-stage log-
+its ˆeh
+sj from updated queries ˆus with the same projections
+and rotary embedding. We then normalize them over super-
+points (softmax over s). To retain 3D-LLaVA’s knowledge
+of object-like regions, we incorporate the frozen objectness
+prior πs ∝max(os, ϵ)β, where β controls its strength. The
+floor ϵ keeps superpoints with near-zero objectness, such as
+walls or missed small objects, selectable by the instruction.
+We compute the relevance ψ at temperature η as
+Bh
+sj = softmaxs
+ ˆeh
+sj/η + log πs
+
+,
+ψs =
+1
+Ha
+Ha
+X
+h=1
+λv
+M
+M
+X
+j=1
+Bh
+sj + 1 −λv
+L
+M+L
+X
+j=M+1
+Bh
+sj
+
+. (1)
+Here Bh
+sj is a posterior over superpoints given context token
+j in head h, with prior πs. Following J = [V; T], tokens
+1, . . . , M are visual and M + 1, . . . , M + L are text. The
+visual tokens share a fixed total weight λv and the text to-
+kens share 1 −λv, so a long instruction cannot outweigh
+the visual prompt. Text tokens, which include task tem-
+plates and function words, are weighted equally. Without a
+visual prompt (M = 0 for referring segmentation and QA),
+the visual term is dropped and λv = 0. Each Bh
+sj sums to
+one over superpoints, so P
+s ψs = 1. The allocation stage
+turns this distribution into allocation mass.
+3.2. Fovea token allocation
+We use relevance to control spatial grouping across the
+entire scene.
+Like the fovea, relevance concentrates to-
+kens on the regions the instruction needs. Peripheral vi-
+sion pools features over large regions rather than discard-
+ing them [16, 36]. Likewise, a coverage term keeps sup-
+porting landmarks in merged tokens. The construction has
+two steps: assign allocation mass to superpoints, then merge
+neighboring groups by that mass until the budget is met.
+Relevance and scene coverage. Early in training, the steer-
+ing stream is not yet reliable. We therefore convert the rel-
+evance ψ into normalized weights ws ∝π1−λt
+s
+(ψs + ϵ)λt,
+with the same floor ϵ as in πs. The exponent λt rises lin-
+early from 0 to 1 over the first third of training and stays
+1 afterwards. This warm-up anchors allocation in the ob-
+jectness prior. Even at λt = 0, the relevance grounding
+loss Lgrd (Sec. 3.3) trains the stream. After warm-up, ob-
+jectness still enters ψs through its prior. To retain context
+outside the most relevant regions, we reserve a share ρ (0.5
+by default) of allocation mass for coverage in proportion to
+point counts. The allocation mass of superpoint s is
+µs = (1 −ρ) ws + ρ ns
+N ,
+(2)
+so P
+s µs = 1 and every point receives the same cover-
+age share. Point counts are the simplest coverage measure.
+They assign more mass to large, densely scanned surfaces
+such as floors and walls, while relevance can emphasize
+small objects. Setting ρ = 0 uses relevance alone, and set-
+ting ρ = 1 uses point counts alone. The mixture balances
+the two through allocation mass, without fixing the number
+of tokens given to either term.
+Whole-superpoint Hilbert merging.
+Groups should be
+spatially compact and carry similar allocation mass, so that
+4
+
+
+each token covers a comparable share of what the instruc-
+tion needs. For S ≥K, we order superpoints by the Hilbert
+codes [31, 48] of their centroids cs on a 2 cm grid, so that
+neighbors in this order are mostly close in space. Starting
+from S singleton groups in this order, we repeatedly merge
+the adjacent pair with the smallest combined mass until
+K groups C1, . . . , CK remain. A priority queue with lazy
+deletion performs the S −K merges in O(S log S) time.
+The greedy rule yields groups of roughly equal mass, about
+1/K. High-mass regions keep many small groups, down
+to single superpoints, while low-mass regions merge into
+large ones. Each superpoint belongs to exactly one group,
+preserving the superpoint as the finest token unit. When
+S < K, each superpoint forms one token, and unused slots
+are zeroed before projection without attention masking.
+Token generation and decoding. Each group Ck forms one
+token by mass-weighted pooling, so relevant superpoints
+dominate the mixed groups they fall in:
+Γks = I[s ∈Ck] µs
+P
+v∈Ck µv
+,
+˜hk =
+X
+s
+Γkshs.
+(3)
+Here I[·] is the indicator function, and the row-normalized
+Γ ∈RK×S records superpoint s’s contribution to token
+k. Since merging is discrete, we treat the partition as con-
+stant (stop-gradient), while pooling weights remain differ-
+entiable. Task losses update the steering stream through the
+within-group weights in Γ, while group membership and
+singleton weights stay fixed along this gradient path. Rel-
+evance grounding (below) supervises superpoint relevance
+directly. The LLM projector maps the pooled features ˜hk
+to scene tokens. The LLM reads them in Hilbert order, fol-
+lowed by the visual-prompt and instruction tokens. We add
+no positional encoding, since the OST features already en-
+code position. The LLM generates a response or a [SEG]
+token. For segmentation, the frozen mask decoder uses its
+hidden state as the query over the full superpoint memory,
+as in 3D-LLaVA. The token budget thus affects only the in-
+put from which the LLM generates the mask query.
+3.3. Grounding allocation and token use
+Response and mask losses reach the steering stream only
+through the within-group weights of Γ. Without relevance
+grounding, relevance can miss the instructed target, as il-
+lustrated in Fig. 4(b). We therefore augment these losses
+with object-level grounding to supervise both superpoint
+relevance and scene-token attention directly. These com-
+plementary objectives teach the tokenizer where to allocate
+detail and the LLM how to use the resulting evidence.
+Object support and token targets. For each annotated
+object a, let Ta contain the superpoints with a majority of
+points on that object, so the supports are disjoint. These
+annotations identify referred objects in segmentation and
+captioning, or answer objects in ScanQA. Unsupervised an-
+chors and distractors can still receive relevance, and the cov-
+erage share ρ retains their context. We discard objects with
+empty support and define T = S
+a Ta. Because scene to-
+kens change with the partition, attention targets are defined
+per token. The pooling-weighted target share of token k is
+τk = P
+s ΓksI[s ∈T ], collected in τ = (τ1, . . . , τK). A
+token of only target superpoints has share one, and a mixed
+token has a fractional share. The shares are recomputed
+from the current Γ at every forward pass, so they follow the
+partition, but no gradient flows through them. Otherwise,
+Lattn could move the pooling weights toward the LLM’s
+attention rather than the attention toward the target.
+Relevance grounding. Every supported object should re-
+ceive equal relevance regardless of its size.
+The target
+νs =
+1
+|A|
+P
+a∈A I[s ∈Ta]/|Ta|, with A the supported ob-
+jects, gives each object equal mass, spread uniformly over
+its superpoints to match ψ. To give direct spatial supervi-
+sion to the states that propagate through the hierarchy, we
+supervise the earlier steering stages in addition to the final
+relevance ψ, as in deep supervision [25]. At each stage
+l < D, we compute Eq. (1) over voxels without the object-
+ness prior, which is defined only for superpoints. We then
+distribute each voxel’s mass to superpoints in proportion to
+their points within it. The resulting relevance ψ(l) is com-
+pared with the same target:
+Lgrd = KL (ν ∥ψ) +
+1
+D −1
+D−1
+X
+l=1
+KL
+ ν ∥ψ(l)
+.
+(4)
+The forward Kullback–Leibler (KL) divergence encourages
+coverage of all target superpoints. The coarse-stage terms
+guide voxel-level relevance through the hierarchy, and the
+final term supervises the relevance that drives allocation.
+Attention grounding.
+Attention grounding connects to-
+ken allocation to the LLM’s use of the retained evidence.
+Following KLAL [15], we supervise the LLM’s relative
+attention within the scene tokens. Let Y index positions
+whose next-token prediction is a response token. Let αh
+t,k
+denote attention from t ∈Y to scene token k in head h
+of a middle LLM layer, as in KLAL. We use layer 16 of
+32 for Vicuna and layer 15 for Qwen3.5, in which only
+every fourth layer uses softmax attention. We aggregate
+these values over response positions and all H heads as
+rk ∝PH
+h=1
+P
+t∈Y αh
+t,k. We recompute these attention rows
+from that layer’s queries and keys, so training can still use
+FlashAttention. We align the normalized r = (r1, . . . , rK)
+with the normalized target shares:
+Lattn = KL
+
+τ
+P
+k τk
+ r
+
+.
+(5)
+Only the attention distribution over scene tokens is super-
+vised. The total scene attention and individual heads remain
+5
+
+
+free. The target accounts for each token’s mixture of tar-
+get and context, connecting LLM attention to the evidence
+produced by merging. Because merging places every super-
+point in some token, τ is nonzero whenever the target has
+support, whereas top-K selection may drop it.
+Joint optimization and inference. The objective combines
+the response, segmentation, and grounding losses:
+L = Ltext + δmLmask + δo
+ λgLgrd + λaLattn
+
+.
+(6)
+Here Ltext is the response cross-entropy and Lmask the in-
+herited mask loss. The per-sample flags δm, δo ∈{0, 1}
+activate mask and object grounding supervision, respec-
+tively.
+The weights λg and λa balance the two ground-
+ing losses. Samples without object support retain applica-
+ble task losses, while SQA3D uses only response supervi-
+sion. We jointly train the steering stream and its connectors,
+3D-LLaVA’s projection and segmentation-query layers, the
+LLM’s embedding and output layers, and rank-32 LoRA
+adapters. We set λg = 1 and λa = 0.05. Object annotations
+are used only for training. Inference uses the benchmark in-
+puts, including the visual prompt for dense captioning.
+4. Experiments
+We evaluate whether instruction-conditioned tokenization
+preserves the spatial evidence needed for 3D scene under-
+standing. We first establish performance across six bench-
+marks and two language backbones. Ablations then exam-
+ine how steering, merging, and grounding contribute to the
+results, and compare models at equal token budgets to sep-
+arate allocation from token count.
+Benchmarks and metrics. We evaluate three task fami-
+lies on six ScanNet-based benchmarks [12]. Referring seg-
+mentation on ScanRefer [6] and Multi3DRefer [56] mea-
+sures how accurately the model localizes described objects.
+Dense captioning on Scan2Cap [10] and Nr3D [1] tests
+describing an object marked by a visual prompt.
+Ques-
+tion answering on ScanQA [3] and SQA3D [29] evaluates
+scene understanding and situated reasoning. We follow 3D-
+LLaVA’s evaluation protocol [14], extending dense caption-
+ing to Nr3D. We use the SQA3D test split and the valida-
+tion split elsewhere. Primary metrics are mask mIoU for
+segmentation, CIDEr (C) at a proposal box IoU of 0.5 for
+captioning, CIDEr for ScanQA, and exact match (EM) for
+SQA3D. The tables also report BLEU-4 (B-4), METEOR
+(M), ROUGE-L (R), and ScanQA EM in the ablations.
+Models and training. We build on 3D-LLaVA’s pretrained
+3D modules and evaluate Vicuna1.5-7B initialized from
+LLaVA-1.5 [27] and Qwen3.5-9B [34].
+Each backbone
+configuration is jointly trained on the same instruction mix-
+ture for one epoch (301,068 examples), with batch size
+128 and rank-32 LoRA [20]. The pretrained 3D encoder
+and mask decoder remain frozen. Unless stated otherwise,
+Table 1.
+Referring segmentation results.
+Dark/light purple:
+best/second best. ∗: task-specific finetuning.
+ScanRefer
+Multi3DRefer
+Method
+LLM
+mIoU
+mIoU
+Task-finetuned 3D LMMs
+SegPoint∗[18]
+Llama-2-7B
+41.7
+36.1
+Jointly trained 3D LMMs
+3D-LLaVA [14]
+Vicuna1.5-7B
+43.3
+42.7
+NDTok3D [43]
+–
+46.0
+Vicuna1.5-7B
+48.7
+52.7
+Fovea3D
+Qwen3.5-9B
+49.6
+53.4
+Table 2. Dense captioning (box IoU 0.5) results. Dark/light pur-
+ple: best/second best. †: reproduced by us.
+Scan2Cap
+Nr3D
+Method
+LLM
+C
+B-4
+M
+R
+C
+B-4
+M
+R
+Task-finetuned 3D LMMs
+LL3DA [8]
+OPT-1.3B
+65.2 36.8 26.0 55.1
+51.2
+28.8
+25.9
+56.6
+PerLA [30]
+69.4 38.0 27.1 56.8
+55.1
+31.2
+28.5
+59.1
+Fase3D [31]
+Qwen2.5-3B
+78.1 41.3 27.9 57.6
+54.9
+30.2
+26.5
+57.1
+Jointly trained 3D LMMs
+3D-LLaVA [14] Vicuna1.5-7B 78.8 36.9 27.1 57.7 70.1† 34.2† 29.0† 62.1†
+NDTok3D [43]
+79.0 36.7 27.1 57.7
+–
+–
+–
+–
+Vicuna1.5-7B 79.5 37.9 27.4 58.1
+74.1
+35.4
+29.5
+62.7
+Fovea3D
+Qwen3.5-9B
+81.6 38.4 27.7 58.3
+81.2
+38.9
+30.3
+64.1
+Fovea3D merges all superpoints into K = 128 tokens with
+coverage share ρ = 0.5. Other budgets are set at inference.
+Baselines and comparison protocol.
+We compare
+Fovea3D with existing point-cloud-based LMM baselines,
+which take a reconstructed point cloud as the scene in-
+put. Methods built on multi-view images or videos [24, 32,
+46, 58, 60] instead encode posed RGB-D frames with pre-
+trained 2D vision encoders, a different input setting, and are
+not included. We also train Fovea3D w/o allocation, which
+replaces allocation and merging with 3D-LLaVA’s object-
+ness top-K selection but keeps our attention grounding.
+4.1. Result analysis
+Tables 1 to 3 compare our two Fovea3D variants against
+prior 3D LMMs across all three task families.
+Referring segmentation.
+Fovea3D achieves the high-
+est mIoU on both segmentation benchmarks (Tab. 1).
+Our Qwen model reaches 49.6 on ScanRefer and 53.4
+on Multi3DRefer, while our Vicuna variant attains 48.7
+and 52.7 mIoU. With the same Vicuna1.5-7B backbone,
+Fovea3D outperforms the reported 3D-LLaVA [14] results
+by 5.4 and 10.0 mIoU points, respectively, and surpasses
+NDTok3D [43] by 6.7 mIoU on Multi3DRefer. These gains
+demonstrate that instruction-steered foveation preserves the
+target-relevant detail needed for accurate mask query gen-
+eration across single- and multi-target expressions.
+Dense captioning. Fovea3D achieves the strongest over-
+all captioning results (Tab. 2), with our Qwen-based model
+reaching 81.6 Scan2Cap CIDEr and 81.2 Nr3D CIDEr
+while leading on Scan2Cap ROUGE-L and all four Nr3D
+metrics.
+With Vicuna, Fovea3D attains 79.5 Scan2Cap
+6
+
+
+Table 3. Question answering results on ScanQA and SQA3D. Dark/light purple: best/second best. EM-R: refined exact match.
+ScanQA (val)
+SQA3D (test)
+Method
+LLM
+Venue
+C
+B-4
+M
+R
+EM
+EM-R
+Task-finetuned 3D LMMs
+LL3DA [8]
+OPT-1.3B [55]
+CVPR’24
+76.8
+13.5
+15.9
+37.3
+–
+–
+PerLA [30]
+OPT-1.3B [55]
+CVPR’25
+78.1
+14.5
+17.4
+39.6
+–
+–
+Fase3D [31]
+Qwen2.5-3B [50]
+CVPR’26
+90.1
+17.1
+18.2
+42.6
+53.9
+–
+Fase3D [31]
+Vicuna1.5-7B [11]
+CVPR’26
+91.7
+16.9
+18.6
+43.4
+54.3
+–
+Jointly trained 3D LMMs
+LSceneLLM [59]
+Llama-2-7B [45]
+CVPR’25
+88.2
+–
+18.0
+40.8
+–
+–
+3D-LLaVA [14]
+Vicuna1.5-7B [11]
+CVPR’25
+92.6
+17.1
+18.4
+43.1
+54.5
+56.6
+NDTok3D [43]
+CVPR’26
+98.6
+17.0
+19.4
+44.9
+54.4
+57.1
+Vicuna1.5-7B [11]
+96.5
+16.2
+19.1
+45.3
+54.9
+57.5
+Fovea3D
+Qwen3.5-9B [34]
+–
+99.3
+17.3
+19.6
+46.4
+56.7
+59.7
+QA ScanQA
+“What item is touching the wall and the floor
+and cannot be moved?”
+Fovea3D: radiator ✓3D-LLaVA: radiator ✓
+Captioning Nr3D
+Fovea3D: “The chair closest to the door.”
+3D-LLaVA: “The chair closest to the window.”
+Segmentation ScanRefer
+“this is a bin in contact with a wall surface behind it, and near the corner of a
+room. it is beside a box and is hollow or solid.”
+IoU: Fovea3D 0.44, 3D-LLaVA 0.30
+Captioning Scan2Cap
+Fovea3D: “this is a black chair. it is to the
+right of another chair.”
+3D-LLaVA: “this is a black office chair. it is
+to the left of another chair.”
+Segmentation Multi3DRefer
+“the black chair with wheels is located
+beside the desk.”
+IoU: Fovea3D 0.89, 3D-LLaVA 0.56
+QA SQA3D
+“My two bosses sit in the two chairs behind me as I stare ahead at the
+whiteboard in front of me and wonder how I can best present my argument.
+How many chairs are around the table on the back right?”
+Fovea3D: two ✓3D-LLaVA: four ×
+Figure 3. Qualitative results on six benchmarks. Blue dots mark
+captioning prompts and purple dots QA objects. Masks: green by
+Fovea3D, orange by 3D-LLaVA [14].
+CIDEr (vs. 78.8 for reported 3D-LLaVA and 79.0 for ND-
+Tok3D) and 74.1 Nr3D CIDEr (vs. 70.1 for reproduced 3D-
+LLaVA), confirming that conditioned allocation retains both
+object detail and surrounding relational context.
+Question answering.
+With Qwen, Fovea3D obtains the
+best scores on all six QA metrics, including 99.3 ScanQA
+CIDEr against 98.6 for NDTok3D and 56.7 SQA3D
+EM against 54.5 for 3D-LLaVA. With Vicuna, Fovea3D
+achieves 96.5 ScanQA CIDEr and 54.9 SQA3D EM, ex-
+ceeding the reported 3D-LLaVA scores by 3.9 and 0.4
+points on ScanQA and SQA3D, respectively.
+Qualitative results. Figure 3 shows selected predictions
+across all six benchmarks with Vicuna.
+In the bedroom
+scene, our caption identifies the chair relative to the door,
+and the referring mask covers the bin with less spillover
+Table 4. Component ablations. w/o allocation: objectness top-K
+selection with Lattn. ScanR./M3DR.: ScanRefer/Multi3DRefer.
+Dark/light purple: best/second best per backbone.
+ScanQA
+SQA3D ScanR. M3DR. Scan2Cap Nr3D
+Variant
+CIDEr
+EM
+EM
+mIoU
+CIDEr
+(a) Vicuna1.5-7B
+Fovea3D
+96.5
+27.2
+54.9
+48.7
+52.7
+79.5
+74.1
+w/o allocation
+96.4
+27.1
+55.0
+47.6
+52.4
+79.0
+72.8
+w/o Lgrd
+97.4
+27.1
+55.1
+46.7
+51.6
+78.8
+71.1
+w/o Lattn
+95.5
+27.0
+55.3
+47.9
+52.5
+77.6
+72.0
+(b) Qwen3.5-9B
+Fovea3D
+99.3
+27.4
+56.7
+49.6
+53.4
+81.6
+81.2
+w/o allocation
+96.9
+26.6
+55.4
+46.9
+51.4
+80.6
+77.6
+Table 5. Top-K versus merging (Vicuna). All rows use the model
+from the main experiments. At inference, top-K replaces alloca-
+tion and merging and keeps one token per top-ranked superpoint.
+ScanQA
+ScanRefer
+Multi3DRefer
+K
+Variant
+CIDEr
+EM
+mIoU
+Fovea3D
+96.5
+27.2
+48.7
+52.7
+Objectness top-K
+94.7
+26.4
+47.1
+50.8
+128
+Relevance top-K
+95.4
+26.6
+48.1
+51.4
+Fovea3D
+90.9
+25.2
+44.6
+48.3
+Objectness top-K
+89.8
+24.8
+40.3
+42.9
+16
+Relevance top-K
+90.4
+24.6
+44.4
+46.7
+than 3D-LLaVA. In the office scene, our model accurately
+describes the black chair and its relative position, localizes
+the referred chairs, and answers the situated counting ques-
+tion correctly, illustrating how object detail and spatial con-
+text support diverse outputs from the same scene.
+4.2. Ablation study
+We retrain variants without allocation or a grounding objec-
+tive, and vary token construction, budget, and scene com-
+plexity at inference. See Supp. Mat. for more ablations.
+Allocation (Tab. 4).
+With Vicuna, removing allocation
+(w/o allocation) drops 1.1 mIoU on ScanRefer, 0.3 mIoU
+on Multi3DRefer, 0.5 CIDEr on Scan2Cap, and 1.3 CIDEr
+on Nr3D. With Qwen, omitting allocation lowers every met-
+ric: ScanQA by 2.4 CIDEr and 0.8 EM, SQA3D by 1.3
+EM, ScanRefer and Multi3DRefer by 2.7 and 2.0 mIoU,
+and Scan2Cap and Nr3D by 1.0 and 3.6 CIDEr.
+Grounding objectives (Tab. 4(a)). Relevance grounding
+guides the steering stream to allocate detail. Supervising
+7
+
+
+(a) One scene, two descriptions: Fovea3D versus 3D-LLaVA.
+Fovea3D
+3D-LLaVA
+Relevance ψ
+Tokens
+Mask
+Tokens
+Mask
+“this is a green top table. it has 4 legs and is placed against 2 walls.”
+48%
+12/128
+0.91
+2/128
+0.00
+“this is a blue chair. it is facing a table.”
+27%
+17/128
+0.94
+1/128
+0.00
+1×
+100× 1×
+50×
+predicted mask (IoU)
+(b) Grounding-loss ablations.
+Relevance ψ of Fovea3D
+Attention r on 3D-LLaVA’s tokens
+w/o Lgrd
+w/ Lgrd
+w/o Lattn
+w/ Lattn
+“there is a wooden steel desk. placed on the side of the wall.”
+0%
+25%
+9%
+56%
+“this is a brown armchair. it is in a corner of the room.”
+0%
+32%
+32%
+99%
+1×
+100×
+1×
+30×
+Figure 4. Instruction-dependent allocation and grounding. (a)
+Fovea3D adapts relevance and tokens to each description, seg-
+menting both targets, whereas 3D-LLaVA keeps fixed 128 super-
+points and misses both. (b) Effect of Lgrd (relevance) and Lattn
+(attention). Purple boxes: targets. Numbers: target relevance, to-
+kens, attention, and IoU. Colors: log-scaled ratios to uniform dis-
+tributions or mean token resolution.
+the final relevance and earlier stages with Lgrd improves
+ScanRefer and Multi3DRefer mIoU by 2.0 and 1.1 points.
+Attention grounding guides how the LLM uses the allocated
+tokens: Lattn improves ScanRefer mIoU by 0.8 points and
+Scan2Cap CIDEr by 1.9 points. The objectives are comple-
+mentary: one guides relevance before merging, while the
+other links allocated evidence to the LLM.
+Allocation at inference (Tab. 5). At K = 128, we com-
+pare token construction variants at inference. Replacing al-
+location and merging with objectness top-K selection low-
+ers ScanRefer/Multi3DRefer mIoU by 1.6/1.9 points and
+ScanQA EM by 0.8 points.
+Relevance top-K selection
+recovers 1.0 (ScanRefer) and 0.6 (Multi3DRefer) mIoU
+points, with merging supplying the remainder. At 16 to-
+kens, merging leads objectness top-K by 4.3 and 5.4 mIoU
+points and relevance top-K by 0.2 and 1.6 points.
+Allocation and grounding (Fig. 4). In Fig. 4(a), two de-
+scriptions of the same scene move relevance and fine tokens
+to different targets, and Fovea3D segments both, whereas
+3D-LLaVA keeps the same tokens for both and misses both
+targets. Figure 4(b) isolates each grounding loss. Without
+Lgrd, relevance misses both targets. Adding the loss directs
+Table 6. Token budgets (ScanRefer mIoU, Vicuna). Dark/light pur-
+ple: best/second best per K. †: reproduced by us.
+ScanRefer mIoU at token budget K
+Variant
+128
+100
+64
+32
+16
+3D-LLaVA† [14]
+47.0
+46.9
+46.6
+44.6
+40.4
+w/o allocation
+47.6
+47.5
+47.2
+45.0
+39.8
+Fovea3D
+48.7
+48.4
+48.0
+46.6
+44.6
+Table 7. Where allocation pays off. Fovea3D gain as median ob-
+jects per token Nobj/K grows (tiling 4 or 9 rooms, K=128 or
+16). All models are evaluated at the same K.
+ScanRefer mIoU
+Scan2Cap CIDEr
+Scene
+K
+Nobj/K
+w/o alloc.
+3D-LLaVA
+w/o alloc.
+3D-LLaVA
+4 rooms
+128
+0.7
++1.1
++1.4
++0.9
++1.5
+9 rooms
+128
+1.7
++4.0
++4.6
++0.1
++1.8
+4 rooms
+16
+5.9
++12.3
++11.2
++0.3
++2.0
+9 rooms
+16
+13.6
++11.6
++11.2
++1.4
++1.7
+relevance toward them before token construction. Lattn acts
+after allocation: on 3D-LLaVA’s fixed tokens, it moves the
+LLM’s attention onto the target (right).
+Token budgets (Tab. 6).
+We vary the inference budget
+from 128 to 16 tokens without retraining. On ScanRefer,
+Fovea3D outperforms 3D-LLaVA and Fovea3D w/o alloca-
+tion at every budget. Its advantage over 3D-LLaVA grows
+from 1.4–2.0 mIoU points at 32–128 tokens to 4.2 at 16,
+and over Fovea3D w/o allocation, which shares our atten-
+tion grounding, from 0.8–1.1 points at 64–128 tokens to
+1.6 at 32 and 4.8 at 16. From 32 to 16 tokens, 3D-LLaVA
+and Fovea3D w/o allocation lose 4.2 and 5.2 points, while
+Fovea3D loses only 2.0. The gains are largest at the smallest
+budgets, where instruction-relevant detail matters most.
+Scene complexity (Tab. 7). Once objects outnumber to-
+kens, not every object can keep its own token, so the in-
+struction should decide which ones do. We raise objects per
+token Nobj/K by tiling 4 or 9 ScanNet rooms and by re-
+ducing K from 128 to 16. Each validation room is placed
+in a random cell of a 2 × 2 or 3 × 3 grid with 0.5 m gaps,
+and the other cells hold random validation rooms without
+objects of the referred class, while queries and annotations
+stay those of the original room (see Supp. Mat.). ScanRefer
+gains are small below one object per token, reach 4.0–4.6
+mIoU over both baselines at 1.7, and exceed 11 mIoU at
+K = 16. From 128 to 16 tokens, Fovea3D loses at most 2.1
+mIoU, whereas both baselines lose 8.8–12.5.
+5. Conclusion
+We presented Fovea3D, an instruction-conditioned tok-
+enizer for budget-constrained scene tokenization in 3D
+LMMs. Driven by a lightweight steering stream for region
+relevance prediction and whole-superpoint Hilbert merging,
+Fovea3D preserves task-relevant spatial details alongside
+broad scene context. Furthermore, joint relevance and atten-
+8
+
+
+tion grounding tightly couples token allocation with down-
+stream evidence utilization by the language model. Exten-
+sive evaluations across six benchmarks show superior per-
+formance, while ablation studies confirm the effectiveness
+of conditioned allocation and joint grounding.
+Fovea3D inherits its finest token granularity from super-
+points, and our evaluation covers static scenes. The same
+principle can extend to dynamic 3D scenes and action-
+conditioned world models, which must also keep task-
+relevant spatial and temporal detail under tight budgets.
+References
+[1] Panos Achlioptas, Ahmed Abdelreheem, Fei Xia, Mohamed
+Elhoseiny, and Leonidas J. Guibas. ReferIt3D: Neural lis-
+teners for fine-grained 3D object identification in real-world
+scenes. In ECCV, 2020.
+[2] Jean-Baptiste Alayrac, Jeff Donahue, Pauline Luc, Antoine
+Miech, Iain Barr, Yana Hasson, Karel Lenc, Arthur Men-
+sch, Katherine Millican, Malcolm Reynolds, Roman Ring,
+Eliza Rutherford, Serkan Cabi, Tengda Han, Zhitao Gong,
+Sina Samangooei, Marianne Monteiro, Jacob L. Menick,
+Sebastian Borgeaud, Andy Brock, Aida Nematzadeh, Sa-
+hand Sharifzadeh, Mikołaj Bi´nkowski, Ricardo Barreira,
+Oriol Vinyals, Andrew Zisserman, and Karén Simonyan.
+Flamingo: a visual language model for few-shot learning.
+In NeurIPS, pages 23716–23736, 2022.
+[3] Daichi Azuma, Taiki Miyanishi, Shuhei Kurita, and Mo-
+toaki Kawanabe. ScanQA: 3D question answering for spatial
+scene understanding. In CVPR, pages 19107–19117, 2022.
+[4] Daniel Bolya, Cheng-Yang Fu, Xiaoliang Dai, Peizhao
+Zhang, Christoph Feichtenhofer, and Judy Hoffman. Token
+merging: Your ViT but faster. In ICLR, 2023.
+[5] Mu Cai, Jianwei Yang, Jianfeng Gao, and Yong Jae Lee. Ma-
+tryoshka multimodal models. In ICLR, 2025.
+[6] Dave Zhenyu Chen, Angel X. Chang, and Matthias Nießner.
+ScanRefer: 3D object localization in RGB-D scans using
+natural language. In ECCV, pages 202–221, 2020.
+[7] Liang Chen, Haozhe Zhao, Tianyu Liu, Shuai Bai, Junyang
+Lin, Chang Zhou, and Baobao Chang. An image is worth 1/2
+tokens after layer 2: Plug-and-play inference acceleration for
+large vision-language models. In ECCV, 2024.
+[8] Sijin Chen, Xin Chen, Chi Zhang, Mingsheng Li, Gang
+Yu, Hao Fei, Hongyuan Zhu, Jiayuan Fan, and Tao Chen.
+LL3DA: Visual interactive instruction tuning for omni-3D
+understanding, reasoning, and planning.
+In CVPR, pages
+26418–26428, 2024.
+[9] Yilun Chen, Shuai Yang, Haifeng Huang, Tai Wang, Run-
+sen Xu, Ruiyuan Lyu, Dahua Lin, and Jiangmiao Pang.
+Grounded 3D-LLM with referent tokens.
+arXiv preprint
+arXiv:2405.10370, 2024.
+[10] Zhenyu Chen, Ali Gholami, Matthias Nießner, and Angel X.
+Chang. Scan2Cap: Context-aware dense captioning in RGB-
+D scans. In CVPR, pages 3193–3203, 2021.
+[11] Wei-Lin Chiang, Zhuohan Li, Zi Lin, Ying Sheng, Zhang-
+hao Wu, Hao Zhang, Lianmin Zheng, Siyuan Zhuang, Yong-
+hao Zhuang, Joseph E. Gonzalez, Ion Stoica, and Eric P.
+Xing. Vicuna: An open-source chatbot impressing GPT-4
+with 90%* ChatGPT quality.
+https://lmsys.org/
+blog/2023-03-30-vicuna/, 2023.
+[12] Angela Dai, Angel X. Chang, Manolis Savva, Maciej Hal-
+ber, Thomas Funkhouser, and Matthias Nießner. ScanNet:
+Richly-annotated 3D reconstructions of indoor scenes.
+In
+CVPR, 2017.
+[13] Wenliang Dai, Junnan Li, Dongxu Li, Anthony Meng Huat
+Tiong, Junqi Zhao, Weisheng Wang, Boyang Li, Pascale
+Fung, and Steven Hoi.
+InstructBLIP: Towards general-
+purpose vision-language models with instruction tuning. In
+NeurIPS, 2023.
+[14] Jiajun Deng, Tianyu He, Li Jiang, Tianyu Wang, Feras Day-
+oub, and Ian Reid.
+3D-LLaVA: Towards generalist 3D
+LMMs with omni superpoint transformer. In CVPR, 2025.
+[15] Parsa Esmaeilkhani and Longin Jan Latecki. Direct visual
+grounding by directing attention of visual tokens. In WACV,
+pages 5787–5797, 2026.
+[16] Jeremy Freeman and Eero P. Simoncelli. Metamers of the
+ventral stream. Nat. Neurosci., 14(9):1195–1201, 2011.
+[17] Benjamin Graham, Martin Engelcke, and Laurens van der
+Maaten. 3D semantic segmentation with submanifold sparse
+convolutional networks. In CVPR, pages 9224–9232, 2018.
+[18] Shuting He, Henghui Ding, Xudong Jiang, and Bihan Wen.
+SegPoint:
+Segment any point cloud via large language
+model. In ECCV, pages 349–367, 2024.
+[19] Yining Hong, Haoyu Zhen, Peihao Chen, Shuhong Zheng,
+Yilun Du, Zhenfang Chen, and Chuang Gan. 3D-LLM: In-
+jecting the 3D world into large language models. In NeurIPS,
+pages 20482–20494, 2023.
+[20] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-
+Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+LoRA: Low-rank adaptation of large language models. In
+ICLR, 2022.
+[21] Haifeng Huang, Yilun Chen, Zehan Wang, Rongjie Huang,
+Runsen Xu, Tai Wang, Luping Liu, Xize Cheng, Yang Zhao,
+Jiangmiao Pang, et al. Chat-Scene: Bridging 3D scene and
+large language models with object identifiers. In NeurIPS,
+2024.
+[22] Jiangyong Huang, Silong Yong, Xiaojian Ma, Xiongkun
+Linghu, Puhao Li, Yan Wang, Qing Li, Song-Chun Zhu,
+Baoxiong Jia, and Siyuan Huang. An embodied generalist
+agent in 3D world. In ICML, 2024.
+[23] Pin-Hao Huang, Han-Hung Lee, Hwann-Tzong Chen, and
+Tyng-Luh Liu. Text-guided graph neural networks for refer-
+ring 3D instance segmentation. In AAAI, pages 1610–1618,
+2021.
+[24] Xiaohu Huang, Jingjing Wu, Qunyi Xie, and Kai Han.
+3DRS: MLLMs need 3D-aware representation supervision
+for scene understanding. In NeurIPS, 2025.
+[25] Chen-Yu Lee, Saining Xie, Patrick Gallagher, Zhengyou
+Zhang, and Zhuowen Tu. Deeply-supervised nets. In AIS-
+TATS, pages 562–570, 2015.
+[26] Junnan Li, Dongxu Li, Silvio Savarese, and Steven Hoi.
+BLIP-2:
+Bootstrapping language-image pre-training with
+frozen image encoders and large language models. In ICML,
+pages 19730–19742, 2023.
+9
+
+
+[27] Haotian Liu, Chunyuan Li, Yuheng Li, and Yong Jae Lee.
+Improved baselines with visual instruction tuning. In CVPR,
+2024.
+[28] Francesco Locatello,
+Dirk Weissenborn,
+Thomas Un-
+terthiner, Aravindh Mahendran, Georg Heigold, Jakob
+Uszkoreit, Alexey Dosovitskiy, and Thomas Kipf. Object-
+centric learning with slot attention. In NeurIPS, 2020.
+[29] Xiaojian Ma, Silong Yong, Zilong Zheng, Qing Li, Yitao
+Liang, Song-Chun Zhu, and Siyuan Huang. SQA3D: Situ-
+ated question answering in 3D scenes. In ICLR, 2023.
+[30] Guofeng Mei, Wei Lin, Luigi Riz, Yujiao Wu, Fabio Poiesi,
+and Yiming Wang. PerLA: Perceptive 3D language assistant.
+In CVPR, pages 14369–14379, 2025.
+[31] Guofeng Mei, Wei Lin, Luigi Riz, Yujiao Wu, Yiming Wang,
+and Fabio Poiesi. Efficient encoder-free Fourier-based 3D
+large multimodal model. In CVPR, 2026.
+[32] Zhangyang Qi, Zhixiong Zhang, Ye Fang, Jiaqi Wang, and
+Hengshuang Zhao. GPT4Scene: Understand 3D scenes from
+videos with vision-language models. In ICLR, 2026.
+[33] Zhipeng Qian, Yiwei Ma, Jiayi Ji, and Xiaoshuai Sun. X-
+RefSeg3D: Enhancing referring 3D instance segmentation
+via structured cross-modal graph neural networks. In AAAI,
+pages 4551–4559, 2024.
+[34] Qwen Team. Qwen3.5: Towards native multimodal agents.
+https://qwen.ai/blog?id=qwen3.5, 2026.
+[35] Colin Raffel, Noam Shazeer, Adam Roberts, Katherine Lee,
+Sharan Narang, Michael Matena, Yanqi Zhou, Wei Li, and
+Peter J. Liu. Exploring the limits of transfer learning with
+a unified text-to-text transformer. J. Mach. Learn. Res., 21
+(140):1–67, 2020.
+[36] Ruth Rosenholtz. Capabilities and limitations of peripheral
+vision. Annu. Rev. Vis. Sci., 2:437–457, 2016.
+[37] Jona Ruthardt, Manu Gaur, Deva Ramanan, Makarand
+Tapaswi, and Yuki M. Asano. Steerable visual representa-
+tions. In ECCV, pages 357–374, 2026.
+[38] Tanner Schmidt and Richard Newcombe. Segment this thing:
+Foveated tokenization for efficient point-prompted segmen-
+tation. In CVPR, 2025.
+[39] Jonas Schult, Francis Engelmann, Alexander Hermans, Or
+Litany, Siyu Tang, and Bastian Leibe. Mask3D: Mask trans-
+former for 3D semantic instance segmentation.
+In ICRA,
+2023.
+[40] Yuzhang Shang, Mu Cai, Bingxin Xu, Yong Jae Lee,
+and Yan Yan.
+LLaVA-PruMerge: Adaptive token reduc-
+tion for efficient large multimodal models. arXiv preprint
+arXiv:2403.15388, 2024.
+[41] Hans Strasburger, Ingo Rentschler, and Martin Jüttner. Pe-
+ripheral vision and pattern recognition: A review. J. Vis., 11
+(5):13, 2011.
+[42] Jianlin Su, Yu Lu, Shengfeng Pan, Ahmed Murtadha, Bo
+Wen, and Yunfeng Liu.
+RoFormer:
+Enhanced trans-
+former with rotary position embedding.
+arXiv preprint
+arXiv:2104.09864, 2021.
+[43] Yutao Tang, Cheng Zhao, Gaurav Mittal, Rohith Kukkala,
+Rama Chellappa, Cheng Peng, and Mei Chen. Scenes as to-
+kens: Multi-scale normal distributions transform tokenizer
+for general 3D vision-language understanding.
+In CVPR,
+pages 38584–38594, 2026.
+[44] Raghuveer Thirukovalluru, Xiaochuang Han, Bhuwan Dhin-
+gra, Emily Dinan, and Maha Elbayad. Text-guided semantic
+image encoder. arXiv preprint arXiv:2511.20770, 2025.
+[45] Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert,
+Amjad Almahairi, Yasmine Babaei, Nikolay Bashlykov,
+Soumya Batra, Prajjwal Bhargava, Shruti Bhosale, et al.
+Llama 2: Open foundation and fine-tuned chat models. arXiv
+preprint arXiv:2307.09288, 2023.
+[46] Haochen Wang, Yucheng Zhao, Tiancai Wang, Haoqiang
+Fan, Xiangyu Zhang, and Zhaoxiang Zhang. Ross3D: Re-
+constructive visual instruction tuning with 3D-awareness. In
+ICCV, 2025.
+[47] Changli Wu, Yiwei Ma, Qi Chen, Haowei Wang, Gen Luo,
+Jiayi Ji, and Xiaoshuai Sun. 3D-STMN: Dependency-driven
+superpoint-text matching network for end-to-end 3D refer-
+ring expression segmentation. In AAAI, pages 5940–5948,
+2024.
+[48] Xiaoyang Wu, Li Jiang, Peng-Shuai Wang, Zhijian Liu, Xi-
+hui Liu, Yu Qiao, Wanli Ouyang, Tong He, and Hengshuang
+Zhao. Point transformer V3: Simpler, faster, stronger. In
+CVPR, 2024.
+[49] Rui Xiao, Sanghwan Kim, Mariana-Iuliana Georgescu,
+Zeynep Akata, and Stephan Alaniz. FLAIR: VLM with fine-
+grained language-informed image representations. In CVPR,
+pages 24884–24894, 2025.
+[50] An Yang, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo
+Zheng, Bowen Yu, Chengyuan Li, Dayiheng Liu, Fei Huang,
+Haoran Wei, Huan Lin, Jian Yang, Jianhong Tu, Jianwei
+Zhang, Jianxin Yang, Jiaxi Yang, Jingren Zhou, Junyang Lin,
+Kai Dang, Keming Lu, Keqin Bao, Kexin Yang, Le Yu, Mei
+Li, Mingfeng Xue, Pei Zhang, Qin Zhu, Rui Men, Runji Lin,
+Tianhao Li, Tingyu Xia, Xingzhang Ren, Xuancheng Ren,
+Yang Fan, Yang Su, Yichang Zhang, Yu Wan, Yuqiong Liu,
+Zeyu Cui, Zhenru Zhang, and Zihan Qiu. Qwen2.5 technical
+report. arXiv preprint arXiv:2412.15115, 2024.
+[51] Senqiao Yang, Yukang Chen, Zhuotao Tian, Chengyao
+Wang, Jingyao Li, Bei Yu, and Jiaya Jia. VisionZip: Longer
+is better but not necessary in vision language models.
+In
+CVPR, 2025.
+[52] Alfred L. Yarbus. Eye Movements and Vision. Plenum Press,
+New York, 1967.
+[53] Hanxun Yu, Wentong Li, Song Wang, Junbo Chen, and
+Jianke Zhu.
+Inst3D-LMM: Instance-aware 3D scene un-
+derstanding with multi-modal instruction tuning. In CVPR,
+2025.
+[54] Kai
+Zhang,
+Xingyu
+Chen,
+and
+Xiaofeng
+Zhang.
+AdaToken-3D: Dynamic spatial gating for efficient 3D
+large
+multimodal-models
+reasoning.
+arXiv
+preprint
+arXiv:2505.12782, 2025.
+[55] Susan Zhang, Stephen Roller, Naman Goyal, Mikel Artetxe,
+Moya Chen, Shuohui Chen, Christopher Dewan, Mona Diab,
+Xian Li, Xi Victoria Lin, et al. OPT: Open pre-trained trans-
+former language models. arXiv preprint arXiv:2205.01068,
+2022.
+[56] Yiming Zhang, ZeMing Gong, and Angel X. Chang.
+Multi3DRefer: Grounding text description to multiple 3D
+objects. In ICCV, pages 15225–15236, 2023.
+10
+
+
+[57] Yuan Zhang, Chun-Kai Fan, Junpeng Ma, Wenzhao Zheng,
+Tao Huang, Kuan Cheng, Denis Gudovskiy, Tomoyuki
+Okuno, Yohei Nakata, Kurt Keutzer, and Shanghang Zhang.
+SparseVLM: Visual token sparsification for efficient vision-
+language model inference. In ICML, 2025.
+[58] Duo Zheng, Shijia Huang, and Liwei Wang. Video-3D LLM:
+Learning position-aware video representation for 3D scene
+understanding. In CVPR, pages 8995–9006, 2025.
+[59] Hongyan Zhi, Peihao Chen, Junyan Li, Shuailei Ma, Xinyu
+Sun, Tianhang Xiang, Yinjie Lei, Mingkui Tan, and Chuang
+Gan. LSceneLLM: Enhancing large 3D scene understanding
+using adaptive visual preferences. In CVPR, 2025.
+[60] Chenming Zhu, Tai Wang, Wenwei Zhang, Jiangmiao Pang,
+and Xihui Liu. LLaVA-3D: A simple yet effective pathway
+to empowering LMMs with 3D capabilities. In ICCV, pages
+4295–4305, 2025.
+11
+
+
+Fovea3D
+: Where to spend scene tokens in 3D large multimodal models
+Supplementary Material
+Contents
+A. Additional method details
+12
+A.1. Hierarchical steering . . . . . . . . . . . . .
+12
+A.2. Token construction . . . . . . . . . . . . . .
+13
+A.3. Grounding targets and supervision . . . . . .
+14
+B. Implementation and evaluation protocol
+14
+B.1. Architecture and language backbones . . . .
+14
+B.2. Training mixture and optimization . . . . . .
+15
+B.3. Task inputs, decoding, and scoring . . . . . .
+16
+B.4. Paired statistical comparisons
+. . . . . . . .
+16
+C. Additional quantitative results
+16
+C.1. Complete benchmark metrics
+. . . . . . . .
+16
+C.2. Additional ablations
+. . . . . . . . . . . . .
+17
+C.3. Results at small token budgets . . . . . . . .
+18
+C.4. Tiled scenes . . . . . . . . . . . . . . . . . .
+19
+C.5. Sensitivity to Multi3DRefer scoring . . . . .
+19
+C.6. Parameters and computational cost
+. . . . .
+19
+D. Qualitative analysis
+20
+D.1. Models and visualization protocol . . . . . .
+20
+D.2. Instruction-dependent allocation . . . . . . .
+20
+D.3. Comparison with 3D-LLaVA . . . . . . . . .
+21
+D.4. Effects of the grounding objectives
+. . . . .
+21
+D.5. Allocation and mask diagnostics . . . . . . .
+22
+E. Discussion
+23
+Following the notation of the main paper, we provide ad-
+ditional method details, training and evaluation protocols,
+and quantitative results. We then examine relevance, token
+allocation, attention, and predicted masks, and close with a
+discussion of limitations.
+A. Additional method details
+Table S1 summarizes the notation used in the main paper.
+A.1. Hierarchical steering
+Superpoints and frozen modules.
+Superpoints are
+obtained from the graph-based mesh over-segmentation
+released with ScanNet [12], as preprocessed by 3D-
+LLaVA [14]. Because they are fixed per scan, every instruc-
+tion operates on the same S superpoints. The OST feature
+hs (see 3D-LLaVA [14]) denotes the final-layer state of su-
+perpoint s, and its objectness score os is the maximum class
+probability excluding the no-object class (the score used by
+3D-LLaVA to rank superpoints). The OST input of a su-
+perpoint averages, over its points, their U-Net features plus
+a two-layer MLP encoding of their coordinates, so hs al-
+ready encodes position and the scene tokens need no posi-
+tional encoding. For segmentation, the segmentation-query
+layer projects the hidden state of the [SEG] token. The
+frozen mask decoder then uses this projected representa-
+tion to query all S superpoint features (forming the super-
+point memory) and predicts one mask logit per superpoint.
+Finally, each point inherits the mask prediction of its as-
+signed superpoint. The frozen normalization statistics are
+the running means and variances of the 3D encoder’s batch-
+normalization layers. Training also uses them instead of
+statistics of the current batch.
+Correspondence across spatial scales. Each point belongs
+to one voxel at each decoder stage and to one superpoint.
+Each voxel inherits the steering state of its parent voxel,
+the voxel of the next coarser stage that contains it. States
+at the coarsest stage, or at a voxel without a corresponding
+parent, are initialized to zero. At the finest stage, point-
+count-weighted pooling turns voxel features and inherited
+states into superpoint queries.
+A voxel’s weight within
+a superpoint is proportional to the number of that super-
+point’s points assigned to the voxel. This correspondence
+lets coarse steering information reach the superpoint queries
+that yield the final relevance.
+Spatial encoding. Both voxel and finest-stage superpoint
+queries employ the spatial attention of the steering stream.
+Given head width dh, the 3D rotary embedding allocates
+the dh/2 pairs of feature dimensions across the three coor-
+dinate axes, where pair m uses axis κ(m) = m mod 3 and
+is rotated by the angle
+θm(c) = cκ(m) b−⌊m/3⌋/Pκ(m),
+(S1)
+where c is the location in meters in the scene-centered
+frame, b = 104, and Pκ is the number of pairs assigned
+to axis κ. This frame places the midpoint of the scene’s x
+and y ranges at the origin and its lowest point at z = 0, so z
+approximates the height above the floor. With dh = 32, the
+three axes receive 6, 5, and 5 pairs, respectively.
+Attention and state update. Each head h maps the query
+input uq with Wh
+Q and every context token Jj with Wh
+K
+and Wh
+V to width dh. The 3D rotary embedding R(·) [42]
+rotates the query at cq and each visual-prompt key at its cen-
+troid, Rj = R(pj). Since R(cq)⊤R(pj) = R(pj −cq),
+the compatibility eh
+qj of a visual-prompt key depends on po-
+sition through the offset pj−cq, in addition to the query and
+key features. Text keys remain unrotated, Rj = I, so the
+12
+
+
+Table S1. Notation and names of the main paper, grouped by the section that introduces them.
+Symbol
+Meaning
+Inputs and scene tokens
+N
+number of points in the scene
+S, s
+number of superpoints, superpoint index
+K
+scene tokens passed to the LLM (budget, 128 by de-
+fault)
+cs, ns
+centroid and point count of superpoint s
+hs
+OST feature of superpoint s
+os
+objectness of superpoint s
+T, V
+instruction and optional visual prompt
+[SEG]
+token whose hidden state queries the mask decoder
+Instruction-conditioned steering
+l, D
+decoder stage, coarse to fine, and number of stages (4)
+q, cq
+query (voxel, or superpoint at the finest stage) and its
+location
+f (l)
+q , z(l)
+q
+frozen feature and inherited steering state of query q
+uq, dz
+query input ϕf(LN(fq)) + zq, steering width
+ϕf, LN
+projection to width dz, layer normalization
+T(l), L
+instruction tokens of stage l and their number
+V(l), M, pj
+visual-prompt tokens, their number, centroid of prompt
+j
+J(l)
+context [V(l); T(l)], indexed by j
+Ha, h, dh
+steering heads, head index, head width
+eh
+qj
+compatibility of query q with context token j in head h
+Wh
+Q, Wh
+K
+query and key projections of head h
+Wh
+V , WO
+value projection of head h, output projection
+R(·), Rj
+3D rotary embedding, key rotation (R(pj) for visual
+keys, identity I for text keys)
+∆zq, ˆzq, ˆuq
+state update, updated state, updated query input
+gl = tanh(γl) stage gate of the residual update
+ˆeh
+sj
+finest-stage compatibility recomputed from ˆus
+πs, β, ϵ
+objectness prior ∝max(os, ϵ)β, its strength, floor
+η
+temperature of the posterior Bh
+sj
+Bh
+sj
+posterior over superpoints for context token j in head h
+λv
+total weight of the visual-prompt tokens in ψs
+ψs, ψ
+superpoint relevance, summing to one over superpoints
+Symbol
+Meaning
+Fovea token allocation
+ws, λt
+allocation weight ∝π1−λt
+s
+(ψs + ϵ)λt, warm-up ex-
+ponent (0 to 1)
+ρ
+coverage share of the allocation mass (0.5)
+µs
+allocation mass of superpoint s
+Ck
+group of superpoints forming scene token k
+Γks, Γ
+pooling weight of superpoint s in token k
+˜hk
+pooled feature of token k
+I[·]
+indicator function
+Grounding allocation and token use
+a, Ta
+annotated object, its support (superpoints mostly on it)
+T , A
+union of the supports, objects with support
+τk, τ
+target share of token k
+νs, ν
+relevance target, equal mass per object
+ψ(l)
+relevance of stage l < D, mapped to superpoints
+Lgrd
+relevance grounding
+Y, t
+positions predicting response tokens, position index
+αh
+t,k, H
+LLM attention from t to scene token k in head h, LLM
+heads
+rk, r
+LLM attention over scene tokens, normalized
+Lattn
+attention grounding
+Ltext, Lmask
+response cross-entropy, inherited mask loss
+δm, δo
+per-sample flags for mask and object grounding
+λg, λa
+weights of the grounding losses (1, 0.05)
+Experiments
+w/o allocation
+Fovea3D with objectness top-K, as in 3D-LLaVA, and
+Lattn
+top-K
+the K superpoints with the highest os (objectness) or
+ψs (relevance), one token each
+Nobj
+annotated objects of a scene without walls, floors, ceil-
+ings
+C, B-4, M, R
+CIDEr, BLEU-4, METEOR, ROUGE-L
+EM, EM-R
+exact match, refined exact match
+NDTok3D
+NDTokenizer3D [43]
+†
+3D-LLaVA reproduced by us without retraining
+compatibility with the instruction retains the query’s posi-
+tion in the scene-centered frame. Suppressing stage indices,
+the attention output and residual updates are
+∆zq = WO ConcatHa
+h=1
+hX
+j
+softmaxj(eh
+qj) Wh
+V Jj
+i
+,
+ˆzq = zq + gl∆zq,
+ˆuq = ϕf(LN(fq)) + ˆzq.
+The gate is gl = tanh(γl). We initialize WO = 0 and
+γl = ln 2, yielding a zero state update at initialization while
+allowing the output projection to learn. Updated states pass
+to finer stages, and updated finest-stage queries supply the
+superpoint relevance ψs. A coarser stage computes ψ(l)
+from its updated voxel queries with its own projections and
+the same η and λv.
+A.2. Token construction
+Whole-superpoint Hilbert merging. Algorithm S1 gives
+the full procedure. Merging works on the Hilbert order,
+which sorts superpoints by the Hilbert codes [31, 48] of
+their centroids. Points are quantized to the 2 cm voxel grid
+of the 3D encoder, whose origin is the minimum corner of
+the scene. A superpoint’s centroid is the mean grid coordi-
+nate of its points, rounded to the nearest cell, and its code is
+the position of this cell along a 3D Hilbert curve [31, 48]
+over 216 cells per axis, which passes through every cell
+once and moves only between adjacent cells. Superpoints
+with equal codes keep their index order. Neighbors in the
+Hilbert order are therefore mostly close in space, and merg-
+ing joins only groups adjacent in this order.
+A priority
+queue holds the adjacent pairs, ranked by combined allo-
+cation mass. Each merge joins the pair with the smallest
+combined mass and adds the pairs that the new group forms
+with its two neighbors. With lazy deletion, a pair is skipped
+when it reaches the front of the queue if one of its groups
+has already been merged. For S ≥K, sorting and the S−K
+merges take O(S log S) time. Since the masses sum to one,
+13
+
+
+Algorithm S1 Whole-superpoint Hilbert merging
+Require: superpoints s = 1..S with features hs, masses µs, centroids
+cs, and budget K
+1: sort superpoints by the Hilbert codes of their centroids cs, then initial-
+ize one group of mass ¯µs = µs per superpoint
+2: if S ≤K then return one token per superpoint, zeros for the remain-
+ing K −S slots
+3: end if
+4: add every adjacent pair (i, i+1) to a priority queue, ranked by ¯µi +
+¯µi+1
+5: while more than K groups remain do
+6:
+take the pair with the smallest combined mass, skipping pairs with
+an already merged group
+7:
+merge them, ¯µ ←¯µi + ¯µi+1, and add the new adjacent pairs
+8: end while
+9: return ˜hk = P
+s∈Ck µshs/ P
+s∈Ck µs for each group Ck
+the mean group mass is 1/K. Merging never splits a su-
+perpoint, so a superpoint whose mass exceeds 1/K yields a
+group heavier than this mean, and group masses are there-
+fore only roughly equal.
+Spatial locality of groups. We measure group connectiv-
+ity of Fovea3D on the first 476 descriptions of the Scan-
+Refer validation split, connecting superpoints whose points
+lie in the same or neighboring 5 cm voxels. On average,
+the largest connected part of a multi-superpoint group holds
+79% of its points (median 84%), compared with 37% when
+the same group sizes are filled in a random superpoint order.
+The Hilbert order promotes locality without requiring each
+group to be spatially connected.
+Pooling and gradients. The partition is treated as constant
+(stop-gradient), while mass-weighted pooling remains dif-
+ferentiable with respect to the features and masses within
+each group. Assigning each point of superpoint s the fea-
+ture hs and mass µs/ns makes point-level pooling equiva-
+lent to the mass-weighted mean over superpoints. A single-
+ton group, which holds one superpoint, has pooling weight
+1 whatever its mass, so task losses reach the steering stream
+only through larger groups. The pooling weights Γ map
+annotations to scene tokens for attention grounding.
+Scenes smaller than the token budget. When S < K,
+each superpoint forms a single token, and the remaining
+pooled feature slots are zero-padded. The two-layer projec-
+tor maps these zero inputs to the same learned vector, and
+LLM attention does not mask these slots. Across the 1,613
+ScanNet scans, only two fall below the default budget of
+K = 128, containing 90 and 114 superpoints, respectively.
+A.3. Grounding targets and supervision
+An object’s support contains superpoints with a majority of
+points assigned to its instance label. We discard objects with
+empty support, which are rare: all 2,068 objects referred
+to in the ScanRefer validation split have at least one sup-
+porting superpoint. Only referred or answer objects have
+relevance targets. Anchors, the other objects a description
+names to locate its target (the bookshelf in “the desk next
+to the bookshelf”), and distractors, other objects of the tar-
+get’s class, have none. Relevance grounding gives each sup-
+ported object equal mass, whereas attention grounding uses
+the union T of their supports, weighted by the current pool-
+ing weights. The targets pass no gradient to these weights.
+Whole-superpoint Hilbert merging retains every sup-
+ported superpoint in a token. Consequently, the attention
+target τ is nonzero whenever T is nonempty. If no an-
+notated object has support, both grounding losses skip the
+sample while its applicable response and mask losses re-
+main active. SQA3D supplies response supervision alone,
+whereas ScanQA grounding uses the annotated answer ob-
+jects of each question.
+LLM attention rows.
+Because FlashAttention does not
+materialize attention weights, we recompute the causal soft-
+max rows of the middle LLM layer in FP32 at positions
+t ∈Y that predict response tokens. We use the layer’s
+queries and keys after applying rotary embeddings. Aver-
+aging the scene-token entries over heads and response posi-
+tions, then renormalizing across the K scene tokens, yields
+r for Lattn.
+Gradients flow through these rows into the
+layer’s query and key projections and, via the scene tokens’
+hidden states, into earlier LLM layers, the projector, and the
+within-group pooling weights. The target τ and the discrete
+partition remain detached.
+B. Implementation and evaluation protocol
+This section specifies the architecture, training recipe, and
+evaluation protocols used in the main comparisons.
+B.1. Architecture and language backbones
+Vicuna configuration. The steering stream reads the frozen
+sparse U-Net decoder after the first residual block at each of
+its four stages. Queries are voxels at the coarser stages and
+pooled superpoints at the finest stage. The LLM projec-
+tor, a two-layer GELU MLP as in 3D-LLaVA, starts from
+the image projector of LLaVA-1.5. All Vicuna models we
+train, including Fovea3D w/o allocation, start from LLaVA-
+1.5 and the pretrained 3D modules of 3D-LLaVA, never
+from its finetuned weights. LoRA adapters and the steering
+stream start from scratch. A frozen T5-small encoder [35]
+processes only the instruction, truncated to 128 tokens. The
+instruction includes the task template, such as “Answer the
+question using a single word or phrase.” for SQA3D. Each
+stage uses a two-layer text connector. The visual prompt
+uses a linear connector.
+For a visual prompt given as a
+point, the U-Net features of the three nearest voxels are in-
+terpolated by inverse distance. For a region, features are
+averaged over its points. Attention and relevance computa-
+tions use FP32, and stage attention is evaluated in chunks of
+2,048 queries. Table S2 lists all dimensions and settings.
+14
+
+
+Table S2.
+Implementation settings with Vicuna1.5-7B. We use
+zero-based layer indices throughout. LR: learning rate. ZeRO-
+1: DeepSpeed optimizer-state sharding (stage 1).
+Setting
+Value
+Steering stream
+Decoder stages read
+4 (16, 8, 4, 2 cm voxels)
+Query units
+voxels (coarser), superpoints (finest)
+State width dz, heads Ha
+128, 4
+Text encoder
+T5-small, frozen, ≤128 tokens
+3D rotary embedding base
+104
+Gate / output init.
+γl = ln 2 / WO = 0
+Posterior η, λv, β, ϵ
+1, 0.5, 1, 10−6
+Fovea token allocation
+Coverage ρ
+0.5
+Scene tokens K
+128
+Hilbert codes
+2 cm voxel grid, 16 bits per axis
+Allocation warm-up (λt: 0 to 1)
+first 33% of steps
+Grounding
+Relevance grounding λg
+1
+Attention grounding λa, layer
+0.05, 16 of 32
+Optimization
+LoRA rank / α
+32 / 64
+Optimizer / weight decay
+AdamW / 0
+LR: LoRA and projectors
+2×10−4
+LR: steering / gates
+10−3 / 10−2
+LR schedule
+cosine, 3% warm-up
+Batch
+128 (2 per GPU, 8 GPUs, 8 accum.)
+Steps
+2,352 (one epoch)
+Precision / sharding
+bf16 / ZeRO-1
+Gradient clipping
+1.0
+Qwen configuration. The matched comparison with 3D-
+LLaVA uses its language backbone, Vicuna1.5-7B. The
+Qwen3.5-9B variant tests the method with a second back-
+bone. It uses only the language decoder of Qwen3.5-9B
+while retaining the pretrained 3D modules.
+Its 1024-to-
+4096 LLM projector is randomly initialized and trained
+jointly, without a separate alignment stage.
+Only every
+fourth decoder layer of Qwen3.5 uses softmax attention.
+The others are linear-attention layers, which do not expose
+the softmax attention rows used by our loss.
+Attention
+grounding therefore uses layer 15 (zero-based) of its 32 lay-
+ers, a softmax-attention layer near the decoder’s middle. All
+other settings match those of Vicuna.
+B.2. Training mixture and optimization
+Joint training. All models we train use the joint instruc-
+tion mixture in Tab. S3 and a shared optimization sched-
+ule based on 3D-LLaVA [14]. We train for one epoch on
+301,068 examples (with ScanRefer examples repeated three
+times in the mixture) using a batch size of 128 and rank-
+32 LoRA [20] adapters on every linear layer of the LLM,
+requiring approximately six hours on eight H20 GPUs.
+Throughout training, the pretrained 3D encoder (sparse U-
+Net and OST), mask decoder, and T5-small encoder remain
+Table S3. Training mixture for one epoch.
+Task
+Source
+Samples
+Scan2Cap
+36,665
+Dense captioning
+Nr3D
+28,716
+ScanQA
+26,515
+Question answering
+SQA3D (situated)
+26,623
+ScanRefer (×3)
+109,995
+Referring segmentation
+Multi3DRefer
+43,838
+Nr3D
+28,716
+Total
+301,068
+frozen. Input preprocessing follows the 3D-LLaVA pipeline
+with a 2 cm voxel size. For data augmentation, all tasks drop
+20% of points in half of the samples and apply a rotation
+about the vertical axis (±180◦for segmentation, ±5◦other-
+wise), scaling by 0.8–1.2, and a translation with 0.1 m stan-
+dard deviation per axis. Segmentation and captioning addi-
+tionally flip each horizontal axis with probability 0.5, and
+segmentation further applies elastic point distortion. The
+scene-centered frame is set after augmentation.
+Allocation warm-up. The exponent λt of the allocation
+weights ws rises linearly from 0 to 1 over the first third of
+training and stays 1 afterwards, including at inference, so
+the objectness prior then enters the allocation only once,
+through the relevance ψs.
+Task and grounding objectives. The response and ground-
+ing losses follow the main paper, with λg = 1 and λa =
+0.05. The mask flag δm is set for referring segmentation,
+and the object grounding flag δo for samples with anno-
+tated objects, i.e., referring segmentation, dense caption-
+ing, and ScanQA. The inherited mask loss Lmask retains
+3D-LLaVA’s binary cross-entropy and Dice terms, each
+weighted 0.1, on both final and intermediate predictions.
+As in 3D-LLaVA’s code, its mask-score term is inactive.
+All models we train use two samples per GPU and the same
+gradient-accumulation setting, since the inherited Dice loss
+depends on the number of masks on each GPU. This keeps
+the loss comparable across these models.
+Trained variants. Fovea3D w/o allocation has no steer-
+ing stream and hence no relevance grounding.
+It keeps
+the K superpoints with the highest os, one token each, or-
+dered by objectness as in 3D-LLaVA. Its attention target
+is τk = 1 for a kept target superpoint and 0 otherwise,
+and samples whose target superpoints are all dropped skip
+Lattn. Ordering these tokens by their Hilbert codes instead,
+as in Fovea3D, changes its ScanRefer mIoU by at most 0.2
+points at K = 128 and K = 16 on 1,000 descriptions.
+For Fig. 4(b), Fovea3D w/o allocation is also trained with-
+out Lattn. Fovea3D w/o Lgrd and w/o Lattn set λg = 0
+or λa = 0 and keep all other settings. Without Lgrd, the
+steering stream receives gradients only through the pooling
+weights in Γ.
+15
+
+
+B.3. Task inputs, decoding, and scoring
+Inputs and evaluation splits.
+Question answering and
+referring segmentation receive the scene and instruction.
+Dense captioning additionally receives a Mask3D [39] pro-
+posal as a visual prompt. Its region consists of the super-
+points with more than 45% of their points inside the pro-
+posal. The steering stream pools U-Net features over this
+region, and the LLM receives the visual-prompt token in-
+herited from 3D-LLaVA, pooled from the OST features of
+the same superpoints, in place of a placeholder in the in-
+struction, after the scene tokens.
+In training, the region
+comes from the annotated object mask instead. We eval-
+uate SQA3D on its test split and the other five benchmarks
+on their respective validation splits.
+Decoding.
+Question answering and captioning use five-
+beam search with at most 64 generated tokens. Referring
+segmentation uses greedy decoding to produce the mask
+query. Captioning and Multi3DRefer also block repeated
+trigrams. All evaluated models share these settings.
+Question answering and segmentation. ScanQA predic-
+tions are compared with all reference answers using ex-
+act match (EM), refined exact match (EM-R), and caption
+metrics. SQA3D reports EM and EM-R. As in LEO [22],
+predictions and references are first normalized (lowercas-
+ing, removing punctuation and articles, spelling out num-
+bers, and fixing common typos). EM counts a prediction
+as correct when it equals a reference answer. EM-R also
+accepts a prediction that contains a reference answer or is
+contained in one, ignoring spaces. For referring segmenta-
+tion, we report mean mask intersection over union (mIoU)
+and Acc@0.25/0.5, the percentage of descriptions whose
+mask IoU reaches each threshold.
+Dense captioning. We report CIDEr (C), BLEU-4 (B-4),
+METEOR (M), and ROUGE-L (R). Each annotated object
+receives its highest-overlap Mask3D proposal as a visual
+prompt. Its generated caption is retained only if the pro-
+posal’s box IoU reaches the evaluation threshold. Other-
+wise, or when no proposal is available, the prediction is
+empty. Main results use a box IoU threshold of 0.5, and
+Scan2Cap is also reported at 0.25.
+As in 3D-LLaVA’s
+scorer, captions and references are wrapped in start and end
+tokens (sos, eos). Nr3D uses LL3DA’s processed refer-
+ences [8] with 3D-LLaVA’s prompt, and references are trun-
+cated to their first 30 tokens.
+Compared methods. In the main tables, NDTok3D ab-
+breviates NDTokenizer3D [43].
+Task-finetuned rows re-
+port models finetuned for individual tasks, whereas jointly
+trained rows, including ours, use one model for all bench-
+marks. In the main comparison tables, scores of other meth-
+ods are taken from their papers except for the reproduced
+3D-LLaVA results marked †.
+Reproduced 3D-LLaVA. 3D-LLaVA reports no Nr3D cap-
+tioning and no results at token budgets other than its own
+Table S4.
+Training budget with Vicuna1.5-7B. A variant of
+Fovea3D, trained and evaluated with either 100 tokens (T100) or
+128 tokens (T128). ∆: T100 minus T128, with its paired 95%
+confidence interval (CI).
+Benchmark
+Metric
+∆(T100 −T128)
+95% CI
+ScanQA
+CIDEr
++0.93
+[−1.10, +2.97]
+EM
++0.26
+[−0.48, +0.99]
+SQA3D
+EM
+−0.91
+[−1.98, +0.16]
+ScanRefer
+mIoU
+−0.04
+[−0.48, +0.40]
+Multi3DRefer
+mIoU
++0.19
+[−0.22, +0.59]
+Scan2Cap
+CIDEr
+−0.79
+[−2.54, +0.96]
+Nr3D
+CIDEr
++0.27
+[−2.16, +2.70]
+100, so we reproduce it with our evaluation code. Its re-
+leased training data include Nr3D captions. The main-paper
+3D-LLaVA results marked † come from this reproduction.
+With 100 tokens, the reproduced model reaches 46.9 Scan-
+Refer and 52.0 Multi3DRefer mIoU. The main comparison
+tables use its reported scores wherever they are available.
+Token budgets.
+Budget sweeps vary only the inference
+budget, which for objectness-based models sets how many
+of the most object-like superpoints are kept as tokens. All
+models in Tab. 4, including the Vicuna and Qwen Fovea3D
+w/o allocation, and the models of the tiled scenes are trained
+with K = 128. The reported 3D-LLaVA scores in the main
+comparison tables use its 100 tokens. Evaluating the repro-
+duced 3D-LLaVA with 128 tokens, which adds its next 28
+most object-like superpoints, raises its ScanRefer mIoU by
+0.1 and changes its other scores by +0.2 ScanQA CIDEr,
++0.2 ScanQA EM, +0.1 SQA3D EM, +0.1 Multi3DRefer
+mIoU, 0.0 Scan2Cap CIDEr, and −0.6 Nr3D CIDEr, before
+rounding. More tokens raise no 3D-LLaVA score by more
+than 0.2 points, so the budget difference does not explain
+the comparisons in the main tables. Conversely, training a
+variant of Fovea3D with 100 instead of 128 tokens changes
+no metric significantly (Tab. S4).
+B.4. Paired statistical comparisons
+In each paired comparison, both models share the evalua-
+tion code, hardware, Mask3D proposals, and instructions.
+We compute paired differences on matched examples: EM
+per question, IoU per description, and CIDEr per object
+with fixed references. We report the mean difference and
+a 95% confidence interval (CI) of ±1.96 standard errors. A
+difference is significant if its interval excludes zero. Differ-
+ences are computed before rounding.
+C. Additional quantitative results
+C.1. Complete benchmark metrics
+Tables S5 and S6 give additional metrics for the Vicuna
+Fovea3D model at K = 128: segmentation accuracy at IoU
+0.25 and 0.5, Scan2Cap captioning at box IoU 0.25 and 0.5,
+16
+
+
+Table S5. Segmentation and captioning metrics of Fovea3D with
+Vicuna1.5-7B at K = 128. Captioning thresholds are box IoU.
+Referring segmentation
+mIoU
+Acc@0.25
+Acc@0.5
+ScanRefer
+48.7
+65.4
+50.2
+Multi3DRefer
+52.7
+70.9
+53.6
+Dense captioning
+BLEU-4
+METEOR
+ROUGE-L
+CIDEr
+Scan2Cap@0.25
+40.3
+28.4
+60.6
+84.8
+Scan2Cap@0.5
+37.9
+27.4
+58.1
+79.5
+Nr3D@0.5
+35.4
+29.5
+62.7
+74.1
+Table S6. Question answering metrics of Fovea3D with Vicuna1.5-
+7B at K = 128. B-1: BLEU-1. What to Other: EM for the six
+question types annotated in SQA3D.
+ScanQA
+EM
+EM-R
+B-1
+B-4
+M
+R
+C
+27.2
+43.3
+46.2
+16.2
+19.1
+45.3
+96.5
+SQA3D
+EM
+EM-R
+What
+Is
+How
+Can
+Which
+Other
+54.9
+57.5
+46.6
+67.3
+50.5
+70.4
+49.9
+54.8
+Table S7.
+Fovea3D versus the reproduced 3D-LLaVA. 3D-
+LLaVA†: reproduced by us. Both use 128 tokens for a fair com-
+parison. ∆: Fovea3D minus 3D-LLaVA†, from the shown scores.
+Captioning: CIDEr at box IoU 0.5.
+Vicuna1.5-7B
+Qwen3.5-9B
+Benchmark
+3D-LLaVA† Fovea3D
+∆
+Fovea3D
+∆
+ScanQA
+CIDEr
+95.5
+96.5
++1.0
+99.3
++3.8
+EM
+27.0
+27.2
++0.2
+27.4
++0.4
+SQA3D
+EM
+55.2
+54.9
+−0.3
+56.7
++1.5
+ScanRefer
+mIoU
+47.0
+48.7
++1.7
+49.6
++2.6
+Multi3DRefer mIoU
+52.0
+52.7
++0.7
+53.4
++1.4
+Scan2Cap
+CIDEr
+79.2
+79.5
++0.3
+81.6
++2.4
+Nr3D
+CIDEr
+69.5
+74.1
++4.6
+81.2
++11.7
+Nr3D captioning at box IoU 0.5, and EM accuracy for each
+of the SQA3D question types.
+Table S7 compares Fovea3D with the reproduced 3D-
+LLaVA on all seven metrics with 128 tokens for a fair
+comparison.
+Our reproduced model already exceeds the
+segmentation scores reported by 3D-LLaVA (47.0 vs 43.3
+ScanRefer and 52.0 vs 42.7 Multi3DRefer mIoU), and with
+its own 100 tokens these scores change by at most 0.1.
+Its Multi3DRefer mIoU also depends on how descriptions
+without a target are scored, and it falls to 46.4 when every
+such description receives IoU 0. Against the reproduced
+model, the Vicuna Fovea3D leads on six of the seven met-
+rics and trails by 0.3 SQA3D EM, and the Qwen Fovea3D
+leads on all seven.
+SQA3D provides no object annota-
+tions, so neither grounding objective applies to its ques-
+tions, which train allocation only through the response loss.
+Table S8.
+Design ablations with Vicuna1.5-7B at K = 128.
+ScanR./M3DR.: ScanRefer/Multi3DRefer.
+ScanQA
+SQA3D ScanR. M3DR. Scan2Cap
+Variant
+CIDEr EM
+EM
+mIoU
+CIDEr
+Fovea3D
+96.5
+27.2
+54.9
+48.7
+52.7
+79.5
+(a) Superpoint splitting (retrained)
+Split superpoints
+94.6
+27.1
+55.2
+48.1
+52.3
+77.1
+(b) Allocation at inference (same trained model)
+ρ = 0
+96.2
+26.9
+54.5
+47.2
+51.6
+79.6
+ρ = 0.25
+96.8
+27.0
+54.7
+48.5
+52.6
+79.3
+ρ = 0.75
+95.4
+26.9
+54.7
+48.6
+52.8
+79.9
+ρ = 1
+92.8
+26.4
+54.0
+45.1
+48.5
+80.2
+β = 0 (no prior)
+96.3
+27.1
+54.8
+48.2
+52.6
+79.5
+C.2. Additional ablations
+Table S8 tests superpoint splitting, the coverage share, and
+the objectness prior. We also examine top-K selection, in-
+structions from other scenes, and oracle allocation. All use
+K = 128 unless stated otherwise.
+Whole-superpoint Hilbert merging. We retrain the model
+with superpoint splitting, which builds tokens from points
+rather than whole superpoints. It lists points superpoint by
+superpoint in the same Hilbert order, then divides the se-
+quence into K segments of equal allocation mass.
+The
+K −1 boundaries can fall inside superpoints.
+A point
+crossed by a boundary contributes to both adjacent tokens in
+proportion to its mass on either side. Each token pools point
+features using their mass within the segment, normalized by
+the token mass 1/K. These weights vary continuously with
+the allocation masses, allowing gradients to flow through
+the boundary positions.
+Each point carries the 3D encoder feature that the OST
+averages over its superpoint. To account for partial super-
+points, a zero-initialized linear layer projects the difference
+between each token’s weighted mean of point features and
+the corresponding weighted mean of their superpoint aver-
+ages, computed before the OST, and adds this correction
+to the token.
+For whole superpoints, these means coin-
+cide and the correction vanishes.
+In Tab. S8(a), whole-
+superpoint Hilbert merging leads by 0.6 ScanRefer mIoU,
+0.4 Multi3DRefer mIoU, and 2.4 Scan2Cap CIDEr points.
+Balancing relevance and coverage. Setting ρ = 0 uses
+relevance alone and lowers ScanRefer and Multi3DRefer
+mIoU by 1.5 and 1.1 points. Changing ρ from its training
+value of 0.5 to 0.25 or 0.75 changes segmentation mIoU by
+at most 0.2 points. Setting ρ = 1 uses point counts alone
+and loses 3.6 and 4.2 points, so both extremes reduce the
+accuracy of segmentation.
+Objectness prior.
+The objectness prior contributes 0.5
+ScanRefer mIoU points over relevance without the prior
+(β = 0, removed at inference). The variant without the
+prior also exceeds Fovea3D w/o allocation by 0.6 points,
+17
+
+
+Table S9.
+Top-K selection versus merging with Vicuna1.5-7B.
+Obj./Rel.: objectness/relevance top-K, applied at inference to the
+trained Fovea3D. K: inference tokens. ∆: paired difference, in
+bold when its 95% CI excludes zero, computed before rounding.
+K
+Comparison
+∆
+95% CI
+ScanRefer mIoU (n = 9,508)
+Rel. −Obj.
++1.0
+[+0.6, +1.5]
+Fovea3D −Rel.
++0.6
+[+0.2, +0.9]
+128
+Fovea3D −Obj.
++1.6
+[+1.2, +2.0]
+Rel. −Obj.
++4.1
+[+3.5, +4.7]
+Fovea3D −Rel.
++0.2
+[−0.2, +0.6]
+16
+Fovea3D −Obj.
++4.3
+[+3.7, +4.9]
+Multi3DRefer mIoU (n = 11,120)
+Rel. −Obj.
++0.6
+[+0.2, +1.0]
+Fovea3D −Rel.
++1.3
+[+1.1, +1.6]
+128
+Fovea3D −Obj.
++1.9
+[+1.6, +2.3]
+Rel. −Obj.
++3.8
+[+3.2, +4.4]
+Fovea3D −Rel.
++1.6
+[+1.2, +2.1]
+16
+Fovea3D −Obj.
++5.4
+[+4.8, +6.0]
+ScanQA EM (n = 4,675)
+Rel. −Obj.
++0.2
+[−0.4, +0.9]
+Fovea3D −Rel.
++0.6
+[+0.1, +1.1]
+128
+Fovea3D −Obj.
++0.8
+[+0.2, +1.5]
+Rel. −Obj.
+−0.1
+[−1.0, +0.8]
+Fovea3D −Rel.
++0.6
+[−0.2, +1.3]
+16
+Fovea3D −Obj.
++0.4
+[−0.4, +1.3]
+and Fovea3D exceeds objectness top-K, which ranks super-
+points by the prior alone, by 1.6 points. The prior thus com-
+plements learned relevance and whole-superpoint Hilbert
+merging rather than replacing them.
+Relevance top-K selection. Table 5 tests whether ranking
+superpoints by relevance suffices without merging. Object-
+ness top-K keeps the K superpoints with the highest os, and
+relevance top-K keeps those with the highest ψs. Each kept
+superpoint forms one token with its feature hs, in Hilbert
+order, and the others are dropped. Both variants replace al-
+location and merging at inference, on models trained with
+merging. Relevance top-K thus uses the same predicted
+relevance as Fovea3D, so their difference isolates how to-
+kens are formed from this relevance. Table S9 separates
+the gains of relevance and of merging with paired differ-
+ences. Relevance top-K improves on objectness top-K in
+segmentation, and merging improves on relevance top-K in
+every comparison, significantly on all three benchmarks at
+K = 128 and on Multi3DRefer at K = 16. Relevance thus
+helps select tokens, and merging the rest of the scene into
+coarse tokens adds further gains.
+Instruction from another scene. Each question or descrip-
+tion is paired, in a fixed random order, with the next one
+from a different scene of the same benchmark. The steering
+stream reads this instruction, and the LLM reads the orig-
+inal one. Relative to steering with the original instruction,
+this reduces ScanRefer and Multi3DRefer mIoU by 5.6 and
+Table S10. Small-budget results with Vicuna1.5-7B. w/o alloc.:
+Fovea3D w/o allocation. K: inference tokens. ∆: Fovea3D mi-
+nus w/o alloc., in bold when its paired 95% CI excludes zero, com-
+puted before rounding.
+K
+w/o alloc.
+Fovea3D
+∆
+95% CI
+ScanRefer mIoU (n = 9,508)
+64
+47.2
+48.0
++0.76
+[+0.27, +1.25]
+32
+45.0
+46.6
++1.64
+[+1.10, +2.19]
+16
+39.8
+44.6
++4.86
+[+4.25, +5.48]
+Multi3DRefer mIoU (n = 11,120)
+64
+52.0
+52.2
++0.16
+[−0.28, +0.60]
+32
+50.0
+50.8
++0.86
+[+0.36, +1.35]
+16
+43.4
+48.3
++4.99
+[+4.40, +5.58]
+6.3 points and ScanQA EM by 0.9 points. Its ScanQA and
+SQA3D EM scores are within 0.1 and 0.4 points of ρ = 1,
+which uses point counts alone and ignores the instruction,
+and its segmentation scores fall below it. An instruction
+from another scene gives QA performance close to that of
+ρ = 1 and is more damaging to segmentation.
+Oracle allocation. We replace the predicted ScanQA rel-
+evance with a distribution built from the annotated answer
+objects, leaving the model weights and LLM instruction un-
+changed. This oracle is unavailable at test time. Spreading
+relevance uniformly over the superpoints of the answer ob-
+jects raises EM by 1.7 (paired 95% CI 1.1–2.2) and CIDEr
+by 5.2. Placing the same relevance on another object of
+similar size lowers EM by 1.6 (paired 95% CI 0.9–2.2) and
+CIDEr by 5.0. With the predicted relevance, the scores lie
+between these two settings, and both changes show that the
+model’s answers depend on the allocation of scene detail.
+C.3. Results at small token budgets
+Table S10 extends Tab. 6 to Multi3DRefer and adds paired
+differences and their 95% confidence intervals at K =
+64, 32, 16. Each comparison uses Fovea3D w/o allocation
+at the same inference budget, and all budgets are evaluated
+without retraining. We also compute scene-clustered inter-
+vals to account for correlation among descriptions of the
+same scene. Their standard error is
+q
+G/(G −1) P
+g s2g/n,
+where sg is the sum of paired differences in scene g after
+subtracting the overall mean difference from each descrip-
+tion. Here G is the number of scenes and n the number of
+descriptions. With these intervals, the gains at K = 16 re-
+main significant, with 95% CIs of 3.6–6.2 mIoU points on
+ScanRefer and 3.6–6.4 points on Multi3DRefer. Table S11
+compares the reproduced 3D-LLaVA at K
+= 16 with
+Fovea3D. Fovea3D exceeds the reproduced 3D-LLaVA by
+4.2 ScanRefer and 3.9 Multi3DRefer mIoU, and exceeds it
+by 1.4 Scan2Cap CIDEr and 0.1 Scan2Cap BLEU-4 points.
+For Scan2Cap, Fovea3D selects the tokens from the neigh-
+borhood of its most relevant superpoints, which leads to
+these better results.
+18
+
+
+Table S11. Fovea3D versus the reproduced 3D-LLaVA at K = 16
+with Vicuna1.5-7B. †: reproduced by us. Captioning uses box IoU
+0.5, and ∆is computed before rounding.
+Benchmark
+Metric
+3D-LLaVA†
+Fovea3D
+∆
+ScanRefer
+mIoU
+40.4
+44.6
++4.2
+Multi3DRefer
+mIoU
+44.4
+48.3
++3.9
+Scan2Cap
+CIDEr
+78.4
+79.8
++1.4
+BLEU-4
+37.4
+37.6
++0.1
+Table S12. Tiled scenes with Vicuna1.5-7B. ScanRefer mIoU and
+Scan2Cap CIDEr at box IoU 0.5. †: reproduced by us. Bold marks
+the best score per K.
+ScanRefer mIoU
+Scan2Cap CIDEr
+K
+Method
+4 rooms
+9 rooms
+4 rooms
+9 rooms
+3D-LLaVA†
+39.0
+20.9
+67.8
+56.4
+w/o allocation
+39.3
+21.5
+68.4
+58.0
+128
+Fovea3D
+40.4
+25.5
+69.3
+58.1
+3D-LLaVA†
+27.9
+12.2
+64.6
+55.4
+w/o allocation
+26.8
+11.8
+66.3
+55.7
+16
+Fovea3D
+39.1
+23.4
+66.6
+57.1
+C.4. Tiled scenes
+Table 7 enlarges scenes by tiling ScanNet validation rooms,
+at K = 128 and at K = 16. Each of the 141 ScanRe-
+fer validation rooms serves once as the original room. We
+draw one referred class among the objects described in this
+room and keep up to eight of its descriptions (844 in total, of
+245 objects). We then draw eight other rooms from the re-
+maining validation scans, excluding rescans of the original
+scene and every scan that contains an object of the referred
+class, judged by its label among the 20 ScanNet benchmark
+classes, among the 200 ScanNet200 classes when the re-
+ferred class is the catch-all class otherfurniture, or by its raw
+category name. This exclusion prevents added rooms from
+introducing same-class distractors. The 4-room tiling uses
+the first three of these rooms and the 9-room tiling all eight.
+Each room is axis-aligned and translated so that its mini-
+mum corner lies at the origin, and the rooms are placed on a
+2×2 or 3×3 grid with 0.5 m gaps, the original room in a ran-
+dom cell. Points, colors, and superpoints are concatenated,
+and the frozen 3D encoder processes the tiled scene as one
+scene. The original room keeps its instance annotations and
+its point order, so its ground-truth masks and Mask3D pro-
+posals carry over unchanged. Dense captioning queries the
+2,007 annotated objects of the original rooms that have a
+Mask3D proposal, and the referred-class exclusion applies
+only to the referring descriptions. A 9-room tiling contains
+3.8k–14.6k superpoints and spans 16–29 m. As for single
+rooms, all compared models use the scene-centered frame
+of the whole tiled scene.
+These runs compare Fovea3D, Fovea3D w/o allocation,
+and the reproduced 3D-LLaVA baseline. Nobj denotes the
+number of annotated ScanNet instances in a tiled scene, ex-
+cluding walls, floors, and ceilings. To compute objects per
+token Nobj/K, we use the median of Nobj across all refer-
+ring descriptions (95 objects for 4-room scenes and 218 for
+9-room scenes). Table S12 reports the absolute scores, with
+performance gains computed prior to rounding.
+C.5. Sensitivity to Multi3DRefer scoring
+The 3D-LLaVA evaluation protocol merges all referred-
+object masks and averages IoU per referring description. Of
+the 11,120 evaluation descriptions, 906 (8.1%) contain no
+target object. Under this protocol, such descriptions receive
+an IoU of 1 for an empty prediction and 0 otherwise. Con-
+sequently, protocols that handle no-target cases differently
+yield different absolute mIoU values.
+As a sensitivity check, we assign an IoU of 0 to ev-
+ery no-target description. Under this stricter scoring, the
+Vicuna Fovea3D model achieves 47.3 mIoU, compared to
+52.7 mIoU under the standard 3D-LLaVA protocol used for
+all our Multi3DRefer results.
+Descriptions with and without targets.
+Separating the
+two kinds of descriptions shows where the mIoU differ-
+ences arise. On the 10,214 descriptions with targets, the
+Vicuna Fovea3D reaches 51.4 and 45.9 mIoU at K = 128
+and K = 16, against 50.6 for the reproduced 3D-LLaVA at
+K = 128 and 40.3 for Fovea3D w/o allocation at K = 16.
+Because each of the 906 descriptions without a target scores
+IoU 1 for an empty prediction and 0 otherwise, their mIoU
+equals the share of empty predictions. This share is 67.4%
+for Fovea3D and 68.7% for the reproduced 3D-LLaVA at
+K = 128, and 75.4% and 77.4% for Fovea3D and Fovea3D
+w/o allocation at K = 16. Descriptions with targets thus
+account for the mIoU gains of Fovea3D.
+C.6. Parameters and computational cost
+Parameter counts.
+For the Vicuna variants, trainable
+components comprise the LoRA adapters (80.0 M), resized
+embedding and output layers (262 M), and projection and
+segmentation-query layers (26 M), while the pretrained 3D
+encoder and mask decoder remain frozen. Steering adds
+0.68 M trainable parameters, a 0.2% increase. Including the
+6.7 B LLM backbone, the frozen 3D encoder and mask de-
+coder (23.3 M), and the T5-small encoder (35.3 M), the full
+model totals approximately 6.9 B parameters.
+Measurement protocol. Table S13 reports mean latency
+on one NVIDIA GB10 GPU over the first 200 ScanRefer
+descriptions and ScanQA questions of the validation sets,
+CUDA-synchronized and without scan loading. Scene to-
+kens (ScanRefer) cover the 3D encoder, steering, merging,
+and projection. The total adds decoding as in evaluation.
+The mIoU column repeats Tab. 6.
+Runtime analysis.
+Steering and merging add 21–27 ms
+19
+
+
+Table S13. Runtime with Vicuna1.5-7B. Mean latency per query in
+ms for scene tokens (Tokens) and end to end (Total).
+ScanRefer
+ScanQA
+Model
+K
+Tokens
+Total
+mIoU
+Tokens
+Total
+Fovea3D
+128
+73.6
+415.5
+48.7
+72.3
+826.7
+w/o allocation
+128
+49.9
+392.3
+47.6
+49.9
+819.9
+Fovea3D
+32
+73.1
+400.4
+46.6
+71.5
+665.0
+w/o allocation
+32
+50.7
+379.7
+45.0
+50.1
+642.5
+Fovea3D
+16
+77.6
+399.1
+44.6
+71.3
+651.7
+w/o allocation
+16
+51.1
+382.3
+39.8
+50.1
+631.2
+to scene-token construction across the measured tasks and
+budgets. A profile of 40 descriptions at K = 128 attributes
+about two thirds of this overhead to the steering stream’s at-
+tention, and the rest to merging, the correspondences across
+spatial scales, and the T5-small encoder. Decoding (Total
+minus Tokens) dominates: 322–342 ms for ScanRefer and
+580–770 ms for ScanQA. The budget K sets the number
+of scene tokens that the LLM reads, whereas the 3D en-
+coder and the steering stream process all superpoints at ev-
+ery budget. At equal budgets, Fovea3D adds 17–23 ms (at
+most 6%) to ScanRefer for 1.1–4.8 more mIoU, 7–23 ms
+to ScanQA, and 0.3–0.4 GB of memory. These overheads
+are measured against Fovea3D w/o allocation, which uses
+3D-LLaVA’s token-selection and decoding path.
+D. Qualitative analysis
+The figures show relevance, token allocation, LLM atten-
+tion, and predicted masks.
+D.1. Models and visualization protocol
+Figure 4(b) uses two separate model pairs. The relevance
+maps compare Fovea3D trained with and without Lgrd. The
+attention maps compare Fovea3D w/o allocation trained
+with and without Lattn. Both models in this second pair
+use the same objectness top-K tokens.
+Purple boxes indicate target objects. We define the res-
+olution of token k as (N/K)/nk, where nk is its point
+count. Values above 1 indicate tokens covering fewer points
+than the average token. Numbers report target relevance
+P
+s∈T ψs, target tokens, i.e., the number of tokens contain-
+ing target content (τk > 0), and target attention P
+k rkτk. A
+token containing target content may also contain non-target
+superpoints. Colors show log-scaled relevance relative to
+1/S, token resolution, and attention relative to 1/K. Pre-
+dicted masks are shown separately with their IoUs.
+D.2. Instruction-dependent allocation
+Allocation across language backbones. Figure S1 com-
+pares the two language backbones on three descriptions
+from two additional ScanRefer scenes, using matched views
+Scan + target
+Relevance ψ
+Token
+resolution
+LLM
+attention r
+“a light brown door beside a tall shelf. a black couch is to the right of it.”
+Vicuna
+Qwen
+79%
+74%
+11/128
+11/128
+96%
+94%
+“this is a tv, it hanging in the corner between the cabinets and the wall. it
+is above the bed.”
+Vicuna
+Qwen
+50%
+46%
+11/128
+11/128
+78%
+77%
+“this is arm chair with four legs. the is placed in front of the laptop.”
+Vicuna
+Qwen
+81%
+79%
+40/128
+38/128
+94%
+95%
+1×
+ψs/unif.
+100×
+1×
+resolution
+50×
+1×
+rk/unif.
+30×
+Figure S1. Instruction-dependent allocation with both language
+backbones.
+Three descriptions from two additional ScanRefer
+scenes, Vicuna above Qwen. Purple boxes: targets. Numbers:
+target relevance, tokens, and attention. Colors: log-scaled ratios to
+uniform distributions or mean token resolution.
+and color scales. Target content appears in 11–40 of the 128
+tokens with Vicuna and 11–38 with Qwen. Both backbones
+allocate finer tokens to the targets and coarser tokens to the
+rest of the scene.
+Allocation within one scene. Figure S2 shows two descrip-
+tions of one scene, and Fig. S3 adds door and lamp descrip-
+tions of the same scene. In each case, relevance, fine tokens,
+and LLM attention move to the described object.
+Allocation across tasks. Figure S4 shows a referring de-
+scription, a question, and a captioning visual prompt in one
+office scene, all rendered from the same view. Relevance,
+fine tokens, and LLM attention shift toward the described
+table, the chair queried relative to the whiteboard, and the
+prompted trash can.
+20
+
+
+Scan
++ target
+Relevance ψ
+(Lgrd)
+Token
+resolution
+LLM attention
+r (Lattn)
+“this is a black couch designed for one person. it is facing the wall and between
+other furniture facing the wall.”
+93%
+32/128
+92%
+“the vending machine is full of snacks. it is in the back right of the room to the left
+of a lamp.”
+54%
+42/128
+87%
+1×
+100× 1×
+50× 1×
+30×
+Figure S2.
+Instruction-dependent allocation in one scene with
+Vicuna1.5-7B. Two descriptions of one scene shift relevance ψ, to-
+ken resolution, and LLM attention r. Purple boxes: targets. Num-
+bers: target relevance, tokens, and attention. Colors: log-scaled
+ratios to uniform distributions or mean token resolution.
+Scan + target
+Relevance ψ
+Resolution
+Attention r
+“wooden door that is in the open position. the door is pushed against the
+wall and next to a waste basket.”
+38%
+12/128
+88%
+“it is a tall floor lamp with a white shade. it is next to the snack machine.
+it is behind the doorway. it is also next to the white wall and it is
+in the corner.”
+31%
+7/128
+63%
+1×
+100×
+1×
+50×
+1×
+30×
+Figure S3.
+Additional allocation examples with Vicuna1.5-7B.
+Door and lamp descriptions of one scene.
+D.3. Comparison with 3D-LLaVA
+Tokens and masks.
+Figure S5 shows four descriptions
+from distinct scans. Fovea3D allocates fine tokens to each
+target and predicts its mask accurately, whereas the repro-
+duced 3D-LLaVA misses these targets.
+Masks with both language backbones. Figure S6 com-
+pares the predicted masks from Fovea3D across both lan-
+guage backbones against the reproduced 3D-LLaVA base-
+line. With the Qwen backbone, Fovea3D segments the en-
+tire bin (1.00 mask IoU, compared to 0.44 with Vicuna as
+shown in Fig. 3), whereas the reproduced 3D-LLaVA base-
+line achieves 0.30 mask IoU.
+D.4. Effects of the grounding objectives
+Relevance and attention maps. Figure S7 compares the
+two grounding objectives using the model pairs of Fig. 4(b).
+The first three rows use the descriptions in Fig. S1. Rel-
+evance grounding changes the regions emphasized by the
+steering stream. Attention grounding redirects the LLM at-
+tention while the selected superpoints remain identical. The
+Scan
++ target
+Relevance ψ
+(Lgrd)
+Token
+resolution
+LLM attention
+r (Lattn)
+SCANREFER “the round table with the black top is in the corner of the room. two
+black office chairs around the table.”
+68%
+16/128
+83%
+SCANQA “What type of chair is in front of a whiteboard?”
+21%
+28/128
+42%
+SCAN2CAP “Describe this object ⟨visual prompt⟩in the given 3D scene.”
+100%
+9/128
+99%
+1×
+100× 1×
+50× 1×
+30×
+Figure S4.
+Instruction-dependent allocation across tasks with
+Vicuna1.5-7B. A description, a question, and a captioning visual
+prompt in one scene, shown from the same view. Purple boxes:
+targets, for the question an annotated answer object. Numbers:
+target relevance, tokens, and attention.
+Fovea3D
+3D-LLaVA
+Relevance ψ
+Tokens
+Mask
+Tokens
+Mask
+“the coffee table is just to the left of center of the back wall of the room. the coffee
+table is directly in front of a chair with circular black workspace arm and to the right
+of a red seat.”
+60%
+40/128
+0.99
+19/128
+0.00
+“the small kitchen cabinet. the cabinet is left of the stove.”
+5%
+4/128
+1.00
+3/128
+0.00
+“file cabinet next to the window. it is at the bottom left of the room behind a desk.”
+29%
+19/128
+0.98
+2/128
+0.00
+“a wood cabinet that is up against the wall. a kleenex box is sitting on top of it and
+it is below a wall ac unit.”
+35%
+24/128
+0.99
+1/128
+0.00
+1×
+100× 1×
+50×
+predicted mask (IoU)
+Figure S5. Fovea3D versus 3D-LLaVA with Vicuna1.5-7B. Each
+row shows a description from a distinct scan. Fovea3D allocates
+fine tokens to the target and predicts an accurate mask. 3D-LLaVA
+selects 128 superpoints by objectness, independently of the de-
+scription, and its predictions are empty or miss the target. Purple
+boxes: targets. Numbers: target relevance, tokens, and IoU.
+final two rows add a printer and a piano bench.
+Description-dependent relevance. We evaluate Fovea3D
+21
+
+
+Ground truth
+3D-LLaVA
+Fovea3D-Vicuna Fovea3D-Qwen
+SCANREFER
+“the black file cabinet is against the wall with a tan
+colored shelf to the right of it. the black cabinet has four drawers and a
+chair in front of it.”
+0.92
+0.98
+0.98
+SCANREFER
+“this is a bin in contact with a wall surface behind it, and
+near the corner of a room. it is beside a box and is hollow or solid.”
+0.30
+0.44
+1.00
+MULTI3DREFER
+“a tan chair is present.”
+0.90
+0.94
+0.94
+MULTI3DREFER
+“the black chair with wheels is located
+beside the desk.”
+0.56
+0.89
+0.89
+Figure S6. Predicted masks with both language backbones. Two
+selected ScanRefer descriptions (top rows) and two Multi3DRefer
+descriptions (bottom rows).
+With either backbone, Fovea3D
+segments every target more accurately than 3D-LLaVA. Green:
+ground truth. Orange: predictions. Numbers: IoU.
+and Fovea3D w/o Lgrd at K = 128 on the first 476 Scan-
+Refer validation descriptions, spanning seven scenes. For
+each pair of distinct descriptions within a scene, we measure
+the overlap between their five most relevant superpoints, di-
+vided by five. Averaged over all such pairs, this overlap
+drops from 89% without Lgrd to 11% with it. Mean target
+relevance rises from 0.4% to 25.4%, whereas the normal-
+ized objectness prior assigns 2.9% to the target.
+Retrieval of target superpoints.
+On the same descrip-
+tions, the relevance of Fovea3D ranks a target superpoint
+among its top 32 for 91% of descriptions, compared with
+78% when ranked by objectness alone.
+Attention to target content. For the Vicuna Fovea3D and
+Fovea3D w/o Lgrd, averaged over the last 200 logged train-
+ing steps, target attention P
+k rkτk increases from 40% to
+56% with relevance grounding, with attention grounding
+present in both models. Since τk is the target share of to-
+ken k, this sum measures how much of the attended token
+content lies on the target.
+D.5. Allocation and mask diagnostics
+Multiple foveated regions. Allocation can foveate multiple
+regions simultaneously, not only the target. We measure an
+Relevance ψ of Fovea3D
+Attention r on tokens
+w/o Lgrd
+w/ Lgrd
+w/o Lattn
+w/ Lattn
+“a light brown door beside a tall shelf. a black couch is to the right of it.”
+0%
+79%
+44%
+99%
+“this is a tv, it hanging in the corner between the cabinets and the wall. it
+is above the bed.”
+0%
+50%
+17%
+92%
+“this is arm chair with four legs. the is placed in front of the laptop.”
+0%
+81%
+17%
+98%
+“there’s a brown printer sitting on the right side of a desk. the printer is
+nearest to the door on the left.”
+0%
+50%
+6%
+72%
+“this is a piano bench. the piano bench is in front of the piano. it is
+wooden and brown.”
+0%
+21%
+7%
+98%
+1×
+ψs/unif.
+100× 1×
+rk/unif.
+30×
+Figure S7. The two grounding objectives with Vicuna1.5-7B. Left:
+relevance without/with Lgrd. Right: LLM attention without/with
+Lattn. Numbers: target relevance (left) and attention (right).
+object’s relevance as the mean of Sψs over its superpoints, a
+multiple of uniform relevance, and average token resolution
+within each object with point-count weights. We exclude
+walls, floors, and ceilings and report medians over object–
+description pairs. Among the same 476 descriptions, 326
+have a target with distractors, a median of four per target.
+These distractors receive a median relevance of 4.8 times
+uniform and tokens 3.1 times finer than average, against
+8.1 and 4.1 for the target, and 92% of them receive finer-
+than-average tokens. Anchors, counted as the objects of
+other classes named in the description, receive 0.17 times
+uniform relevance and tokens 1.1 times finer than average,
+against 0.01 and 0.75 for the remaining objects. Allocation
+thus gives fine tokens to the target and its distractors, among
+which a description must choose, and more relevance to an-
+chors than to the rest of the scene.
+Comparison with Fovea3D w/o allocation. Figure S8(a)
+shows four of the same 476 descriptions that Fovea3D seg-
+ments with IoU at least 0.5 and Fovea3D w/o allocation
+with IoU below 0.25, with 4–14 of the 128 tokens con-
+22
+
+
+(a) Selected improvements over Fovea3D w/o allocation
+Scan + target
+Fovea3D tokens
+Fovea3D r
+w/o allocation r
+“this is a white keyboard. it is located on the desk in front of
+a computer monitor.”
+4/128
+42%
+13%
+“this is white sink. the sink is near the shower curtain.”
+14/128
+96%
+99%
+“this is a tall brown wooden cabinet. it is called a wardrobe. it is directly to
+the right of the window with the green curtains.”
+9/128
+87%
+96%
+“it is a dark colored two seater futon located by the door. it is located
+underneath a whiteboard.”
+8/128
+37%
+50%
+(b) Failure cases of Fovea3D
+Scan + target
+Relevance ψ
+Resolution
+Attention r
+“a black desk chair is sitting near a key pad. there is two empty bottles of
+coke behind it.”
+24%
+14/128
+47%
+“this is a white door. the door has been swung into the bathroom.”
+16%
+8/128
+52%
+“this is a rectangular tv. it is above a small thin table.”
+72%
+48/128
+98%
+“the bed is located to the right of the television. the bed is covered with
+blankets. the bed is behind the chair.”
+81%
+45/128
+85%
+1×
+ψs/unif.
+100×
+1×
+resolution
+50×
+1×
+rk/unif.
+30×
+Figure S8. Successes and failure modes with Vicuna1.5-7B. (a, left) IoUs of Fovea3D/w/o allocation, from top: 0.85/0.04, 0.75/0.17,
+0.87/0.00, and 0.82/0.00. (b, right) Failure cases with mask IoUs below 0.25: relevance favors another instance of the target class in the
+top two rows, while relevance and attention focus on the target in the bottom two rows, yet mask prediction fails.
+taining target content. For the keyboard, target attention is
+42% versus 13% for Fovea3D w/o allocation. For the sink,
+wardrobe, and futon, Fovea3D w/o allocation attends to the
+target at least as much as Fovea3D but misses its mask, so
+target attention alone does not ensure an accurate mask.
+Localization and decoding. Across the same 476 referring
+descriptions, 188 yield a mask IoU below 0.25. These er-
+rors fall into three overlapping failure modes. In 35% of
+these failures, relevance favors another instance of the tar-
+get class. In 26% (48 cases), target relevance is at least
+40%, and target attention also reaches 50% in 46 of these
+cases, pointing primarily to mask prediction errors. In 11%
+of failures, non-target objects dominate the pooling weights
+within tokens containing the target. Figure S8(b) illustrates
+two examples each for the first two failure modes.
+E. Discussion
+Fovea3D is limited by the frozen 3D features and precom-
+puted superpoints: it cannot allocate separate tokens within
+a superpoint, and merged groups can cross object bound-
+aries. Finer spatial units and grouping that respects object
+boundaries are possible extensions. Efficient steering and
+merging kernels could further improve the accuracy–latency
+trade-off. Evaluation beyond ScanNet-based benchmarks
+and on longer dialogues remains open.
+23

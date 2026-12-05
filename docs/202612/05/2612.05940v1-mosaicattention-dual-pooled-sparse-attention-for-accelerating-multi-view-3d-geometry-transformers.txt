@@ -1,0 +1,3144 @@
+MosaicAttention: Dual-Pooled Sparse Attention for Accelerating Multi-View 3D
+Geometry Transformers
+Zhizhen Pan1
+Yufa Zhou2
+Rui Ding3
+Xiaoling Zhou1
+Weize Ma3
+Jun Lin3,*
+Pu Zhao4,* Xuan Shen1,*
+1Zhejiang University
+2Duke University
+3Nanjing University
+4Southeastern University
+zhizhenpan9@gmail.com
+shenxuan@zju.edu.cn
+Abstract
+Feed-forward multi-view geometry Transformers estimate
+camera poses and scene geometry from input images in a
+single forward pass, leveraging global attention to integrate
+information across views. However, the quadratic compu-
+tational complexity of global attention poses a substantial
+bottleneck for long-sequence inference. Block-sparse atten-
+tion naturally alleviates this computational burden by re-
+ducing the number of attention interactions. Existing ap-
+proaches often flatten visual tokens into 1D sequences and
+represent each block through only average statistics with
+uniform sparsity across all layers, which neglects the 2D
+spatial layout, salient variations within each block, and
+layer-dependent sensitivity to block removal, leading to in-
+accurate block-importance estimation and potential perfor-
+mance loss. Based on these limitations, we propose Mo-
+saicAttention, a sparse attention framework that integrates
+spatially structured 2D average- and maximum-pooled rep-
+resentations to enable more reliable block routing. Theoret-
+ically, average pooling preserves regional mean attention
+logits, and max pooling captures complementary variations
+within regions, supporting their combination as coarse-
+grained proxies for token-level interactions over 2D visual
+regions. Building upon these proxies, we calibrate block
+importance through dense value-weighted output to obtain
+block priorities and allocate compute budgets based on both
+block importance and layer-wise sparsification sensitivity.
+Extensive experiments across multiple geometry Transform-
+ers and 3D prediction tasks demonstrate that MosaicAt-
+tention achieves competitive accuracy–efficiency trade-offs
+compared with existing approaches At 128 input views, it
+achieves up to 2.81× end-to-end inference speedup with
+50% sparsity while maintaining competitive performance.
+Code is available at https://github.com/DDsacu/
+MosaicAttention
+*Corresponding Author
+4
+8
+16
+32
+64
+128
+Number of input frames
+0
+10
+20
+30
+End-to-end latency (s)
+242 ms 505 ms
+1.21 s
+2.98 s
+8.34 s
+26.38 s
+Global attention
+36.4% of E2E
+Global attention
+76.8% of E2E
+Frame attention
+Global attention
+Prediction heads
+Other
+Figure 1. Scaling bottleneck of global attention. The proportion
+of end-to-end inference latency spent on global attention increases
+with the number of input views.
+1. Introduction
+Recovering cameras and scene geometry from multiple im-
+ages constitutes a fundamental problem in 3D vision [10].
+Conventional reconstruction pipelines typically adopt a
+multi-stage paradigm consisting of Structure-from-Motion
+(SfM) and Multi-View Stereo (MVS), which integrates fea-
+ture correspondence estimation, camera pose recovery, and
+dense reconstruction with iterative geometric optimization
+such as bundle adjustment [1, 17, 18].
+Despite their effectiveness, traditional pipelines often in-
+cur substantial computational overhead from multi-stage
+processing and iterative geometric optimization, while
+remaining sensitive to correspondence errors.
+Recent
+learning-based approaches have progressively integrated
+geometric inference into neural networks, evolving from
+pairwise geometry prediction and matching in DUSt3R
+and MASt3R [12, 31] to joint multi-view inference in
+VGGT [29], π3 [32], and Depth Anything 3 [13]. These
+feed-forward geometry Transformers enable direct predic-
+tion of camera parameters and scene structure from image
+collections, leveraging global cross-view attention to aggre-
+gate geometric information across views.
+However, the global attention underlying joint multi-
+1
+arXiv:2612.05940v1  [cs.CV]  3 Dec 2026
+
+
+a) Spatial 2D Regions
+b) Dual-Pooled Draft Maps
+c) Calibration and Routing
+d) Sparse Mixed-precision Execution
+Average
+Pooling
+Linear 
+calibrator መ𝜃
+Max
+Pooling
+Feature
+𝜙𝑏
+Per-layer Top-𝐵𝑙
+thresholding
+8-Bit Executed
+Skipped
+Sparse Mask
+4-Bit Executed
+…
+…
+𝑸
+V
+…
+…
+…
+…
+…
+𝐾𝑇
+…
+O
+Per-Frame 
+Spatial Tiling
+…
+…
+…
+…
+…
+…
+…
+…
+𝑄 
+𝐾 
+…
+Block priority 𝜌
+…
+…
+Offline
+Routing
+Calibration
+Avg/Max
+Draft Maps
+𝐴
+Layer Sensitivity 
+and Budget
+Sensitivity Profile 𝑠𝑙
+Layer Budgets 𝐵𝑙
+𝑉
+Ridge Fitting
+𝑌=𝑃𝑅𝑎𝑛𝑘(𝐼)
+…
+…
+𝑄
+Max Draft Map
+Avg Draft Map
+…
+Figure 2. Overview of MosaicAttention. (a) Spatial regionalization: Visual tokens are organized into spatially coherent 2D regions
+within each frame. (b) Dual-pooled draft maps: Average and maximum pooling summarize regional query/key features, whose interac-
+tions produce complementary low-resolution draft attention maps. (c) Contribution-calibrated routing: Offline calibration fits a frozen
+affine calibrator to dense contribution ranks, and profiles layer-wise sparsification sensitivity to fix per-layer budgets Bℓ. During inference,
+the calibrator predicts block priorities ρ from proxy features ϕb, guiding cross-head selection subject to Bℓwith at least one patch block
+retained per active query row. (d) Sparse mixed-precision execution: Token-level attention is computed over selected patch blocks and
+always-retained interactions, with optional mixed-precision execution.
+view reasoning also poses a significant challenge to scal-
+ability. As shown in Figure 1, the token sequence grows
+linearly with the number of input views, while the computa-
+tional cost of global attention increases quadratically, mak-
+ing it an increasingly dominant bottleneck in long-sequence
+inference. Existing token-reduction methods mitigate this
+overhead by merging visual tokens [4, 21] or compressing
+them into compact representations [33].
+However, these
+methods modify token representations before subsequent
+global interactions, potentially discarding fine-grained vi-
+sual cues essential for accurate geometric prediction.
+In contrast, block-sparse attention [3, 5] offers a comple-
+mentary strategy by preserving the original token represen-
+tations while selectively computing query–key interactions.
+This strategy relies on accurate block importance estimation
+to skip unnecessary computations without compromising
+model performance. Therefore, an accurate yet lightweight
+routing mechanism is essential [11, 25]. Existing sparse
+variants of multi-view geometry Transformers follow two
+representative strategies. SparseVGGT [27] adopts a 1D
+frame-major token layout and uses average-pooled block
+representations to guide sparse routing. SAF3R [7] instead
+profiles head-specific sparse patterns offline and dynami-
+cally selects key indices based on input-dependent cues.
+Despite these advances, three limitations remain. (i) Flat-
+tened 1D token blocks do not preserve the 2D spatial neigh-
+borhood of image patches, disrupting spatially coherent re-
+gions at sequence boundaries. (ii) Average-pooled prox-
+ies overlook salient within-region variations, while approxi-
+mate interaction scores or predefined sparse patterns do not
+explicitly account for the actual value-weighted contribu-
+tions of individual blocks to attention outputs. (iii) Uni-
+form or predefined layer-wise sparsity budgets may fail to
+account for the heterogeneous sensitivity of attention lay-
+ers to block removal. These limitations motivate a routing
+mechanism that preserves spatial structure, captures com-
+plementary within-region statistics, calibrates block priori-
+ties against actual output contributions, and adapts compu-
+tational budgets to layer-wise sparsification sensitivity.
+Based on the above insights, we introduce MosaicAt-
+tention, a dual-pooled block-sparse attention framework for
+feed-forward multi-view geometry Transformers, as illus-
+trated in Figure 2. Rather than reducing visual tokens or
+relying on predefined sparse patterns, MosaicAttention se-
+lectively preserves geometry-relevant interactions through
+lightweight, input-adaptive block routing. First, tokens are
+reorganized into a spatially coherent 2D layout, where aver-
+age and maximum pooling capture mean regional responses
+and salient within-region variations, respectively. Interac-
+tions between these pooled query and key representations
+form lightweight dual-pooled proxy maps (i.e., draft maps)
+that approximate block-level attention scores without com-
+puting dense attention. However, these approximate scores
+may not accurately reflect the actual contributions of blocks
+to attention outputs. To bridge this gap, we introduce con-
+tribution calibration, which aligns the dual-pooled proxy
+features with dense value-weighted output contributions
+through a lightweight affine calibrator fitted offline. The re-
+2
+
+
+sulting calibrated priorities then guide input-adaptive block
+selection across heads, with computation budgets allocated
+according to layer-wise sparsification sensitivity. Together,
+these components enable more reliable identification of im-
+portant attention interactions under a constrained computa-
+tional budget. Our theoretical analysis bounds the error of
+average-pooled logit approximation through regional fea-
+ture variation and gives a score-gap condition under which
+calibration preserves block selection. We further bound the
+sparse-attention output error in terms of the output contri-
+butions and attention mass of omitted blocks.
+Extensive experiments demonstrate improved geometric
+accuracy over average-based block routing under matched
+sparsity and execution precision, alongside competitive
+accuracy–efficiency trade-offs against existing efficient
+methods. Especially, on 128-view inputs, it delivers up to
+2.81 × end-to-end inference speedup on π3 at 50% sparsity,
+while maintaining competitive geometric accuracy.
+Ab-
+lation studies further validate the effectiveness of spatial
+dual pooling, contribution calibration, and sensitivity-aware
+budget allocation, while disentangling the acceleration from
+sparsification and low-precision execution. Our contribu-
+tions are summarized as follows:
+• Spatial dual-pooled block selection.
+We construct
+lightweight interaction proxies over compact 2D token re-
+gions using average and maximum pooling. Our theoreti-
+cal analysis demonstrates that they retain complementary
+statistics for estimating block importance.
+• Contribution-calibrated block routing. We introduce a
+lightweight affine calibrator that aligns dual-pooled proxy
+features with dense value-weighted output contributions.
+These block priorities guide input-adaptive cross-head se-
+lection under sensitivity-aware layer budgets and row-
+wise connectivity constraints.
+• Extensive experiments demonstrate that MosaicAtten-
+tion consistently pushes the accuracy-efficiency trade-off
+frontier compared with existing efficient baselines.
+2. Related Work
+Feed-forward
+multi-view
+geometry
+Transformers.
+Traditional multi-view reconstruction relies on multi-stage
+pipelines involving correspondence estimation, camera
+recovery, and bundle adjustment [17, 28]. Learning-based
+approaches such as DUSt3R and MASt3R [12, 31] simplify
+reconstruction through pairwise geometry prediction and
+matching, but still require global alignment across multiple
+views.
+Recent feed-forward geometry Transformers,
+including VGGT [29], π3 [32], Depth Anything 3 [13],
+and VGGT-Ω[30], enable joint multi-view geometry
+prediction in a single forward pass. Nevertheless, the high
+computational cost of global cross-view attention remains
+a major bottleneck for scaling to long image sequences.
+Efficient inference for geometry Transformers.
+Re-
+cent efforts to accelerate multi-view geometry Transform-
+ers explore complementary directions.
+QuantVGGT and
+QVGGT [8, 15] reduce computation and memory costs
+through post-training quantization, while FastVGGT [21]
+exploits token redundancy through geometry-aware token
+merging. For long-sequence inference, OVGGT [14] com-
+presses streaming KV caches, and FlashVGGT [33] reduces
+global attention costs via compact descriptor representa-
+tions.
+AVGGT [24] further exploits the diverse roles of
+global-attention layers by replacing selected global layers
+with frame attention and subsampling keys and values. In
+contrast, MosaicAttention preserves the visual tokens and
+selectively computes query–key block interactions through
+spatially structured, contribution-calibrated routing.
+Block-sparse and low-precision attention.
+Block-sparse
+attention [3, 5] reduces computation by selectively retain-
+ing query–key block interactions.
+Recent methods ex-
+plore lightweight routing through learned importance pre-
+diction, low-resolution attention drafts, and training-free
+block filtering [9, 20, 36]. For multi-view geometry Trans-
+formers, SparseVGGT [27] constructs sparse masks us-
+ing average-pooled proxies over flattened token sequences,
+while SAF3R [7] profiles head-specific sparse patterns of-
+fline and adapts key selection to each input. Low-precision
+attention kernels such as SageAttention [34, 35] provide
+complementary acceleration. In contrast, MosaicAttention
+combines spatially structured dual-pooled proxies with con-
+tribution calibration for input-adaptive cross-head block se-
+lection under sensitivity-aware layer budgets.
+3. MosaicAttention
+Global attention [26] incurs quadratic cost as the number
+of input views grows. Block-sparse attention [5] alleviates
+this cost by selectively computing query–key block interac-
+tions, but requires reliable block importance estimates with-
+out evaluating dense attention. MosaicAttention uses spa-
+tially pooled features to estimate block priorities and allo-
+cates a fixed computation budget according to these priori-
+ties and layer-wise sensitivity to sparsification.
+3.1. Framework Overview
+We propose MosaicAttention,
+which replaces dense
+global-attention computation with budgeted block-sparse
+execution while keeping the pretrained geometry Trans-
+former frozen. Tokens are organized into spatially coherent
+2D regions, from which lightweight block priorities are esti-
+mated to guide sparse routing. Only selected visual patch–
+patch interactions are sparsified, while attention involving
+model-specific special tokens is always retained. The se-
+lected blocks are computed using sparse attention kernels,
+with optional low-precision execution.
+3
+
+
+Block priority.
+We estimate block priority in two stages.
+First, spatial dual-pooled proxies summarize regional vi-
+sual interactions using complementary Avg and Max fea-
+tures. Second, block contribution calibration maps these
+inexpensive proxy features to priorities aligned with dense
+value-weighted output contributions.
+Sparse routing.
+With calibrated block priorities, Mo-
+saicAttention allocates computation at two levels. Layer-
+wise sensitivity determines how much budget each layer re-
+ceives, while blocks across heads compete for the budget in
+each layer, subject to row-wise connectivity constraints.
+Offline calibration.
+A small calibration set is used to fit
+the contribution calibrator and estimate layer-wise sparsifi-
+cation sensitivity. Both the calibrator and sensitivity profiles
+remain fixed during inference, requiring neither online pro-
+filing nor dense-attention computation for routing.
+3.2. Spatial Dual-Pooled Proxies
+Visual tokens are grouped into spatially coherent regions
+within each frame and mapped to the blocks consumed by
+the sparse kernel. Selected blocks retain the original token-
+level attention computation, whereas unselected blocks are
+skipped; the exact sparse-attention operator and layout are
+given in Sec. 6.2. We write token interactions for one head,
+omitting batch and layer indices; routing candidates retain
+their head identity and share a layer budget.
+Let qt, ks, vs ∈Rd denote query, key, and value vectors,
+with logits ℓts = q⊤
+t ks/
+√
+d, attention probabilities Ats =
+exp(ℓts)/ P
+r exp(ℓtr), and dense output Od
+t = P
+s Atsvs.
+Sparse routing requires useful interaction estimates before
+dense token-pair computation is available. Thus, we adopt
+spatial pooling to summarize local visual features at low
+cost, including average and maximum pooling. Average
+pooling captures the mean regional response, while maxi-
+mum pooling retains channel-wise extrema that averaging
+can suppress. Regions with the same mean can therefore
+have different maximum descriptors, motivating their use
+as complementary proxies for block routing.
+Definition 3.1 (Dual-Pooled Regional Proxy). For query
+and key regions Ri and Rj, define the average descrip-
+tors ¯qi = |Ri|−1 P
+t∈Ri qt and ¯kj = |Rj|−1 P
+s∈Rj ks.
+Their channel-wise maximum descriptors are qmax
+i,r
+=
+maxt∈Ri qt,r and kmax
+j,r
+= maxs∈Rj ks,r. The correspond-
+ing regional interactions are
+ℓavg
+ij
+= ¯q⊤
+i ¯kj
+√
+d
+,
+ℓmax
+ij
+= (qmax
+i
+)⊤kmax
+j
+√
+d
+.
+(1)
+Lemma 3.2 (Dual-Pooling Relation). Let ∆qi = qmax
+i
+−¯qi
+and ∆kj = kmax
+j
+−¯kj. Avg preserves the mean token-level
+logit, while Max adds variation-dependent terms:
+ℓavg
+ij
+=
+1
+|Ri||Rj|
+X
+t∈Ri,s∈Rj
+ℓts,
+ℓmax
+ij
+−ℓavg
+ij
+= ¯q⊤
+i ∆kj + ∆q⊤
+i ¯kj + ∆q⊤
+i ∆kj
+√
+d
+.
+(2)
+The offsets ∆qi and ∆kj expose channel-wise extrema
+that regional means alone do not determine, motivating
+dual-pooled calibration. To quantify the fidelity of the Avg
+representation, let rq
+i = maxt∈Ri ∥qt −¯qi∥2 and rk
+j =
+maxs∈Rj ∥ks −¯kj∥2.
+Theorem 3.3 (Regional Logit Approximation). For every
+t ∈Ri and s ∈Rj,
+ℓts −ℓavg
+ij
+ ≤∥¯qi∥2rk
+j + ∥¯kj∥2rq
+i + rq
+i rk
+j
+√
+d
+.
+(3)
+When features vary little within each region, Avg closely
+approximates its token-level logits. This motivates pooling
+over compact spatial regions, while Max supplies an addi-
+tional view of within-region variation. Proofs are given in
+Sec. 6.3. For c ∈{avg, max}, row-wise softmax gives the
+draft map Dc
+ij = exp(ℓc
+ij)/ P
+j′ exp(ℓc
+ij′). Both maps sup-
+ply the calibration features.
+3.3. Block Contribution Calibration
+The dual-pooled draft maps characterize regional query–
+key interactions. Block importance depends on the values
+aggregated by these interactions. We therefore use dense-
+output contributions as an offline calibration target, learning
+to predict block priorities from the inexpensive draft fea-
+tures. For each selectable block b, we construct a compact
+feature vector ϕb from its relative Avg/Max proxy scores,
+their agreement, block occupancy, and coarse input- and
+per-head statistics. All components are obtained from the
+pooled draft maps and layout metadata and therefore require
+no dense attention at inference time. Let block b connect
+query region Ri to key-token block Bb. We apply contribu-
+tion calibration to the layers equipped with the spatial cali-
+brated router; see Sec. 6.4 for details.
+Definition 3.4 (Block Contribution Calibration).
+For
+block b, define its dense-output contribution as Ib
+=
+|Ri|−1 P
+t∈Ri
+P
+s∈Bb Atsvs
+
+2.
+Its calibration target is
+Yb = PRank(Ib) ∈[0, 1], the percentile rank among eli-
+gible blocks in the same layer and calibration sample. In
+the multi-head router, this ranking is computed jointly over
+eligible blocks from all heads.
+We
+standardize
+each
+feature
+dimension
+using
+calibration-set statistics and,
+with a slight abuse of
+4
+
+
+0
+4
+8
+12
+16
+20 23
+0
+4
+8
+12
+17
+0 2 4
+7
+Global-attention layer index
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+Relative sensitivity
+VGGT
+𝜋!
+DA3
+(a) Layer-wise sensitivity to sparsification.
+0
+10
+20
+30
+40
+Key frame index
+0
+10
+20
+30
+40
+Query frame index
+Early: layer 0
+0
+10
+20
+30
+40
+Key frame index
+Middle: layer 12
+0
+10
+20
+30
+40
+Key frame index
+Late: layer 23
+0.00
+0.02
+0.04
+0.06
+0.08
+0.10
+(b) Cross-view interactions across network depth.
+Figure 3. Layer-wise sparsification behavior. Non-uniform sensitivity motivates different layer budgets, while changing interaction
+patterns motivate adaptive routing within each layer.
+notation, continue to denote the standardized feature by ϕb.
+Given N calibration blocks, we fit an affine ridge calibrator,
+(ˆθ, ˆβ) = arg min
+θ,β
+N
+X
+n=1
+ θ⊤ϕn + β −Yn
+2 + λ∥θ∥2
+2,
+ρb = ˆθ⊤ϕb + ˆβ,
+(4)
+where λ > 0 and the intercept is not regularized. At in-
+ference time, the normalization is folded into an equiva-
+lent affine scorer on the raw features. Percentile ranking
+removes sample-dependent scale while preserving the or-
+dering relevant to sparse selection. Section 6.4 details the
+features, normalization, and rank convention, and bounds
+calibration error from the ridge solution. This bound con-
+nects calibration accuracy to routing stability.
+3.4. Sensitivity-Aware Sparse Routing
+Layer-wise budget allocation.
+Block priorities deter-
+mine where computation is spent within a layer, while the
+layer-wise budget determines how much computation each
+layer receives. We measure each layer’s sensitivity by spar-
+sifying that layer alone at a common reference sparsity and
+evaluating the resulting geometry distortion. As shown in
+Figure 3, global-attention layers exhibit substantially dif-
+ferent tolerance to sparsification.
+To convert this sensitivity profile into per-layer computa-
+tion budgets, we first derive each layer’s budget through an
+offline calibration dataset. The sensitivity scores are then
+passed through an automated offline allocator that assigns
+larger retained fractions to more sensitive layers and smaller
+fractions to less sensitive ones. The allocation respects a
+target global sparsity and fixed per-layer bounds, so that the
+resulting schedule is feasible under the row-wise reserva-
+tion constraint.
+The sensitivity profile and resulting budgets for each
+model are fixed after calibration and introduce no online
+profiling cost. The exact sensitivity measurement and allo-
+cation procedure are described in Sec. 6.5.
+Sparse routing.
+Given Bℓ, candidate blocks compete
+globally across heads according to their calibrated priorities
+ρb. To guarantee a valid sparse support, the highest-priority
+patch block is first reserved for every active head/query row.
+Let Cℓdenote the eligible patch-block candidates and Rℓthe
+resulting reserved set. The allocator guarantees Bℓ≥|Rℓ|.
+For a candidate set C, let TopKB(ρ; C) ⊆C denote the
+B blocks with largest priorities ρb. The remaining layer
+budget is allocated as
+bSℓ= Rℓ∪TopKBℓ−|Rℓ| (ρ; Cℓ\ Rℓ) .
+(5)
+For
+each
+Top-K
+stage
+(C, B),
+define
+S⋆
+B
+=
+TopKB(Y ; C) and bSB = TopKB(ρ; C).
+Theorem 3.5 (Top-K Routing Stability). Suppose 1 ≤
+B < |C| and |ρb −Yb| ≤ε for all b ∈C. Then bSB = S⋆
+B
+if Y(B) −Y(B+1) > 2ε, where Y(r) is the r-th largest target
+score in C.
+Calibration can shrink a selected–unselected score gap
+by at most 2ε. The condition applies to row-wise reserva-
+tions and, once these agree, to the remaining global selec-
+tion. Section 6.5 proves the result; Definition 6.1 bounds
+ε.
+Output error.
+For one head and query region Ri sharing
+a sparse support, let Ci be its disjoint selectable key blocks
+and S ⊆Ci the retained set.
+Define the average dense
+attention mass Mb = |Ri|−1 P
+t∈Ri
+P
+s∈Bb Ats. Let Os
+t
+be attention renormalized over the retained blocks and all
+always-retained interactions.
+Lemma 3.6 (Blockwise Sparsification Error). If every
+query retains a nonempty support and ∥vs∥2 ≤Vmax for
+every valid key token, then
+1
+|Ri|
+X
+t∈Ri
+Od
+t −Os
+t
+
+2 ≤
+X
+b∈Ci\S
+(Ib + VmaxMb) .
+(6)
+These terms bound omitted contributions and renormal-
+ization. At each nontrivial ranking stage, Definition 3.5 en-
+sures that routing recovers the contribution-ranked support,
+whose omitted mass bounds the error since Ib ≤VmaxMb.
+Section 6.6 gives the proof and combined bound.
+5
+
+
+Remark 3.7 (Low-Precision Execution).
+If reduced-
+precision execution contributes at most εq under the same
+region-averaged output metric, the RHS of Equation (11)
+increases additively by εq.
+3.5. Low-Precision Sparse Execution
+Block sparsification reduces the number of executed inter-
+actions, while low-precision execution reduces the arith-
+metic cost of each retained interaction. We decouple these
+two sources of efficiency: the dual-pooled proxies, cal-
+ibrated priorities, and sparse masks are all computed in
+FP16, and quantization is applied only to the retained blocks
+after bSℓhas been determined.
+Retained blocks are evaluated with hardware-efficient
+quantized kernels. Bit-widths follow the calibrated prior-
+ities: within each layer, the top half of the retained blocks
+are executed in 8-bit and the remaining half in 4-bit, concen-
+trating quantization error on the least important interactions.
+By Definition 3.7, this error enters the output bound only as
+an additive term εq, while the omitted-attention-mass term
+remains controlled by routing.
+4. Experiments
+4.1. Experimental Setup
+Models and tasks. We evaluate MosaicAttention on three
+representative feed-forward multi-view geometry Trans-
+formers, including VGGT-1B [29], π3 [32], and DA3-Large
+(Depth Anything 3) [13]. All backbone parameters remain
+frozen, and MosaicAttention is applied only to their global-
+attention modules.
+Each backbone is evaluated on both
+camera-pose estimation and dense geometry prediction. See
+Appendix 7 for full details.
+Evaluation settings. Camera-pose estimation is evaluated
+on CO3Dv2 [16] with 10, 30, and 100 input views, re-
+porting AUC@30.
+Dense geometry prediction is evalu-
+ated on 7Scenes [22] (25–50 views), NRGBD [2] (10–42
+views), and ETH3D [19] (14–76 views), reporting depth in-
+lier ratio δ1.25, point-cloud accuracy (Acc.), and complete-
+ness (Comp.). For camera-pose latency, all methods except
+SAF3R are evaluated under the same protocol with varying
+input resolutions. Following its official fixed-shape bench-
+marking setup, SAF3R latency is measured at a fixed res-
+olution of 392 × 518 after warm-up, as its implementation
+incurs substantial overhead under varying input resolutions.
+Baselines. We compare the dense FP16 models and three
+efficient inference methods:
+SparseVGGT [27], build-
+ing block-sparse masks from 1D average-pooled descrip-
+tors; SAF3R [7], selecting head-specific sparse attention
+policies via offline profiling and online adaptation; and
+FastVGGT [21], reducing attention cost via token merging.
+MosaicAttention and SparseVGGT adopt an 8-bit kernel for
+a fair comparison, while FastVGGT retains FP16 execution
+and SAF3R retains BF16 execution following their official
+implementations.
+FlashAttention-2 [6] is enabled for all
+supported dense-attention operations.
+4.2. Main Results
+Camera-pose estimation. We first evaluate MosaicAtten-
+tion on camera-pose estimation across different backbones,
+input lengths, and sparsity in Tab. 1. Under matched spar-
+sity and 8-bit execution, MosaicAttention consistently pre-
+serves pose accuracy better than SparseVGGT, confirm-
+ing the benefit of spatial dual-pooled and contribution-
+calibrated routing. At 50% sparsity, it consistently outper-
+forms SAF3R at 85% sparsity across all VGGT and π3 con-
+figurations, with lower latency on longer sequences. Token
+merging requires an aggressive merge ratio for meaningful
+end-to-end acceleration, so we compare FastVGGT at its
+recommended 0.9 merge ratio. Even at this operating point,
+MosaicAttention (50% sparsity) achieves higher AUC with
+lower end-to-end latency across all evaluated model–frame
+configurations. Raising the sparsity to 75% further reduces
+latency, while the accuracy degradation remains moderate
+for VGGT and DA3 and becomes more pronounced for π3.
+Beyond the 8-bit comparison, the retained blocks can be
+executed with mixed FP4/FP8 sparse kernels for further ac-
+celeration, particularly on long input sequences, as shown
+in Figure 5.
+Dense geometry prediction.
+We further evaluate depth
+estimation and point-map reconstruction on the indoor 7
+Scenes and NRGBD and the outdoor ETH3D benchmarks
+in Tab. 2.
+Under matched sparsity and 8-bit execution,
+MosaicAttention improves nearly all metrics over Sparse-
+VGGT across all three backbones.
+Following Tab. 1, FastVGGT and SAF3R are evaluated
+at their official implementations for comparable accelera-
+tion. They remain competitive on selected metrics in 16-
+bit, notably on NRGBD with π3. Nevertheless, we achieve
+higher depth accuracy in most configurations and improve
+more consistently over the matched baseline, indicating that
+calibrated routing better preserves geometry-relevant inter-
+actions under limited attention budgets.
+Visualization results. Qualitative reconstructions in Fig-
+ure 4 are consistent with these quantitative results. See Ap-
+pendix 12 for more visualization results.
+4.3. Ablation Study
+2D Regional routing and contribution calibration.
+Ta-
+ble 3 ablates the regional proxy and the contribution cali-
+bration. Max-only collapses across all tasks, showing that
+within-region extremes alone cannot characterize block im-
+portance, while Avg-only preserves the attention output
+much better; fusing the two nevertheless improves pose ac-
+curacy over Avg-only, confirming that the two statistics are
+complementary. Naively fusing them—ranking blocks di-
+6
+
+
+Table 1. Camera pose estimation on CO3Dv2 [16]. Bold values indicate improvements over SparseVGGT [27] at matched sparsity, while
+highlighted values denote the best results among efficient methods.
+Model
+Sparsity
+Method
+10 Frames
+30 Frames
+100 Frames
+AUC@30↑
+Latency (s) (Speedup)
+AUC@30↑
+Latency (s) (Speedup)
+AUC@30↑
+Latency (s) (Speedup)
+VGGT
+0%
+Dense
+90.03
+0.529 (1.000×)
+90.47
+2.290 (1.000×)
+90.67
+12.210 (1.000×)
+50%
+Ours
+88.66
+0.505 (1.048×)
+89.21
+1.603(1.429×)
+89.60
+5.619 (2.173×)
+SparseVGGT
+86.12
+0.478 (1.107×)
+86.48
+1.626 (1.408×)
+87.81
+6.566 (1.859×)
+75%
+Ours
+85.95
+0.502 (1.054×)
+87.34
+1.511 (1.516×)
+87.91
+4.937 (2.473×)
+SparseVGGT
+82.50
+0.456 (1.160×)
+83.64
+1.520 (1.506×)
+86.23
+6.344 (1.924×)
+85%
+SAF3R
+88.25
+0.683 (0.775×)
+89.18
+1.974 (1.161×)
+89.52
+6.193 (1.971×)
+90% (Merge)
+FastVGGT
+85.79
+0.656 (0.808×)
+87.45
+2.066 (1.107×)
+88.63
+6.618 (1.845×)
+π3
+0%
+Dense
+90.38
+0.491 (1.000×)
+90.72
+2.203 (1.000×)
+91.10
+12.10 (1.000×)
+50%
+Ours
+89.59
+0.485 (1.012×)
+89.97
+1.457 (1.512×)
+90.59
+5.106 (2.370×)
+SparseVGGT
+86.80
+0.477 (1.029×)
+87.21
+1.687 (1.306×)
+87.26
+7.165 (1.689×)
+75%
+Ours
+80.62
+0.470 (1.045×)
+83.06
+1.378 (1.599×)
+84.95
+4.327 (2.796×)
+SparseVGGT
+81.49
+0.467 (1.051×)
+82.87
+1.491 (1.478×)
+83.48
+5.478 (2.209×)
+85%
+SAF3R
+89.48
+0.469 (1.047×)
+89.37
+1.721 (1.280×)
+90.38
+5.084 (2.380×)
+90% (Merge)
+FastVGGT
+85.66
+0.561 (0.875×)
+88.65
+1.899 (1.160×)
+89.16
+6.338 (1.909×)
+DA3
+0%
+Dense
+87.57
+0.383 (1.000×)
+88.25
+1.287 (1.000×)
+88.56
+5.439 (1.000×)
+50%
+Ours
+86.84
+0.366 (1.046×)
+87.69
+1.087 (1.184×)
+88.47
+3.677 (1.479×)
+SparseVGGT
+85.42
+0.353 (1.085×)
+86.40
+1.171 (1.098×)
+87.59
+4.295 (1.266×)
+75%
+Ours
+82.44
+0.362 (1.058×)
+84.92
+1.045 (1.232×)
+86.80
+3.145 (1.729×)
+SparseVGGT
+81.48
+0.351 (1.091×)
+84.83
+1.105 (1.165×)
+86.54
+3.594 (1.513×)
+90% (Merge)
+FastVGGT
+84.51
+0.389 (0.984×)
+87.20
+1.234 (1.043×)
+87.58
+3.961 (1.373×)
+Table 2. Depth estimation and dense reconstruction on 7 Scenes [22], NRGBD [2] and ETH3D [19].
+Model
+Sparsity
+Method
+7Scenes
+NRGBD
+ETH3D
+δ.↑
+Acc.↓
+Comp.↓
+LAT (s)
+δ.↑
+Acc.↓
+Comp.↓
+LAT (s)
+δ.↑
+Acc.↓
+Comp.↓
+LAT (s)
+VGGT
+0%
+Dense
+95.96
+0.0189
+0.0260
+3.615
+99.28
+0.0140
+0.0122
+2.073
+98.47
+0.1396
+0.0990
+2.122
+50%
+Ours
+95.97
+0.0187
+0.0246
+2.598
+99.27
+0.0158
+0.0123
+1.787
+98.94
+0.1465
+0.1087
+1.789
+SparseVGGT
+95.96
+0.0193
+0.0261
+2.700
+99.19
+0.0197
+0.0153
+1.755
+98.56
+0.1974
+0.1285
+1.758
+75%
+Ours
+96.64
+0.0191
+0.0242
+2.454
+99.21
+0.0225
+0.0162
+1.833
+98.52
+0.2124
+0.1402
+1.688
+SparseVGGT
+95.01
+0.0205
+0.0271
+2.589
+99.20
+0.0231
+0.0170
+1.732
+98.47
+0.2645
+0.2104
+1.679
+85%
+SAF3R
+96.03
+0.0189
+0.0267
+2.971
+99.18
+0.0198
+0.0155
+2.532
+98.58
+0.1497
+0.1048
+3.367
+90% (Merge)
+FastVGGT
+96.07
+0.0189
+0.0244
+2.907
+99.23
+0.0252
+0.0173
+1.968
+98.91
+0.1905
+0.1032
+1.945
+π3
+0%
+Dense
+98.77
+0.0123
+0.0148
+2.869
+99.24
+0.0136
+0.0105
+1.615
+99.78
+0.0680
+0.0455
+1.669
+50%
+Ours
+98.76
+0.0131
+0.0139
+1.872
+99.22
+0.0247
+0.0129
+1.339
+99.76
+0.0966
+0.0500
+1.272
+SparseVGGT
+98.67
+0.0185
+0.0163
+2.107
+99.18
+0.0413
+0.0193
+1.348
+99.69
+0.1569
+0.0918
+1.393
+75%
+Ours
+98.68
+0.0256
+0.0162
+1.761
+99.17
+0.0586
+0.0252
+1.227
+99.76
+0.2374
+0.1238
+1.200
+SparseVGGT
+98.68
+0.0282
+0.0184
+1.848
+99.13
+0.0738
+0.0319
+1.216
+99.64
+0.2559
+0.1235
+1.186
+85%
+SAF3R
+98.65
+0.0141
+0.0146
+1.852
+99.19
+0.0176
+0.0157
+1.701
+99.71
+0.1475
+0.0552
+2.243
+90% (Merge)
+FastVGGT
+98.69
+0.0139
+0.0138
+2.302
+99.20
+0.0197
+0.0123
+1.536
+99.65
+0.1334
+0.0767
+1.547
+DA3
+0%
+Dense
+97.73
+0.0197
+0.0217
+1.709
+99.17
+0.0358
+0.0339
+1.084
+99.27
+0.1360
+0.0601
+1.091
+50%
+Ours
+97.76
+0.0187
+0.0210
+1.421
+99.19
+0.0394
+0.0802
+1.031
+99.32
+0.1496
+0.0702
+1.284
+SparseVGGT
+97.67
+0.0207
+0.0219
+1.519
+99.13
+0.0545
+0.0897
+1.048
+99.21
+0.1703
+0.1035
+1.033
+75%
+Ours
+97.77
+0.0214
+0.0206
+1.410
+99.13
+0.0369
+0.0528
+1.476
+99.19
+0.1804
+0.0874
+0.984
+SparseVGGT
+97.68
+0.0226
+0.0217
+1.398
+99.12
+0.0465
+0.0565
+0.992
+99.17
+0.1852
+0.1029
+0.958
+90% (Merge)
+FastVGGT
+97.59
+0.0203
+0.0221
+1.633
+99.12
+0.0327
+0.0247
+1.122
+98.83
+0.1521
+0.0734
+1.090
+rectly by the combination of Avg and Max draft scores with-
+out calibration—improves pose accuracy over Avg-only, re-
+vealing a misalignment between pooled interaction scores
+and actual block contributions. Pooling over 2D regions
+yields a more faithful proxy, yet still fails to convert this
+faithfulness into better routing. Calibrating the dual-pooled
+features against dense-output contribution ranks closes this
+gap, yielding the best pose and reconstruction accuracy to-
+gether with the lowest attention-output error.
+Layer-wise budget allocation. Table 4 compares alloca-
+tion strategies under an identical total block budget. Uni-
+form allocation ignores heterogeneous layer sensitivities,
+and attention concentration does not reflect a layer’s actual
+reliance on the retained tokens. Sensitivity-aware allocation
+directly measures each layer’s tolerance to block removal
+and consistently outperforms both baselines.
+7
+
+
+Dense
+SparseVGGT
+FastVGGT
+Ours
+SAF3R
+(a) Confidence-filtered point-cloud reconstruction comparison.
+Dense
+Sparsity 50%
+Sparsity 75%
+Dense
+Sparsity 50%
+Sparsity 75%
+(b) Qualitative results across sparsity levels.
+Figure 4. Qualitative comparison of 3D reconstruction. (a) At 75% sparsity, MosaicAttention better preserves scene geometry compared
+with existing efficient methods. (b) Our method preserves both scene layout and fine structures as sparsity increases from 50% to 75%.
+Table 3. Ablation of regional routing proxies and contribution cal-
+ibration on VGGT-1B with 10 input views at 50% sparsity.
+Method
+CO3Dv2
+7Scenes NRGBD ETH3D Attn. Output
+AUC@30 ↑
+Acc.↓
+Acc.↓
+Acc.↓
+Relative ℓ2 ↓
+Avg-Only
+86.84
+0.0193
+0.0197
+0.1944
+0.0956
+Max-Only
+75.56
+0.0492
+0.0664
+0.4045
+0.2581
+1D Naive Fusion
+88.12
+0.0192
+0.0173
+0.1661
+0.1165
+1D + Calibration
+88.18
+0.0212
+0.0190
+0.1817
+0.1247
+2D Naive Fusion
+87.79
+0.0192
+0.0179
+0.1699
+0.0936
+Ours
+88.66
+0.0187
+0.0158
+0.1465
+0.0785
+Table 4. Ablation of layer-wise budget allocation strategies under
+an identical total block budget.
+Method
+CO3Dv2
+7Scenes
+NRGBD
+ETH3D
+AUC@30 ↑
+Acc.↓
+Acc.↓
+Acc.↓
+Uniform
+87.58
+0.0199
+0.0188
+0.1673
+Concentration
+87.71
+0.0197
+0.0190
+0.1698
+Sensitivity
+88.66
+0.0187
+0.0158
+0.1465
+Table 5. Ablation of sparsity and execution precision on π3 with
+128 input views, reporting camera-pose accuracy (AUC@30) on
+CO3Dv2 [16] and end-to-end inference latency (s).
+Sparsity
+Metric
+16-bit
+8-bit
+Mixed 4/8-bit
+0%
+AUC@30 ↑
+91.16
+–
+–
+Latency (s)
+18.635
+–
+–
+50%
+AUC@30 ↑
+90.66
+90.75
+90.06
+Latency (s)
+10.435
+6.620
+5.361
+75%
+AUC@30 ↑
+85.12
+85.12
+85.04
+Latency (s)
+7.692
+6.185
+4.545
+Execution precision. Table 5 evaluates the effects of spar-
+sification and execution precision with 128 input views. Un-
+der FP16 execution, sparsification alone already provides
+substantial end-to-end acceleration, and increasing sparsity
+further improves efficiency. At the same sparsity level, 8-
+bit execution delivers an additional speedup with only neg-
+ligible accuracy degradation relative to dense FP16, while
+mixed 4/8-bit execution pushes efficiency further at a small
+32
+64
+128
+Number of input frames
+1.0
+1.5
+2.0
+2.5
+3.0
+E2E speedup over Dense
+1.26×
+1.34×
+1.59×
+1.72×
+1.96×
+2.25×
+1.44×
+1.47×
+1.90×
+2.03×
+2.50×
+2.89×
+1.17×
+1.19×
+1.34×
+1.42×
+1.62×
+1.78×
+Dense (1.00×)
+VGGT 50%
+VGGT 75%
+𝜋! 50%
+𝜋! 75%
+DA3 50%
+DA3 75%
+Figure 5. End-to-end speedup of MosaicAttention with mixed 4/8-
+bit sparse execution over the dense FP16 backbone at different
+numbers of input views on RTX 5090.
+accuracy cost. Overall, these results demonstrate that the
+proposed sparsity routing strategy achieves competitive per-
+formance, and that low-precision execution can further im-
+prove system throughput with negligible accuracy degrada-
+tion. More experimental results are provided in Sec. 10.
+4.4. Efficiency analysis
+Figure 5 reports the end-to-end speedup of MosaicAtten-
+tion over dense FP16 backbones. It combines sparse rout-
+ing with optimal CUDA kernels that execute selected at-
+tention blocks and support mixed 4/8-bit precision. The
+speedup increases with the number of input views across
+all evaluated backbones and sparsity levels, as global atten-
+tion accounts for a growing fraction of the total inference
+cost (Figure 1). By efficiently mapping irregular sparse in-
+teractions to GPU computation, our CUDA kernels translate
+reduced attention complexity into practical latency savings.
+These results demonstrate the effectiveness of MosaicAt-
+tention for long-sequence multi-view inference.
+8
+
+
+5. Conclusion
+In the present work, we propose MosaicAttention, a block-
+sparse attention framework for efficient feed-forward multi-
+view geometry Transformers.
+By constructing comple-
+mentary average- and maximum-pooled lightweight rout-
+ing proxies over compact 2D visual regions, and calibrating
+these proxy features against value-weighted output contri-
+butions, MosaicAttention reliably identifies important at-
+tention interactions.
+Sensitivity-aware layer budgets and
+input-adaptive cross-head routing further enable effective
+computation allocation under fixed sparsity budgets. Exper-
+iments across multiple geometry Transformers and 3D pre-
+diction tasks show that MosaicAttention consistently out-
+performs average-based routing under matched sparsity and
+precision, along with favorable accuracy–efficiency trade-
+offs against existing efficient baselines.
+LLM Usage Statement
+The authors used AI-based tools to assist with language pol-
+ishing of the manuscript and with code development tasks
+such as debugging. All AI-assisted code was reviewed and
+validated by the authors. The research ideas, method de-
+sign, experimental protocols, analysis, and conclusions are
+entirely the authors’ own, and the authors take full respon-
+sibility for the content of this paper.
+References
+[1] Sameer Agarwal, Yasutaka Furukawa, Noah Snavely, Ian Si-
+mon, Brian Curless, Steven M Seitz, and Richard Szeliski.
+Building rome in a day. Communications of the ACM, 2011.
+1
+[2] Dejan Azinovi´c, Ricardo Martin-Brualla, Dan B Goldman,
+Matthias Nießner, and Justus Thies. Neural rgb-d surface
+reconstruction. In CVPR, 2022. 6, 7, 14, 18
+[3] Iz Beltagy, Matthew E. Peters, and Arman Cohan. Long-
+former: The long-document transformer. arXiv:2004.05150,
+2020. 2, 3
+[4] Daniel Bolya, Cheng-Yang Fu, Xiaoliang Dai, Peizhao
+Zhang, Christoph Feichtenhofer, and Judy Hoffman. Token
+merging: Your ViT but faster. In ICLR, 2023. 2
+[5] Rewon Child, Scott Gray, Alec Radford, and Ilya Sutskever.
+Generating long sequences with sparse transformers. arXiv
+preprint arXiv:1904.10509, 2019. 2, 3
+[6] Tri Dao. FlashAttention-2: Faster attention with better par-
+allelism and work partitioning. In ICLR, 2024. 6
+[7] Jianing Deng, Yuanzhe Li, Jialu Wang, Song Wang, Tian-
+long Chen, Huanrui Yang, and Jingtong Hu.
+Saf3r: Dy-
+namic sparse attention for feed-forward 3d reconstruction
+transformers.
+arXiv preprint arXiv:2607.03612, 2026.
+2,
+3, 6, 14
+[8] Weilun Feng, Haotong Qin, Mingqiang Wu, Chuanguang
+Yang, Yuqi Li, Xiangqi Li, Zhulin An, Libo Huang, Yu-
+lun Zhang, Michele Magno, et al. Quantized visual geome-
+try grounded transformer. arXiv preprint arXiv:2509.21302,
+2025. 3
+[9] Yizhao Gao, Zhichen Zeng, Dayou Du, Shijie Cao, Hayden
+Kwok-Hay So, Ting Cao, Fan Yang, and Mao Yang. Seer-
+attention: Learning intrinsic sparse attention in your llms.
+arXiv preprint arXiv:2410.13276, 2024. 3
+[10] Richard Hartley and Andrew Zisserman. Multiple View Ge-
+ometry in Computer Vision.
+Cambridge University Press,
+2003. 1
+[11] Huiqiang Jiang, Yucheng Li, Chengruidong Zhang, Qianhui
+Wu, Xufang Luo, Surin Ahn, Zhenhua Han, Amir H. Abdi,
+Dongsheng Li, Chin-Yew Lin, Yuqing Yang, and Lili Qiu.
+MInference 1.0: Accelerating pre-filling for long-context
+LLMs via dynamic sparse attention. In NeurIPS, 2024. 2
+[12] Vincent Leroy, Yohann Cabon, and Jerome Revaud. Ground-
+ing image matching in 3d with mast3r. In ECCV, 2024. 1,
+3
+[13] Haotong Lin, Sili Chen, Junhao Liew, Donny Y Chen,
+Zhenyu Li, Guang Shi, Jiashi Feng, and Bingyi Kang. Depth
+anything 3: Recovering the visual space from any views.
+arXiv preprint arXiv:2511.10647, 2025. 1, 3, 6, 14
+[14] Si-Yu Lu, Po-Ting Chen, Hui-Che Hsu, Sin-Ye Jhong, Wen-
+Huang Cheng, and Yung-Yao Chen. Ovggt: O(1) constant-
+cost streaming visual geometry transformer. arXiv preprint
+arXiv:2603.05959, 2026. 3
+[15] Zhizhen Pan, Hesong Wang, and Huan Wang. Qvggt: Post-
+training quantized visual geometry grounded transformer. In
+CVPR, 2026. 3
+[16] Jeremy Reizenstein, Roman Shapovalov, Philipp Henzler,
+Luca Sbordone, Patrick Labatut, and David Novotny. Com-
+mon objects in 3d: Large-scale learning and evaluation of
+real-life 3d category reconstruction. In ICCV, 2021. 6, 7, 8,
+14, 15, 17
+[17] Johannes L Schonberger and Jan-Michael Frahm. Structure-
+from-motion revisited. In CVPR, 2016. 1, 3
+[18] Johannes L Sch¨onberger,
+Enliang Zheng,
+Jan-Michael
+Frahm, and Marc Pollefeys.
+Pixelwise view selection for
+unstructured multi-view stereo. In ECCV, 2016. 1
+[19] Thomas Schops, Johannes L. Schonberger, Silvano Galliani,
+Torsten Sattler, Konrad Schindler, Marc Pollefeys, and An-
+dreas Geiger.
+A multi-view stereo benchmark with high-
+resolution images and multi-camera videos. In CVPR, 2017.
+6, 7, 14, 18
+[20] Xuan Shen, Chenxia Han, Yufa Zhou, Yanyue Xie, Yi-
+fan Gong, Quanyi Wang, Yiwei Wang, Yanzhi Wang, Pu
+Zhao, and Jiuxiang Gu.
+Draftattention: Fast video diffu-
+sion via low-resolution attention guidance. arXiv preprint
+arXiv:2505.14708, 2025. 3
+[21] You Shen, Zhipeng Zhang, Yansong Qu, and Liujuan Cao.
+Fastvggt:
+Training-free acceleration of visual geometry
+transformer. arXiv preprint arXiv:2509.02560, 2025. 2, 3, 6
+[22] Jamie Shotton, Ben Glocker, Christopher Zach, Shahram
+Izadi, Antonio Criminisi, and Andrew Fitzgibbon. Scene co-
+ordinate regression forests for camera relocalization in rgb-d
+images. In CVPR, 2013. 6, 7, 14, 16, 18
+[23] J¨urgen Sturm, Nikolas Engelhard, Felix Endres, Wolfram
+Burgard, and Daniel Cremers. A benchmark for the eval-
+uation of rgb-d slam systems. In IROS, 2012. 15, 17
+9
+
+
+[24] Xianbing Sun, Zhikai Zhu, Zhengyu Lou, Bo Yang, Jinyang
+Tang, Liqing Zhang, He Wang, and Jianfu Zhang. Avggt:
+Rethinking global attention for accelerating vggt. In CVPR,
+2026. 3
+[25] Jiaming Tang, Yilong Zhao, Kan Zhu, Guangxuan Xiao,
+Baris Kasikci, and Song Han. Quest: Query-aware sparsity
+for efficient long-context llm inference. In ICML, 2024. 2
+[26] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszko-
+reit, Llion Jones, Aidan N Gomez, Łukasz Kaiser, and Illia
+Polosukhin. Attention is all you need. In NeurIPS, 2017. 3
+[27] Chung-Shien Brian Wang, Christian Schmidt, Jens Pieken-
+brinck, and Bastian Leibe. Block-Sparse Global Attention
+for Efficient Multi-View Geometry Transformers.
+arXiv
+preprint arXiv:2509.07120, 2025. 2, 3, 6, 7, 15
+[28] Jianyuan Wang, Nikita Karaev, Christian Rupprecht, and
+David Novotny. Vggsfm: Visual geometry grounded deep
+structure from motion. In CVPR, 2024. 3
+[29] Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea
+Vedaldi, Christian Rupprecht, and David Novotny. Vggt: Vi-
+sual geometry grounded transformer. In CVPR, 2025. 1, 3,
+6, 14
+[30] Jianyuan Wang, Minghao Chen, Shangzhan Zhang, Nikita
+Karaev, Johannes Sch¨onberger, Patrick Labatut, Piotr Bo-
+janowski, David Novotny, Andrea Vedaldi, and Christian
+Rupprecht. VGGT-Ω. In CVPR, 2026. 3
+[31] Shuzhe Wang,
+Vincent Leroy,
+Yohann Cabon,
+Boris
+Chidlovskii, and Jerome Revaud. Dust3r: Geometric 3d vi-
+sion made easy. In CVPR, 2024. 1, 3
+[32] Yifan Wang, Jianjun Zhou, Haoyi Zhu, Wenzheng Chang,
+Yang Zhou, Zizun Li, Junyi Chen, Jiangmiao Pang, Chun-
+hua Shen, and Tong He. π3: Permutation-equivariant visual
+geometry learning. In ICLR, 2026. 1, 3, 6, 14
+[33] Zipeng Wang and Dan Xu. Flashvggt: Efficient and scalable
+visual geometry transformers with compressed descriptor at-
+tention. In CVPR, 2026. 2, 3
+[34] Jintao Zhang, Haofeng Huang, Pengle Zhang, Jia Wei, Jun
+Zhu, and Jianfei Chen. Sageattention2: Efficient attention
+with thorough outlier smoothing and per-thread int4 quanti-
+zation. In ICML, 2025. 3
+[35] Jintao Zhang, Jia Wei, Pengle Zhang, Jun Zhu, and Jianfei
+Chen. Sageattention: Accurate 8-bit attention for plug-and-
+play inference acceleration. In ICLR, 2025. 3
+[36] Jintao Zhang, Chendong Xiang, Haofeng Huang, Jia Wei,
+Haocheng Xi, Jun Zhu, and Jianfei Chen. Spargeattn: Ac-
+curate sparse attention accelerating any model inference. In
+ICML, 2025. 3
+[37] Tinghui Zhou, Richard Tucker, John Flynn, Graham Fyffe,
+and Noah Snavely.
+Stereo magnification:
+Learning
+view synthesis using multiplane images.
+arXiv preprint
+arXiv:1805.09817, 2018. 15, 16
+10
+
+
+6. Theory and Implementation Details
+6.1. Main Symbols
+Table 6. Main notation used in the theoretical analysis.
+Symbol
+Description
+qt, ks, vs
+Query, key, and value vectors
+Ats
+Dense attention probability
+Od
+t , Os
+t
+Dense and sparse attention outputs
+Ri
+Spatial routing region
+b, Bb
+Selectable block and its key-token support
+ψb, ϕb
+Raw augmented and standardized routing features
+ρb
+Calibrated block priority
+Ib
+Dense-output contribution score
+Yb
+Percentile-ranked calibration target
+sℓ
+Layer sparsification sensitivity
+Bℓ
+Layer block budget
+Mb
+Dense attention mass assigned to block b
+Ci
+Selectable key-block candidates for query region Ri
+S
+Retained selectable-block set
+6.2. Block-Sparse Global Attention
+The analysis is written for a single attention head and omits
+batch and layer indices. In the full multi-head implementa-
+tion, each selectable block additionally carries its head iden-
+tity, and routing candidates from all heads share the layer
+budget.
+For query token t and key token s, dense attention is
+ℓts = q⊤
+t ks
+√
+d
+,
+Ats =
+exp(ℓts)
+P
+r exp(ℓtr),
+Od
+t =
+X
+s
+Atsvs.
+(7)
+Given a subset Ωt of the valid key-token support, sparse
+attention retains the original token-level interactions inside
+Ωt and renormalizes over the retained support:
+Os
+t =
+X
+s∈Ωt
+exp(ℓts)
+P
+r∈Ωt exp(ℓtr)vs.
+(8)
+Equation (8) defines the exact-arithmetic sparse opera-
+tor on the predicted support, using the original token-level
+logits and values.
+Sparse layout.
+Visual tokens are partitioned indepen-
+dently within each frame into spatially connected logical
+regions.
+Pooling is applied to the same normalized and
+position-encoded query and key vectors that enter the dense
+attention logits. Logical regions are then deterministically
+lowered to the physical blocks consumed by the sparse ker-
+nel. When one logical region maps to multiple physical key
+blocks, its regional proxy statistics are inherited by the cor-
+responding physical candidates before calibration and rout-
+ing. Padding tokens are excluded from both pooling and
+attention.
+Routing is applied to selectable visual-patch interactions.
+Model-specific special queries remain dense, and special-
+key interactions are always retained. These fixed interac-
+tions are therefore outside the selectable block family ana-
+lyzed below.
+6.3. Dual-Pooled Regional Approximation
+For
+query
+and
+key
+regions
+Ri
+and
+Rj,
+let
+¯qi
+=
+|Ri|−1 P
+t∈Ri qt and ¯kj
+=
+|Rj|−1 P
+s∈Rj ks.
+Their
+channel-wise
+maximum
+descriptors
+are
+qmax
+i,r
+= maxt∈Ri qt,r and kmax
+j,r
+= maxs∈Rj ks,r.
+Proof of Definition 3.2. By bilinearity,
+¯q⊤
+i ¯kj
+√
+d
+=
+1
+|Ri||Rj|
+X
+t∈Ri
+X
+s∈Rj
+q⊤
+t ks
+√
+d
+,
+which proves the first identity in Definition 3.2.
+For the second identity, write qmax
+i
+= ¯qi + ∆qi and
+kmax
+j
+= ¯kj + ∆kj. Expanding their inner product gives
+ℓmax
+ij
+= ℓavg
+ij
++ ¯q⊤
+i ∆kj + ∆q⊤
+i ¯kj + ∆q⊤
+i ∆kj
+√
+d
+,
+which proves the second identity in Definition 3.2.
+Proof of Definition 3.3. For t ∈Ri and s ∈Rj, write
+qt = ¯qi + ϵq
+t,
+ks = ¯kj + ϵk
+s.
+Then
+ℓts −ℓavg
+ij
+= ¯q⊤
+i ϵk
+s + (ϵq
+t)⊤¯kj + (ϵq
+t)⊤ϵk
+s
+√
+d
+.
+By definition, ∥ϵq
+t∥2 ≤rq
+i and ∥ϵk
+s∥2 ≤rk
+j .
+Applying
+Cauchy–Schwarz to the three terms yields
+ℓts −ℓavg
+ij
+ ≤∥¯qi∥2rk
+j + ∥¯kj∥2rq
+i + rq
+i rk
+j
+√
+d
+,
+which is Equation (3).
+The Avg and Max regional interaction maps are nor-
+malized independently over key regions before routing fea-
+tures are constructed. These results explain the roles of the
+pooled descriptors: Avg preserves the mean interaction, and
+Max adds information about within-region variation. The
+resulting draft maps provide the features used by the contri-
+bution calibrator.
+11
+
+
+6.4. Block Contribution Calibration
+Routing features.
+For each candidate block b, the local
+block features contain Avg/Max percentile ranks within the
+query row and within the corresponding head, their agree-
+ment and joint rank, and the valid-token occupancy of the
+physical key block:
+fb =
+
+ravg,row
+b
+, rmax,row
+b
+, ravg,head
+b
+, rmax,head
+b
+,
+aagree
+b
+, ajoint
+b
+, aocc
+b
+⊤.
+where
+aagree
+b
+= 1 −|ravg,row
+b
+−rmax,row
+b
+| ,
+ajoint
+b
+= ravg,row
+b
+rmax,row
+b
+.
+The contextual features summarize input geometry,
+block occupancy, and the Avg/Max proxy distributions of
+the corresponding head. Their dynamic components are
+cdyn =
+
+Eavg, Emax, Drank, T avg, T max⊤,
+where Ec denotes normalized proxy entropy, Drank denotes
+Avg–Max rank disagreement, and T c measures concentra-
+tion among the highest-scoring proxy entries. Static context
+contains normalized input-layout and occupancy statistics.
+The conditional scorer is linear in the augmented raw
+feature
+ψb =
+
+fb, c, fb ⊗cdyn, onehot(head(b))
+⊤.
+Feature normalization and fitting.
+Let µ and σ denote
+the calibration-set mean and standard deviation of the aug-
+mented features, applied elementwise. Constant feature di-
+mensions can be omitted after centering; we write the nor-
+malization for dimensions with σj > 0. The feature used
+by the ridge calibrator is
+ϕb = diag(σ)−1(ψb −µ).
+Thus the notation ϕb in the main text refers to the standard-
+ized calibration feature.
+An unregularized intercept is fitted jointly with ridge-
+regularized feature weights, as in Equation (4). After cal-
+ibration, the normalization can be folded algebraically into
+the stored affine scorer. Specifically, if ρb = ˆθ⊤ϕb + ˆβ, then
+inference can equivalently evaluate
+ρb = w⊤ψb + b0,
+w = diag(σ)−1ˆθ,
+b0 = ˆβ −w⊤µ.
+Hence feature standardization incurs no additional routing
+operation at inference.
+The spatially calibrated router is applied only to the lay-
+ers designated by the frozen deployment profile.
+Other
+global-attention layers retain their corresponding fixed rout-
+ing rule under the same sensitivity-derived layer-budget
+schedule.
+Percentile-rank target.
+For the eligible candidate set C
+of one layer and calibration sample, including eligible can-
+didates from all heads, let rank↑,C(Ib) denote the ascend-
+ing rank of Ib under deterministic stable tie-breaking. For
+|C| > 1,
+PRankC(Ib) = rank↑,C(Ib) −1
+|C| −1
+.
+For |C| = 1, we set PRankC(Ib) = 1.
+Thus the smallest contribution receives rank 0, and the
+largest receives rank 1 whenever |C| > 1. With the same de-
+terministic tie-breaking, PRank preserves the induced or-
+dering of Ib exactly.
+Ridge formulation.
+Let Φ ∈RN×p denote the standard-
+ized calibration design matrix whose n-th row is ϕ⊤
+n . Be-
+cause each feature dimension is centered during standard-
+ization, 1⊤Φ = 0. With an unregularized intercept, the
+optimal fitted intercept is therefore the mean target
+¯Y = 1
+N
+N
+X
+n=1
+Yn.
+Define the centered target vector eY = Y −¯Y 1. The feature
+weights then satisfy
+ˆθ =
+ Φ⊤Φ + λI
+−1 Φ⊤eY .
+To characterize the prediction error, write eY = Φθ⋆+ ξ
+and define Gλ = Φ⊤Φ + λI, with λ > 0.
+Lemma 6.1 (Calibration Prediction Error). For any candi-
+date block b, suppose Yb −¯Y = ϕ⊤
+b θ⋆+ ξb. Then
+|ρb −Yb| ≤∥ϕb∥G−1
+λ
+
+∥Φ⊤ξ∥G−1
+λ
++
+√
+λ∥θ⋆∥2
+
++ |ξb|,
+(9)
+where ∥x∥M =
+√
+x⊤Mx.
+Proof of Definition 6.1. Write
+eY = Φθ⋆+ ξ,
+Gλ = Φ⊤Φ + λI.
+Then
+ˆθ −θ⋆= G−1
+λ Φ⊤ξ −λG−1
+λ θ⋆.
+For a candidate block b, suppose
+Yb −¯Y = ϕ⊤
+b θ⋆+ ξb.
+Since ρb = ¯Y + ϕ⊤
+b ˆθ, we have
+|ρb −Yb| =
+ϕ⊤
+b ˆθ −(Yb −¯Y )
+
+≤
+ϕ⊤
+b G−1
+λ Φ⊤ξ
+
++ λ
+ϕ⊤
+b G−1
+λ θ⋆
+ + |ξb|
+≤∥ϕb∥G−1
+λ ∥Φ⊤ξ∥G−1
+λ
++ λ∥ϕb∥G−1
+λ ∥θ⋆∥G−1
+λ + |ξb|.
+(10)
+12
+
+
+Since Gλ ⪰λI for λ > 0,
+∥θ⋆∥G−1
+λ
+≤∥θ⋆∥2
+√
+λ
+.
+Substituting this relation gives
+|ρb −Yb| ≤∥ϕb∥G−1
+λ
+
+∥Φ⊤ξ∥G−1
+λ +
+√
+λ∥θ⋆∥2
+
++ |ξb|,
+which proves Equation (9).
+6.5. Layer-Wise Budget Allocation and Global
+Routing
+Layer sensitivity.
+Let F denote the dense model and let
+F ref
+ℓ
+denote the model in which only global-attention layer ℓ
+is sparsified at a common reference sparsity. On calibration
+set Dcal, we measure
+sℓ=
+1
+|Dcal|
+X
+x∈Dcal
+d
+ F(x), F ref
+ℓ
+(x)
+
+,
+where d measures distortion in the geometry predictions.
+Larger sℓindicates lower tolerance to sparsification.
+A monotone allocator converts the sensitivity profile into
+retained fractions and integer budgets satisfying P
+ℓBℓ=
+Btotal. More sensitive layers receive a larger retained frac-
+tion. The sensitivity profile and resulting budgets are frozen
+before deployment.
+Constrained global routing.
+Within layer ℓ, let Cℓde-
+note the eligible patch-block candidates. For every active
+head/query row, the highest-priority patch block is first re-
+served; let Rℓdenote the resulting reserved set. The allo-
+cated layer budget satisfies Bℓ≥|Rℓ|.
+For any candidate set C, TopKB(ρ; C) denotes the B
+blocks in C with largest priorities ρb. The remaining layer
+budget is allocated globally across heads:
+bSℓ= Rℓ∪TopKBℓ−|Rℓ| (ρ; Cℓ\ Rℓ) .
+Proof of Definition 3.5. Let C denote the candidate set of a
+Top-K stage and assume 1 ≤B < |C|. For any b ∈S⋆
+B and
+c ∈C \ S⋆
+B,
+Yb −Yc ≥Y(B) −Y(B+1) > 2ε.
+By assumption, |ρb −Yb| ≤ε and |ρc −Yc| ≤ε, hence
+ρb −ρc ≥Yb −Yc −2ε > 0.
+Every target-selected block therefore remains above every
+unselected candidate, proving bSB = S⋆
+B.
+The row-wise reservation is the same argument with
+B = 1 applied independently to each row. Once the re-
+served sets agree, both routers have the same residual can-
+didates and budget, so the argument applies to the residual
+global Top-K stage. Stages that select no candidates or all
+available candidates agree automatically.
+6.6. Blockwise Sparse-Attention Error
+Fix a query region Ri whose tokens share the selected key
+blocks, and let Ci denote its selectable key-block candidates.
+The physical key-token supports {Bb : b ∈Ci} are pairwise
+disjoint. Let S ⊆Ci denote the retained selectable blocks.
+All valid interactions outside this selectable family, includ-
+ing model-specific always-retained interactions, remain in
+the sparse support.
+For b ∈Ci, recall the dense-output contribution
+Ib =
+1
+|Ri|
+X
+t∈Ri
+
+X
+s∈Bb
+Atsvs
+
+2
+and define its average dense attention mass as
+Mb =
+1
+|Ri|
+X
+t∈Ri
+X
+s∈Bb
+Ats.
+For t ∈Ri, define the omitted dense contribution and
+omitted probability mass by
+Dt =
+X
+b∈Ci\S
+X
+s∈Bb
+Atsvs,
+δt =
+X
+b∈Ci\S
+X
+s∈Bb
+Ats.
+Let Rt = Od
+t −Dt denote the contribution of the re-
+tained dense support. The routing constraints guarantee a
+nonempty retained support, so δt < 1. Since the retained
+keys carry dense attention mass 1 −δt, sparse attention
+renormalizes them as
+Os
+t =
+Rt
+1 −δt
+.
+Proof of Definition 3.6. From the preceding decomposi-
+tion,
+Od
+t −Os
+t = Dt −
+δt
+1 −δt
+Rt.
+Since ∥vs∥2 ≤Vmax and the retained dense probability
+mass equals 1 −δt,
+∥Rt∥2 ≤(1 −δt)Vmax.
+Therefore,
+∥Od
+t −Os
+t∥2 ≤∥Dt∥2 + δtVmax.
+By the triangle inequality,
+∥Dt∥2 ≤
+X
+b∈Ci\S
+
+X
+s∈Bb
+Atsvs
+
+2
+.
+Averaging over t ∈Ri yields
+1
+|Ri|
+X
+t∈Ri
+∥Dt∥2 ≤
+X
+b∈Ci\S
+Ib,
+13
+
+
+while
+1
+|Ri|
+X
+t∈Ri
+δt =
+X
+b∈Ci\S
+Mb.
+Combining these inequalities gives
+1
+|Ri|
+X
+t∈Ri
+Od
+t −Os
+t
+
+2 ≤
+X
+b∈Ci\S
+(Ib + VmaxMb) ,
+which proves Equation (6).
+For every selectable block b ∈Ci,
+Ib ≤
+1
+|Ri|
+X
+t∈Ri
+X
+s∈Bb
+Ats∥vs∥2 ≤VmaxMb.
+Theorem 6.2 (Calibrated Sparse-Routing Error). Consider
+a layer equipped with the calibrated router and assume
+∥vs∥2 ≤Vmax for every valid key token. Suppose the condi-
+tions of Definition 3.5 hold at every nontrivial constrained
+ranking stage. Then the predicted and target routers return
+the same support S⋆.
+With a common deterministic tie-
+breaking convention, the target router based on Yb makes
+the same decisions as the router based on Ib. For each
+query region Ri, let S⋆
+i = S⋆∩Ci. If every query retains a
+nonempty support, the output satisfies
+1
+|Ri|
+X
+t∈Ri
+Od
+t −Os
+t
+
+2
+≤
+X
+b∈Ci\S⋆
+i
+(Ib + VmaxMb)
+≤2Vmax
+X
+b∈Ci\S⋆
+i
+Mb.
+(11)
+Proof of Definition 6.2. Under the conditions of Defini-
+tion 3.5, the predicted and target routers make identical de-
+cisions at every constrained ranking stage. With the same
+deterministic tie-breaking, PRank preserves the ordering
+induced by Ib, so replacing Yb by Ib leaves every target
+ranking decision unchanged.
+Let S⋆denote the complete selectable support returned
+by the target router and S⋆
+i = S⋆∩Ci its retained selectable
+blocks for query region Ri. Applying Definition 3.6 with
+S = S⋆
+i gives
+1
+|Ri|
+X
+t∈Ri
+Od
+t −Os
+t
+
+2 ≤
+X
+b∈Ci\S⋆
+i
+(Ib + VmaxMb) .
+Finally, Ib ≤VmaxMb for every omitted block, so
+1
+|Ri|
+X
+t∈Ri
+Od
+t −Os
+t
+
+2 ≤2Vmax
+X
+b∈Ci\S⋆
+i
+Mb,
+which proves Equation (11).
+7. Detailed Experimental Setup
+Evaluation protocols.
+For camera pose estimation on
+CO3Dv2 [16], we evaluate with 10, 30, and 100 in-
+put frames to assess performance under varying sequence
+lengths, following [29]. At an angular threshold τ, a cam-
+era pair is considered correct when both its relative rotation
+and translation-direction errors are below τ. AUC@30 in-
+tegrates this joint pose accuracy over τ ∈[0◦, 30◦].
+For dense geometry prediction, we follow the evaluation
+protocol of each backbone [13, 29, 32]: on 7 Scenes [22],
+NRGBD [2], and ETH3D [19], we report the depth accuracy
+δ1.25 and point-cloud accuracy (Acc.) and completeness
+(Comp.) following [2]. The standard 7Scenes evaluation
+uses 18 test sequences (850 views, 25–50 per sequence), re-
+taining every 20th frame. For NRGBD, invalid RGB-D ob-
+servations and camera poses are discarded before retaining
+every 40th frame, resulting in 9 sequences (278 views, 10–
+42 per sequence). For ETH3D, we follow the 11-scene sub-
+set and view-filtering protocol used by DA3, with 377 views
+in total (14–76 per scene). For the 256-view geometry eval-
+uation in Tab. 8, we use a separate long-sequence setting
+on 7Scenes rather than the standard 25–50-view sampling
+protocol.
+All methods except SAF3R [7] are timed directly under
+the standard CO3Dv2 evaluation protocol, which incorpo-
+rates native resolution variations. In our evaluation, the of-
+ficial SAF3R implementation incurs substantial additional
+overhead when processing sequences with varying resolu-
+tions, stemming from dynamic indexing, per-head execu-
+tion, and memory allocation; no comparable overhead is
+observed for the remaining methods. We therefore report
+SAF3R speedups for 10, 30, and 100 frames at a fixed reso-
+lution of 392×518 after warm-up, following its fixed-shape
+benchmarking setup.
+Implementation details.
+Visual queries and keys are par-
+titioned into blocks of 128 and 64 tokens, respectively. The
+contribution calibrator and layer-sensitivity profile are fit-
+ted on a hold-out calibration set disjoint from the evaluation
+data and remain fixed at test time, so inference incurs no
+dense attention or online profiling. End-to-end latency is
+measured on a single RTX 5090 with batch size 1.
+Sparse execution is implemented with our own low-
+precision sparse-attention kernel, tailored to our block lay-
+out and priority-based bit assignment; all routing-related
+computation remains in FP16.
+Calibration dataset.
+The contribution calibrator and
+layer-sensitivity profile are fitted on a subset from the
+CO3Dv2 [16] training set with at least 16 frames. Eval-
+uation on the geometry benchmarks is thus strictly cross-
+dataset. All fitted parameters remain frozen at test time.
+14
+
+
+Table 7. Camera-pose estimation on CO3Dv2 [16] with 128 input
+views. Bold values indicate improvements over SparseVGGT [27]
+at matched sparsity.
+Model
+Sparsity
+Method
+AUC@30 ↑
+Latency (s)
+(Speedup)
+VGGT
+0%
+Dense
+90.63
+18.624 (1.000×)
+50%
+Ours
+89.84
+8.175 (2.278×)
+SparseVGGT
+86.83
+9.095 (2.048×)
+75%
+Ours
+88.09
+6.753 (2.758×)
+SparseVGGT
+83.87
+6.937 (2.685×)
+85%
+SAF3R
+89.61
+11.121 (–)
+90% (Merge) FastVGGT
+88.79
+8.943 (2.083×)
+π3
+0%
+Dense
+91.16
+18.635 (1.000×)
+50%
+Ours
+90.75
+6.620 (2.815×)
+SparseVGGT
+87.81
+7.363 (2.530×)
+75%
+Ours
+85.12
+6.185 (3.013×)
+SparseVGGT
+83.44
+7.035 (2.649×)
+85%
+SAF3R
+90.45
+8.719 (–)
+90% (Merge) FastVGGT
+89.24
+8.556 (2.178×)
+DA3
+0%
+Dense
+88.45
+10.767 (1.000×)
+50%
+Ours
+87.88
+6.016 (1.790×)
+SparseVGGT
+87.65
+6.689 (1.610×)
+75%
+Ours
+86.96
+5.264 (2.045×)
+SparseVGGT
+83.64
+5.904 (1.824×)
+90% (Merge) FastVGGT
+88.66
+4.541 (2.371×)
+8. Long-Sequence Accuracy and Efficiency
+We further evaluate MosaicAttention under longer input se-
+quences to examine its accuracy–efficiency trade-off as the
+cost of global attention increases. The contribution calibra-
+tors and layer-wise sensitivity profiles remain fixed across
+sequence lengths, without test-time refitting. We consider
+128-view camera-pose estimation on CO3Dv2 and 256-
+view dense geometry prediction on 7Scenes, reporting both
+task accuracy and end-to-end inference latency.
+128-view camera-pose estimation.
+As shown in Tab. 7,
+MosaicAttention consistently achieves higher pose accu-
+racy and lower latency than SparseVGGT across VGGT,
+π3, and DA3 at matched sparsity levels.
+Even without
+re-calibrating for longer sequences, our contribution-aware
+routing retains geometry-critical cross-view interactions far
+more faithfully than SparseVGGT. Moving from moderate
+to higher sparsity yields substantial acceleration across all
+three architectures, while preserving reliable pose estima-
+tion. At moderate sparsity, accuracy stays closely aligned
+with the dense baseline, whereas higher sparsity offers a
+steeper efficiency gain for latency-sensitive long-sequence
+inference.
+256-view dense geometry reconstruction.
+Table 8 fur-
+ther evaluates depth estimation and point-cloud reconstruc-
+tion on 7Scenes with 256 input views. At matched spar-
+sity, MosaicAttention consistently improves depth accu-
+racy, point-cloud accuracy, and completeness over Sparse-
+VGGT across all three backbones, while achieving lower in-
+ference latency. At 50% sparsity, reconstruction quality re-
+mains broadly comparable to dense inference, whereas 75%
+sparsity provides additional acceleration at the cost of in-
+creased reconstruction errors in some configurations. These
+results demonstrate that MosaicAttention remains effective
+for long-sequence dense geometry prediction, preserving
+informative attention interactions while substantially reduc-
+ing computational cost.
+9. Cross-Dataset and Dynamic-Scene General-
+ization
+We further examine how well MosaicAttention generalizes
+beyond its calibration distribution using frozen CO3Dv2-
+calibrated routing profiles and sensitivity profiles, with zero
+test-time adaptation or refitting. We test cross-dataset pose
+estimation on RealEstate10K [37] and dynamic-scene tra-
+jectory estimation on TUM-dynamics [23].
+Cross-dataset camera-pose estimation.
+As shown in
+Tab. 9, MosaicAttention consistently outperforms Sparse-
+VGGT in pose accuracy at matched sparsity levels, showing
+that contribution-calibrated block priorities remain effec-
+tive across shifts in scene and camera-motion distributions.
+Moderate sparsity stays competitive with the dense back-
+bone, whereas more aggressive pruning introduces greater
+accuracy degradation. Compared with token-merging base-
+lines, MosaicAttention achieves a stronger balance between
+accuracy and inference speed without dataset-specific recal-
+ibration.
+Dynamic-scene
+generalization.
+On
+TUM-dynamics
+(Tab. 10), where moving objects challenge geometric
+consistency, MosaicAttention across VGGT, π3, and DA3
+closely matches dense trajectory accuracy at moderate
+sparsity while substantially cutting inference latency.
+It
+also surpasses SparseVGGT across nearly all trajectory
+metrics at matched sparsity, indicating that contribution-
+based routing captures reliable cues even under dynamic
+motion. Higher sparsity accelerates inference further with
+a predictable rise in trajectory error. Overall, MosaicAt-
+tention transfers cleanly to unseen domains and dynamic
+scenes without altering pretrained backbones or refitting
+routing profiles.
+10. Mixed-Precision Results
+Tabs. 11 and 12 report full-system results under the even
+mixed 4/8-bit execution used in Figure 5, where the top
+half of the retained blocks run in 8-bit and the rest in 4-
+bit.
+Across all three models and both tasks, the mixed-
+15
+
+
+Table 8. Depth estimation and dense reconstruction on 7 Scenes [22] with 256 input views. Bold indicates improvements over SparseVGGT
+at matched sparsity and execution precision.
+Model
+Sparsity
+Method
+δ ↑
+Acc.↓
+Comp.↓
+Latency (s) (Speedup)
+VGGT
+0%
+Dense
+95.690
+0.01571
+0.02061
+60.266 (1.000×)
+50%
+Ours
+95.891
+0.01559
+0.02157
+23.779 (2.534×)
+SparseVGGT
+95.679
+0.01713
+0.02190
+28.919 (2.084×)
+75%
+Ours
+96.176
+0.01632
+0.02105
+20.384 (2.957×)
+SparseVGGT
+95.938
+0.01817
+0.02323
+25.236 (2.388×)
+85%
+SAF3R
+95.851
+0.01610
+0.02252
+20.592 (–)
+90% (Merge)
+FastVGGT
+95.953
+0.01564
+0.02351
+21.991 (2.740×)
+π3
+0%
+Dense
+98.805
+0.00901
+0.01166
+51.300 (1.000×)
+50%
+Ours
+98.786
+0.00973
+0.01079
+17.895 (2.867×)
+SparseVGGT
+98.785
+0.01419
+0.01162
+19.813 (2.589×)
+75%
+Ours
+98.749
+0.01977
+0.01165
+13.291 (3.860×)
+SparseVGGT
+98.712
+0.02387
+0.01247
+14.902 (3.442×)
+85%
+SAF3R
+98.739
+0.01073
+0.01091
+11.986 (–)
+90% (Merge)
+FastVGGT
+98.456
+0.01283
+0.01172
+13.952 (3.677×)
+DA3
+0%
+Dense
+97.662
+0.01549
+0.01595
+21.036 (1.000×)
+50%
+Ours
+97.746
+0.01564
+0.01501
+11.332 (1.856×)
+SparseVGGT
+97.680
+0.01585
+0.01533
+12.746 (1.650×)
+75%
+Ours
+97.749
+0.01737
+0.01511
+10.074 (2.088×)
+SparseVGGT
+97.702
+0.01754
+0.01583
+11.365 (1.851×)
+90% (Merge)
+FastVGGT
+97.576
+0.01642
+0.01573
+12.428 (1.693×)
+Table 9. Cross-dataset camera-pose estimation on the Re10K [37]
+with 10 input views. Bold indicates improvements over Sparse-
+VGGT at matched sparsity.
+Sparsity
+Method
+AUC@30 ↑
+Latency (s) ↓
+0%
+Dense (FP16)
+75.02
+0.250
+50%
+Ours
+72.94
+0.325
+SparseVGGT
+69.55
+0.261
+75%
+Ours
+69.34
+0.332
+SparseVGGT
+64.49
+0.256
+90% (Merge)
+FastVGGT
+70.94
+0.461
+85%
+SAF3R
+72.78
+0.576
+precision results closely follow their 8-bit counterparts in
+Tabs. 1 and 2, indicating that the calibrated priority as-
+signment concentrates 4-bit execution on low-contribution
+blocks and leaves accuracy largely intact. The 0% rows
+involve no sparse execution and are identical to the dense
+FP16 reference.
+11. Further Analysis of the Block Contribution
+Calibrator
+We provide additional ablations to examine the design of
+the lightweight contribution calibrator. The effectiveness of
+spatial pooling and contribution calibration is evaluated in
+the main paper; here, we focus on contextual conditioning,
+feature interactions, and the role of value-derived features.
+All variants are independently fitted under the same calibra-
+tion protocol and sparse attention budget.
+Experimental protocol.
+For the context and interaction
+ablations, each calibrator is independently refitted using the
+same calibration split and ridge regularization (λ = 10−3).
+All variants follow identical physical block budgets and
+row-connectivity constraints. We report the relative ℓ2 dis-
+tortion between sparse and dense attention outputs and the
+IoU between predicted and utility-oracle masks, macro-
+averaged over evaluated layers and held-out sequences. The
+larger all-context calibrator serves only as a diagnostic ref-
+erence, while the final method adopts a more compact fea-
+ture representation.
+Contextual conditioning and interaction design.
+As
+shown in Tab. 13, removing dynamic context or head iden-
+tity increases output distortion and reduces oracle-mask
+overlap, indicating that both input-dependent statistics and
+head-specific information contribute to reliable cross-head
+block ranking. Feature–context interactions further improve
+routing fidelity by conditioning block-level evidence on the
+input distribution. Restricting these interactions to dynamic
+statistics achieves nearly the same routing fidelity as the
+larger all-context model, while reducing the feature dimen-
+16
+
+
+Table 10. Camera-pose estimation on TUM-dynamics [23] with eight 90-view sequences. MosaicAttention uses the frozen CO3Dv2-
+calibrated routing profiles without test-time refitting. Bold values indicate improvements over SparseVGGT at matched sparsity.
+Model
+Sparsity
+Method
+ATE RMSE (m) ↓
+RPE Trans. (m) ↓
+RPE Rot. (◦) ↓
+Latency (s) (Speedup)
+VGGT
+0%
+Dense
+0.01177
+0.00998
+0.3091
+8.205 (1.000×)
+50%
+Ours
+0.01218
+0.00999
+0.3083
+4.273 (1.920×)
+SparseVGGT
+0.01478
+0.01056
+0.3214
+4.551 (1.803×)
+75%
+Ours
+0.01451
+0.01074
+0.3150
+3.762 (2.181×)
+SparseVGGT
+0.01786
+0.01232
+0.3539
+3.901 (2.103×)
+85%
+SAF3R
+0.01229
+0.01021
+0.3098
+4.518 (1.816×)
+90% (Merge)
+FastVGGT
+0.01289
+0.01144
+0.3202
+5.059 (1.622×)
+π3
+0%
+Dense
+0.01408
+0.00874
+0.3070
+7.876 (1.000×)
+50%
+Ours
+0.01370
+0.00881
+0.3077
+4.160 (1.893×)
+SparseVGGT
+0.01505
+0.00956
+0.3130
+4.998 (1.576×)
+75%
+Ours
+0.01627
+0.01090
+0.3249
+3.601 (2.187×)
+SparseVGGT
+0.01708
+0.01075
+0.3262
+4.009 (1.965×)
+85%
+SAF3R
+0.01476
+0.00884
+0.3086
+3.689 (2.135×)
+90% (Merge)
+FastVGGT
+0.01487
+0.00924
+0.3148
+4.756 (1.656×)
+DA3
+0%
+Dense
+0.01546
+0.01211
+0.3198
+4.117 (1.000×)
+50%
+Ours
+0.01588
+0.01224
+0.3219
+3.003 (1.371×)
+SparseVGGT
+0.01709
+0.01273
+0.3253
+3.253 (1.266×)
+75%
+Ours
+0.01843
+0.01335
+0.3348
+2.700 (1.525×)
+SparseVGGT
+0.02031
+0.01375
+0.3394
+2.884 (1.428×)
+90% (Merge)
+FastVGGT
+0.01850
+0.01327
+0.3250
+3.309 (1.244×)
+Table 11. Mixed-precision camera-pose estimation on CO3Dv2 [16].
+Model
+Sparsity
+10 Frames
+30 Frames
+100 Frames
+AUC@30↑
+Latency (s)
+AUC@30↑
+Latency (s)
+AUC@30↑
+Latency (s)
+VGGT
+0%
+90.03
+0.529 (1.000×)
+90.47
+2.290 (1.000×)
+90.67
+12.21 (1.000×)
+50%
+88.45
+0.491 (1.077×)
+89.03
+1.541 (1.486×)
+89.42
+5.455 (2.238×)
+75%
+85.77
+0.488 (1.084×)
+87.16
+1.496 (1.531×)
+87.73
+5.296 (2.306×)
+π3
+0%
+90.38
+0.491 (1.000×)
+90.72
+2.203 (1.000×)
+91.10
+12.10 (1.000×)
+50%
+88.96
+0.466 (1.054×)
+89.79
+1.414 (1.558×)
+90.41
+4.957 (2.441×)
+75%
+80.46
+0.456 (1.077×)
+82.89
+1.377 (1.600×)
+84.78
+4.161 (2.908×)
+DA3
+0%
+87.57
+0.383 (1.000×)
+88.25
+1.287 (1.000×)
+88.56
+5.439 (1.000×)
+50%
+86.38
+0.358 (1.070×)
+87.15
+1.055 (1.220×)
+88.20
+3.569 (1.524×)
+75%
+82.27
+0.351 (1.091×)
+84.49
+1.025 (1.256×)
+86.54
+3.024 (1.799×)
+sion from 111 to 69. We therefore adopt the lightweight
+dynamic-only interaction design in the final method.
+The final calibrator therefore combines block-level fea-
+tures, static descriptors, dynamic proxy statistics, and head
+identity, with feature–context interactions restricted to the
+dynamic statistics:
+ψb =
+
+fb; cstatic; cdyn
+h
+; fb ⊗cdyn
+h
+;
+onehot(head(b))
+⊤∈R69.
+(12)
+The 69 dimensions consist of 7 block-level features, 6
+static descriptors, 5 dynamic statistics, 35 feature–dynamic-
+context interactions, and 16 head-identity indicators.
+Value-feature ablation.
+The contribution target is de-
+fined using value-weighted dense attention outputs, whereas
+the online calibrator predicts its relative importance from
+inexpensive Q/K-derived features. To examine whether ex-
+plicit value information provides additional benefits, we
+augment the calibrator with block-wise V RMS or mean-
+V norm statistics.
+These features yield only marginal
+improvements in held-out routing fidelity while introduc-
+ing additional feature-extraction overhead. This supports
+the use of Q/K-derived proxies as a practical accuracy–
+efficiency trade-off, without assuming that Q/K fully deter-
+mines value-weighted contributions.
+Together, these analyses support a compact contribution
+calibrator that translates inexpensive proxy features into
+reliable block priorities without requiring explicit value-
+feature extraction during inference.
+17
+
+
+Table 12. Mixed-precision depth estimation and dense Reconstruction on 7 Scenes [22], NRGBD [2] and ETH3D [19]
+Model
+Sparsity
+7Scenes
+NRGBD
+ETH3D
+δ. ↑
+Acc.↓
+Comp.↓
+δ. ↑
+Acc.↓
+Comp.↓
+δ. ↑
+Acc.↓
+Comp.↓
+VGGT
+50%
+95.98
+0.0188
+0.0257
+99.27
+0.0158
+0.0133
+98.47
+0.1468
+0.1213
+75%
+96.64
+0.0191
+0.0251
+99.13
+0.0266
+0.0168
+97.68
+0.2154
+0.1389
+π3
+50%
+98.75
+0.0138
+0.0139
+99.22
+0.0247
+0.0129
+99.76
+0.0965
+0.0507
+75%
+98.67
+0.0268
+0.0167
+99.19
+0.0580
+0.0244
+99.65
+0.2509
+0.1292
+DA3
+50%
+97.75
+0.0199
+0.0212
+99.20
+0.0394
+0.0803
+99.21
+0.1630
+0.0855
+75%
+97.77
+0.0239
+0.0207
+99.15
+0.0431
+0.0727
+98.99
+0.1914
+0.0921
+Table 13. Ablation of contextual conditioning and feature inter-
+actions. Group ablations use the 111-dimensional all-context cal-
+ibrator as a diagnostic reference, while the final method adopts
+69-dimensional dynamic-only interactions.
+Configuration
+Rel. ℓ2 ↓Oracle IoU ↑
+Context and head ablations
+All-context reference (111D)
+0.08564
+0.7744
+No dynamic context
+0.08894
+0.7522
+No head identity
+0.09203
+0.7609
+No feature–context interactions
+0.08641
+0.7642
+Interaction scope
+Dynamic-only interactions (69D)
+0.08572
+0.7734
+Table 14. Ablation of value-derived calibration features on VGGT
+at 50% sparsity, evaluated on held-out validation data. All variants
+use the same dense teacher and calibration split.
+Calibrator Features
+Rel. ℓ2 ↓
+AUC@30 ↑
+Q/K only (final)
+0.07638
+88.57
+Q/K + V RMS
+0.07634
+88.56
+Q/K + mean-V norm
+0.07642
+88.57
+12. More Qualitative Visualizations
+Spatial block selection.
+Figure 6 visualizes dense value-
+weighted contributions and the spatial regions selected by
+different routing strategies. The 1D-avg baseline exhibits
+elongated horizontal selection patterns that deviate from
+the localized contribution structure of dense attention. In
+contrast, MosaicAttention produces more compact and spa-
+tially coherent selections that better reflect the distribution
+of dense contributions. These observations provide quali-
+tative evidence for the effectiveness of spatially structured
+routing, complementing the ablations in the main paper.
+Qualitative reconstruction results.
+Figure 7 presents
+additional qualitative results on object-centric, indoor,
+and outdoor scenes.
+Panel (a) compares confidence-
+filtered reconstructions at 75% sparsity: SparseVGGT and
+FastVGGT lose object parts or entire surfaces, whereas
+MosaicAttention retains substantially more high-confidence
+geometry and stays closest to the dense reference. Panel (b)
+shows MosaicAttention at increasing sparsity levels, where
+both scene layout and fine structures remain stable from
+50% to 75%. These observations are consistent with the
+quantitative results in Table 2.
+18
+
+
+Dense
+1D-avg
+Ours
+Figure 6. From left to right: dense value-weighted attention contributions, block selections from 1D average-pooled routing, and Mo-
+saicAttention. Compared with the elongated horizontal selections of 1D-avg, our method identifies more spatially localized regions that
+better reflect the dense contribution patterns.
+19
+
+
+Dense
+SparseVGGT
+FastVGGT
+Ours
+SAF3R
+(a) Confidence-filtered point-cloud reconstruction comparison.
+Dense
+Sparsity 50%
+Sparsity 75%
+(b) Qualitative results across sparsity levels.
+Figure 7. Additional visualization results. (a) Confidence-filtered reconstructions at 75% sparsity on object-centric, indoor, and outdoor
+scenes. (b) MosaicAttention reconstructions as sparsity increases from 50% to 75%.
+20
